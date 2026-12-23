@@ -8,12 +8,19 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 
 from .api import router
 from .config import API_HOST, API_PORT, API_TOKEN, CONFIGURED_TOKEN
+from .database import Database
 from .engine_manager import EngineManager
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    app.state.manager = EngineManager()
+    database = Database()
+
+    await asyncio.to_thread(database.initialize)
+
+    settings = await asyncio.to_thread(database.get_settings)
+
+    app.state.manager = EngineManager(database, settings)
 
     if CONFIGURED_TOKEN is None:
         print(f"Local development API token: {API_TOKEN}", file=sys.stderr)

@@ -1,13 +1,14 @@
 import asyncio
 import ipaddress
 import secrets
+import sqlite3
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from .config import API_TOKEN
-from .models import SendRequest
+from .models import SendRequest, SettingsUpdate
 
 security = HTTPBearer(auto_error=False)
 
@@ -148,3 +149,60 @@ async def send_files(data: SendRequest, request: Request):
 
     except OSError as error:
         raise HTTPException(status_code=503, detail=str(error))
+
+
+@router.get("/history")
+async def get_history(
+    request: Request,
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+):
+    manager = request.app.state.manager
+
+    try:
+        return await manager.get_history(limit, offset)
+
+    except (sqlite3.Error, OSError) as error:
+        raise HTTPException(
+            status_code=503, detail="History database unavailable"
+        ) from error
+
+
+@router.get("/settings")
+async def get_settings(request: Request):
+    manager = request.app.state.manager
+
+    return {
+        "settings": dict(manager.settings),
+        "server_restart_required": (manager.server_restart_required()),
+    }
+
+
+@router.put("/settings")
+async def update_settings(data: SettingsUpdate, request: Request):
+    manager = request.app.state.manager
+
+    try:
+        directory = Path(data.receive_directory).expanduser()
+
+        if not directory.is_absolute():
+            raise ValueError("Absolute directory path required")
+
+        directory = directory.resolve()
+
+        await asyncio.to_thread(directory.mkdir, parents=True, exist_ok=True)
+
+        settings = data.model_dump()
+
+        settings["receive_directory"] = str(directory)
+
+    except (ValueError, OSError, RuntimeError) as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+    try:
+        return await manager.update_settings(settings)
+
+    except (sqlite3.Error, OSError) as error:
+        raise HTTPException(
+            status_code=503, detail="Settings database unavailable"
+        ) from error

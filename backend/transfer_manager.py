@@ -15,7 +15,7 @@ class TransferManager:
             "transfer_completed",
             "transfer_failed",
         ):
-            return
+            return None
 
         info = event["transfer"]
 
@@ -50,7 +50,6 @@ class TransferManager:
                 transfer["transferred_bytes"] = event["transferred_bytes"]
 
                 transfer["speed_bps"] = event["speed_bps"]
-
                 transfer["eta_seconds"] = event["eta_seconds"]
 
             case "transfer_completed":
@@ -70,13 +69,21 @@ class TransferManager:
 
                 transfer["finished_at"] = datetime.now(UTC).isoformat()
 
+        return deepcopy(transfer)
+
     def finish_job(self, job_id, message):
+        updated_transfers = []
+
         for transfer in self.transfers.values():
             if transfer["job_id"] == job_id and transfer["status"] == "active":
-                transfer["status"] = "failed"
+                transfer["status"] = "interrupted"
                 transfer["error"] = message
 
                 transfer["finished_at"] = datetime.now(UTC).isoformat()
+
+                updated_transfers.append(deepcopy(transfer))
+
+        return updated_transfers
 
     def has_active_transfers(self, job_id):
         return any(

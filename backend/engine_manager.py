@@ -1,15 +1,21 @@
 import asyncio
+import logging
+import sqlite3
 from copy import deepcopy
 from datetime import UTC, datetime
 from uuid import uuid4
 
-from .config import MAX_OUTGOING_SESSIONS
 from .engine_bridge import EngineBridge
 from .transfer_manager import TransferManager
 
+logger = logging.getLogger(__name__)
+
 
 class EngineManager:
-    def __init__(self):
+    def __init__(self, database, settings):
+        self.database = database
+        self.settings = settings
+
         self.bridge = EngineBridge()
         self.transfer_manager = TransferManager()
 
@@ -31,19 +37,25 @@ class EngineManager:
 
             active_jobs = [self.jobs[job_id] for job_id in self.processes]
 
-            if kind in ("server", "discover"):
-                if any(job["kind"] == kind for job in active_jobs):
-                    raise RuntimeError(f"{kind} process already running")
+            if kind in ("server", "discover") and any(
+                job["kind"] == kind for job in active_jobs
+            ):
+                raise RuntimeError(f"{kind} process already running")
 
             if kind == "send":
                 active_sends = sum(job["kind"] == "send" for job in active_jobs)
 
-                if active_sends >= MAX_OUTGOING_SESSIONS:
+                if active_sends >= self.settings["max_outgoing_sessions"]:
                     raise RuntimeError("Maximum outgoing sessions reached")
 
             job_id = uuid4().hex
 
-            process = await self.bridge.start(arguments)
+            environment = {
+                "ONYX_DEVICE_NAME": self.settings["device_name"],
+                "ONYX_RECEIVE_DIRECTORY": self.settings["receive_directory"],
+            }
+
+            process = await self.bridge.start(arguments, environment)
 
             self.jobs[job_id] = {
                 "id": job_id,
@@ -57,6 +69,9 @@ class EngineManager:
                 "started_at": datetime.now(UTC).isoformat(),
                 "finished_at": None,
             }
+
+            if kind == "server":
+                self.jobs[job_id]["effective_settings"] = deepcopy(self.settings)
 
             self.processes[job_id] = process
 
@@ -73,15 +88,18 @@ class EngineManager:
 
     async def watch_process(self, job_id, process):
         job = self.jobs[job_id]
+
         job["status"] = "running"
 
         self.notify()
 
         try:
             async for event in self.bridge.read_events(process):
-                self.handle_event(job_id, event)
+                await self.handle_event(job_id, event)
 
         except Exception as error:
+            logger.exception("Engine process monitoring failed")
+
             job["error"] = str(error)
 
             if process.returncode is None:
@@ -111,16 +129,19 @@ class EngineManager:
 
             job["ready"] = False
 
-            self.transfer_manager.finish_job(
+            updated_transfers = self.transfer_manager.finish_job(
                 job_id, job["error"] or "Process ended before transfer completed"
             )
+
+            for transfer in updated_transfers:
+                await self.persist_transfer(job_id, transfer)
 
             self.processes.pop(job_id, None)
             self.tasks.pop(job_id, None)
 
             self.notify()
 
-    def handle_event(self, job_id, event):
+    async def handle_event(self, job_id, event):
         event_type = event.get("event")
 
         job = self.jobs[job_id]
@@ -135,17 +156,57 @@ class EngineManager:
                 self.devices[address] = {"name": event["name"], "address": address}
 
             case "error":
-                # Błąd sesji odbiorczej nie oznacza,
-                # że cały serwer przestał działać.
                 if job["kind"] != "server":
                     job["error"] = event["message"]
 
                 else:
                     job["last_error"] = event["message"]
 
-        self.transfer_manager.handle_event(job_id, event)
+        transfer = self.transfer_manager.handle_event(job_id, event)
+
+        if transfer is not None:
+            await self.persist_transfer(job_id, transfer)
 
         self.notify()
+
+    async def persist_transfer(self, job_id, transfer):
+        try:
+            await asyncio.to_thread(self.database.save_transfer, transfer)
+
+        except (sqlite3.Error, OSError) as error:
+            logger.exception("Failed to persist transfer history")
+
+            self.jobs[job_id]["storage_error"] = str(error)
+
+    async def get_history(self, limit=50, offset=0):
+        return await asyncio.to_thread(self.database.get_history, limit, offset)
+
+    async def update_settings(self, settings):
+        async with self.lock:
+            await asyncio.to_thread(self.database.update_settings, settings)
+
+            self.settings = deepcopy(settings)
+
+            self.notify()
+
+            return {
+                "settings": deepcopy(self.settings),
+                "server_restart_required": (self.server_restart_required()),
+            }
+
+    def server_restart_required(self):
+        for job_id in self.processes:
+            job = self.jobs[job_id]
+
+            if job["kind"] == "server":
+                effective = job["effective_settings"]
+
+                return any(
+                    effective[key] != self.settings[key]
+                    for key in ("device_name", "receive_directory")
+                )
+
+        return False
 
     async def start_server(self):
         return await self.start_job("server", ["server"])
@@ -204,6 +265,8 @@ class EngineManager:
             "jobs": deepcopy(list(self.jobs.values())),
             "devices": deepcopy(list(self.devices.values())),
             "transfers": self.transfer_manager.get_transfers(),
+            "settings": deepcopy(self.settings),
+            "server_restart_required": (self.server_restart_required()),
         }
 
     def subscribe(self):
