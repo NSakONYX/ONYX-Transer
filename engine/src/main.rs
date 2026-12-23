@@ -1,6 +1,7 @@
 mod server;
 mod client;
 mod protocol;
+mod transfer;
 
 use std::env;
 
@@ -10,7 +11,7 @@ fn main() {
     if args.len() < 2 {
         println!("Usage:");
         println!("  server");
-        println!("  client <address>");
+        println!("  client <address> <filepath>");
         return;
     }
 
@@ -22,12 +23,14 @@ fn main() {
         }
 
         "client" => {
-            if args.len() < 3 {
-                println!("Please provide server address.");
+            if args.len() < 4 {
+                println!("Please provide address and file path.");
                 return;
             }
 
-            if let Err(error) = client::start_client(&args[2]) {
+            if let Err(error) =
+                client::start_client(&args[2], &args[3])
+            {
                 println!("Client error: {}", error);
             }
         }
