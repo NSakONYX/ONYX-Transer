@@ -12,9 +12,12 @@ logger = logging.getLogger(__name__)
 
 
 class EngineManager:
-    def __init__(self, database, settings):
+    def __init__(self, database, settings, security):
         self.database = database
         self.settings = settings
+        self.security = security
+
+        self.pending_requests = {}
 
         self.bridge = EngineBridge()
         self.transfer_manager = TransferManager()
@@ -30,7 +33,7 @@ class EngineManager:
         self.lock = asyncio.Lock()
         self.closing = False
 
-    async def start_job(self, kind, arguments):
+    async def start_job(self, kind, arguments, peer_id=None):
         async with self.lock:
             if self.closing:
                 raise RuntimeError("Engine manager is shutting down")
@@ -54,6 +57,14 @@ class EngineManager:
                 "ONYX_DEVICE_NAME": self.settings["device_name"],
                 "ONYX_RECEIVE_DIRECTORY": self.settings["receive_directory"],
             }
+
+            environment.update(self.security.base_environment())
+
+            if kind == "server":
+                environment.update(self.security.server_environment())
+
+            if kind == "send":
+                environment.update(self.security.client_environment(peer_id))
 
             process = await self.bridge.start(arguments, environment)
 
@@ -136,6 +147,15 @@ class EngineManager:
             for transfer in updated_transfers:
                 await self.persist_transfer(job_id, transfer)
 
+            expired_requests = [
+                key
+                for key, request in self.pending_requests.items()
+                if request["job_id"] == job_id
+            ]
+
+            for key in expired_requests:
+                self.pending_requests.pop(key, None)
+
             self.processes.pop(job_id, None)
             self.tasks.pop(job_id, None)
 
@@ -153,7 +173,29 @@ class EngineManager:
             case "device_found":
                 address = event["address"]
 
-                self.devices[address] = {"name": event["name"], "address": address}
+                self.devices[address] = {
+                    "name": event["name"],
+                    "address": address,
+                    "peer_id": event["peer_id"],
+                }
+
+            case "incoming_request":
+                request_key = f"{job_id}:{event['request_id']}"
+
+                self.pending_requests[request_key] = {
+                    "id": request_key,
+                    "job_id": job_id,
+                    "request_id": event["request_id"],
+                    "peer_id": event["peer_id"],
+                    "filename": event["filename"],
+                    "total_bytes": event["total_bytes"],
+                    "status": "pending",
+                }
+
+            case "request_closed":
+                request_key = f"{job_id}:{event['request_id']}"
+
+                self.pending_requests.pop(request_key, None)
 
             case "error":
                 if job["kind"] != "server":
@@ -214,8 +256,10 @@ class EngineManager:
     async def discover(self):
         return await self.start_job("discover", ["discover"])
 
-    async def send_files(self, address, files):
-        return await self.start_job("send", ["client", address, *files])
+    async def send_files(self, address, files, peer_id):
+        return await self.start_job(
+            "send", ["client", address, *files], peer_id=peer_id
+        )
 
     async def stop_job(self, job_id):
         process = self.processes.get(job_id)
@@ -267,6 +311,7 @@ class EngineManager:
             "transfers": self.transfer_manager.get_transfers(),
             "settings": deepcopy(self.settings),
             "server_restart_required": (self.server_restart_required()),
+            "pending_requests": deepcopy(list(self.pending_requests.values())),
         }
 
     def subscribe(self):
@@ -291,3 +336,30 @@ class EngineManager:
             job_ids = list(self.processes)
 
         await asyncio.gather(*[self.stop_job(job_id) for job_id in job_ids])
+
+    async def approve_request(self, request_key, accept):
+        async with self.lock:
+            request = self.pending_requests.get(request_key)
+
+            if request is None:
+                raise ValueError("Incoming request not found or expired")
+
+            if request["status"] != "pending":
+                raise RuntimeError("Request already answered")
+
+            process = self.processes.get(request["job_id"])
+
+            if process is None:
+                raise RuntimeError("Server process unavailable")
+
+            request["status"] = "responded"
+
+            try:
+                await self.bridge.send_decision(process, request["request_id"], accept)
+
+            except (OSError, RuntimeError):
+                request["status"] = "pending"
+                raise
+
+            finally:
+                self.notify()

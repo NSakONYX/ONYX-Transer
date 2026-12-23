@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from .config import API_TOKEN
-from .models import SendRequest, SettingsUpdate
+from .models import ApprovalDecision, PairRequest, SendRequest, SettingsUpdate
 
 security = HTTPBearer(auto_error=False)
 
@@ -140,7 +140,7 @@ async def send_files(data: SendRequest, request: Request):
     address, files = await asyncio.to_thread(validate_send_request, data)
 
     try:
-        job_id = await manager.send_files(address, files)
+        job_id = await manager.send_files(address, files, data.peer_id)
 
         return {"job_id": job_id, "status": "accepted"}
 
@@ -149,6 +149,9 @@ async def send_files(data: SendRequest, request: Request):
 
     except OSError as error:
         raise HTTPException(status_code=503, detail=str(error))
+
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
 
 
 @router.get("/history")
@@ -206,3 +209,107 @@ async def update_settings(data: SettingsUpdate, request: Request):
         raise HTTPException(
             status_code=503, detail="Settings database unavailable"
         ) from error
+
+
+@router.get("/identity")
+async def get_identity(request: Request):
+    manager = request.app.state.manager
+
+    identity = await asyncio.to_thread(manager.security.identity)
+
+    identity["name"] = manager.settings["device_name"]
+
+    return identity
+
+
+@router.get("/peers")
+async def get_peers(request: Request):
+    manager = request.app.state.manager
+
+    peers = await asyncio.to_thread(manager.security.list_peers)
+
+    return [
+        {"name": peer["name"], "fingerprint": peer["fingerprint"]} for peer in peers
+    ]
+
+
+@router.post("/peers")
+async def pair_device(data: PairRequest, request: Request):
+    manager = request.app.state.manager
+
+    async with manager.lock:
+        if manager.processes:
+            raise HTTPException(
+                status_code=409, detail="Stop engine processes before pairing"
+            )
+
+        try:
+            peer = await asyncio.to_thread(
+                manager.security.add_peer,
+                data.name,
+                data.expected_fingerprint,
+                data.certificate_pem,
+                data.ca_pem,
+            )
+
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
+        except OSError as error:
+            raise HTTPException(
+                status_code=503, detail="Unable to save paired device"
+            ) from error
+
+    return {"name": peer["name"], "fingerprint": peer["fingerprint"]}
+
+
+@router.delete("/peers/{fingerprint}")
+async def remove_peer(fingerprint: str, request: Request):
+    manager = request.app.state.manager
+
+    async with manager.lock:
+        if manager.processes:
+            raise HTTPException(
+                status_code=409, detail="Stop engine processes before removing a peer"
+            )
+
+        try:
+            await asyncio.to_thread(manager.security.remove_peer, fingerprint)
+
+        except ValueError as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
+
+        except OSError as error:
+            raise HTTPException(
+                status_code=503, detail="Unable to remove paired device"
+            ) from error
+
+    return {"status": "removed"}
+
+
+@router.get("/requests")
+async def get_incoming_requests(request: Request):
+    manager = request.app.state.manager
+
+    return list(manager.pending_requests.values())
+
+
+@router.post("/requests/{request_id}/decision")
+async def decide_request(request_id: str, data: ApprovalDecision, request: Request):
+    manager = request.app.state.manager
+
+    try:
+        await manager.approve_request(request_id, data.accept)
+
+    except ValueError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+
+    except RuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+    except OSError as error:
+        raise HTTPException(
+            status_code=503, detail="Unable to communicate with engine"
+        ) from error
+
+    return {"status": "submitted"}

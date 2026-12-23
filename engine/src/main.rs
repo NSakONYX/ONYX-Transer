@@ -5,6 +5,8 @@ mod transfer;
 mod progress;
 mod discovery;
 mod events;
+mod tls;
+mod approval;
 
 use std::env;
 use std::io;
@@ -63,6 +65,7 @@ fn run() -> io::Result<()> {
                 emit(Event::DeviceFound {
                     name: &device.name,
                     address: &device.address.to_string(),
+                    peer_id: &device.peer_id,
                 });
             }
 

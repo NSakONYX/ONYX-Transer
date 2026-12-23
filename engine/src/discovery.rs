@@ -7,13 +7,14 @@ use std::time::{Duration, Instant};
 const DISCOVERY_PORT: u16 = 7879;
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
 
-const DISCOVERY_REQUEST: &[u8] = b"ONX3_DISCOVER";
-const RESPONSE_PREFIX: &str = "ONX3_DEVICE";
+const DISCOVERY_REQUEST: &[u8] = b"ONX4_DISCOVER";
+const RESPONSE_PREFIX: &str = "ONX4_DEVICE";
 
 #[derive(Debug)]
 pub struct DiscoveredDevice {
     pub name: String,
     pub address: SocketAddr,
+    pub peer_id: String,
 }
 
 fn get_device_name() -> String {
@@ -47,11 +48,29 @@ pub fn start_discovery_responder(
 
     let device_name = get_device_name();
 
+    let peer_id = env::var("ONYX_IDENTITY_ID")
+    .map_err(|error| {
+        io::Error::other(error.to_string())
+    })?;
+
+    if peer_id.len() != 64
+        || !peer_id.bytes().all(|byte| {
+            byte.is_ascii_hexdigit()
+                && !byte.is_ascii_uppercase()
+        })
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid device identity",
+        ));
+    }
+
     let response = format!(
-        "{}|{}|{}",
+        "{}|{}|{}|{}",
         RESPONSE_PREFIX,
         device_name,
-        tcp_port
+        tcp_port,
+        peer_id,
     );
 
     thread::Builder::new()
@@ -163,7 +182,7 @@ fn parse_response(
 
     let parts: Vec<&str> = response.split('|').collect();
 
-    if parts.len() != 3 || parts[0] != RESPONSE_PREFIX {
+    if parts.len() != 4 || parts[0] != RESPONSE_PREFIX {
         return None;
     }
 
@@ -185,11 +204,23 @@ fn parse_response(
         return None;
     }
 
+    let peer_id = parts[3];
+
+    if peer_id.len() != 64
+        || !peer_id.bytes().all(|byte| {
+            byte.is_ascii_hexdigit()
+                && !byte.is_ascii_uppercase()
+        })
+    {
+        return None;
+    }
+
     address.set_port(port);
 
     Some(DiscoveredDevice {
         name: name.to_string(),
         address,
+        peer_id: peer_id.to_string(),
     })
 }
 
@@ -202,13 +233,21 @@ mod tests {
         let address: SocketAddr =
             "192.168.1.15:7879".parse().unwrap();
 
+        let fingerprint = "a".repeat(64);
+
+        let response = format!(
+            "ONX4_DEVICE|Legion-5|7878|{}",
+            fingerprint
+        );
+
         let device = parse_response(
-            b"ONX3_DEVICE|Legion-5|7878",
+            response.as_bytes(),
             address,
         )
         .unwrap();
 
         assert_eq!(device.name, "Legion-5");
+        assert_eq!(device.peer_id, fingerprint);
 
         assert_eq!(
             device.address.to_string(),
@@ -235,9 +274,28 @@ mod tests {
         let address: SocketAddr =
             "127.0.0.1:7879".parse().unwrap();
 
+        let response = format!(
+            "ONX4_DEVICE|Test|99999|{}",
+            "a".repeat(64)
+        );
+
         assert!(
             parse_response(
-                b"ONX3_DEVICE|Test|99999",
+                response.as_bytes(),
+                address,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn invalid_peer_fingerprint() {
+        let address: SocketAddr =
+            "127.0.0.1:7879".parse().unwrap();
+
+        assert!(
+            parse_response(
+                b"ONX4_DEVICE|Test|7878|invalid",
                 address,
             )
             .is_none()

@@ -1,8 +1,24 @@
 from pydantic import BaseModel, Field
 
 
+class PairRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+
+    expected_fingerprint: str = Field(pattern=r"^[a-fA-F0-9]{64}$")
+
+    certificate_pem: str = Field(min_length=1, max_length=32768)
+
+    ca_pem: str = Field(min_length=1, max_length=32768)
+
+
+class ApprovalDecision(BaseModel):
+    accept: bool = Field(strict=True)
+
+
 class SendRequest(BaseModel):
     address: str = Field(min_length=3, max_length=100)
+
+    peer_id: str = Field(pattern=r"^[a-f0-9]{64}$")
 
     files: list[str] = Field(min_length=1, max_length=256)
 

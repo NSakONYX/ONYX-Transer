@@ -1,0 +1,204 @@
+use std::collections::HashSet;
+use std::env;
+use std::fs::File;
+use std::io::{self, BufReader};
+use std::net::TcpStream;
+use std::sync::Arc;
+
+use rustls::pki_types::{
+    CertificateDer,
+    PrivateKeyDer,
+    ServerName,
+};
+
+use rustls::server::WebPkiClientVerifier;
+
+use rustls::{
+    ClientConfig,
+    ClientConnection,
+    RootCertStore,
+    ServerConfig,
+    ServerConnection,
+    StreamOwned,
+};
+
+use sha2::{Digest, Sha256};
+
+pub type ClientTls = StreamOwned<ClientConnection, TcpStream>;
+pub type ServerTls = StreamOwned<ServerConnection, TcpStream>;
+
+const TLS_NAME: &str = "onyx.invalid";
+
+fn tls_error(error: impl std::fmt::Display) -> io::Error {
+    io::Error::other(error.to_string())
+}
+
+fn config_value(name: &str) -> io::Result<String> {
+    env::var(name).map_err(tls_error)
+}
+
+fn load_certificates(
+    variable: &str,
+) -> io::Result<Vec<CertificateDer<'static>>> {
+    let path = config_value(variable)?;
+
+    let mut reader = BufReader::new(File::open(path)?);
+
+    rustls_pemfile::certs(&mut reader).collect()
+}
+
+fn load_private_key() -> io::Result<PrivateKeyDer<'static>> {
+    let path = config_value("ONYX_TLS_KEY")?;
+
+    let mut reader = BufReader::new(File::open(path)?);
+
+    rustls_pemfile::private_key(&mut reader)?
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "TLS private key missing",
+            )
+        })
+}
+
+fn load_roots() -> io::Result<RootCertStore> {
+    let mut roots = RootCertStore::empty();
+
+    for certificate in load_certificates("ONYX_TLS_CA")? {
+        roots.add(certificate).map_err(tls_error)?;
+    }
+
+    Ok(roots)
+}
+
+fn peer_fingerprint(
+    certificates: Option<&[CertificateDer<'_>]>,
+) -> io::Result<String> {
+    let certificate = certificates
+        .and_then(|certificates| certificates.first())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Peer certificate missing",
+            )
+        })?;
+
+    let hash = Sha256::digest(certificate.as_ref());
+
+    Ok(format!("{:x}", hash))
+}
+
+pub struct ServerSecurity {
+    config: Arc<ServerConfig>,
+    allowed_peers: HashSet<String>,
+}
+
+impl ServerSecurity {
+    pub fn new() -> io::Result<Self> {
+        let roots = load_roots()?;
+
+        let verifier = WebPkiClientVerifier::builder(
+            Arc::new(roots),
+        )
+        .build()
+        .map_err(tls_error)?;
+
+        let config = ServerConfig::builder_with_protocol_versions(
+            &[&rustls::version::TLS13],
+        )
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(
+            load_certificates("ONYX_TLS_CERT")?,
+            load_private_key()?,
+        )
+        .map_err(tls_error)?;
+
+        let allowed_peers = config_value("ONYX_ALLOWED_PEERS")?
+            .split(',')
+            .map(String::from)
+            .collect();
+
+        Ok(Self {
+            config: Arc::new(config),
+            allowed_peers,
+        })
+    }
+
+    pub fn accept(
+        &self,
+        socket: TcpStream,
+    ) -> io::Result<(ServerTls, String)> {
+        let connection = ServerConnection::new(
+            Arc::clone(&self.config),
+        )
+        .map_err(tls_error)?;
+
+        let mut stream = StreamOwned::new(
+            connection,
+            socket,
+        );
+
+        while stream.conn.is_handshaking() {
+            stream.conn.complete_io(&mut stream.sock)?;
+        }
+
+        let fingerprint = peer_fingerprint(
+            stream.conn.peer_certificates(),
+        )?;
+
+        if !self.allowed_peers.contains(&fingerprint) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Peer is not paired",
+            ));
+        }
+
+        Ok((stream, fingerprint))
+    }
+}
+
+pub fn connect(socket: TcpStream) -> io::Result<ClientTls> {
+    let config = ClientConfig::builder_with_protocol_versions(
+        &[&rustls::version::TLS13],
+    )
+    .with_root_certificates(load_roots()?)
+    .with_client_auth_cert(
+        load_certificates("ONYX_TLS_CERT")?,
+        load_private_key()?,
+    )
+    .map_err(tls_error)?;
+
+    let server_name = ServerName::try_from(TLS_NAME)
+        .map_err(tls_error)?
+        .to_owned();
+
+    let connection = ClientConnection::new(
+        Arc::new(config),
+        server_name,
+    )
+    .map_err(tls_error)?;
+
+    let mut stream = StreamOwned::new(
+        connection,
+        socket,
+    );
+
+    while stream.conn.is_handshaking() {
+        stream.conn.complete_io(&mut stream.sock)?;
+    }
+
+    let fingerprint = peer_fingerprint(
+        stream.conn.peer_certificates(),
+    )?;
+
+    let expected = config_value("ONYX_EXPECTED_PEER")?;
+
+    if fingerprint != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Server certificate fingerprint mismatch",
+        ));
+    }
+
+    Ok(stream)
+}

@@ -1,6 +1,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use crate::approval;
+use crate::tls::{ClientTls, ServerTls};
 use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
@@ -26,7 +27,7 @@ const BUFFER_SIZE: usize = 64 * 1024;
 const MAX_FILE_SIZE: u64 = 1024 * 1024 * 1024 * 1024;
 
 pub fn send_file(
-    stream: &mut TcpStream,
+    stream: &mut ClientTls,
     path: &Path,
 ) -> io::Result<()> {
     let mut file = File::open(path)?;
@@ -47,7 +48,7 @@ pub fn send_file(
     validate_filename(&filename)?;
     validate_filesize(filesize)?;
 
-    let peer = stream.peer_addr()?.to_string();
+    let peer = stream.sock.peer_addr()?.to_string();
 
     let info = TransferInfo::new(
         &filename,
@@ -111,12 +112,16 @@ pub fn send_file(
 }
 
 pub fn receive_file(
-    stream: &mut TcpStream,
+    stream: &mut ServerTls,
     directory: &Path,
+    peer_id: &str,
 ) -> io::Result<PathBuf> {
-    match receive_file_inner(stream, directory) {
+    match receive_file_inner(stream, directory, peer_id) {
         Ok(path) => {
-            send_status(stream, TransferStatus::Complete)?;
+            send_status(
+                stream,
+                TransferStatus::Complete,
+            )?;
 
             Ok(path)
         }
@@ -133,15 +138,22 @@ pub fn receive_file(
 }
 
 fn receive_file_inner(
-    stream: &mut TcpStream,
+    stream: &mut ServerTls,
     directory: &Path,
+    peer_id: &str,
 ) -> io::Result<PathBuf> {
     let header = receive_header(stream)?;
 
     validate_filename(&header.filename)?;
     validate_filesize(header.filesize)?;
 
-    let peer = stream.peer_addr()?.to_string();
+    approval::request(
+        peer_id,
+        &header.filename,
+        header.filesize,
+    )?;
+
+    let peer = stream.sock.peer_addr()?.to_string();
 
     let info = TransferInfo::new(
         &header.filename,

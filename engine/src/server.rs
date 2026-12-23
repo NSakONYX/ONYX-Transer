@@ -1,10 +1,13 @@
 use std::io;
 use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
-use std::path::PathBuf;
 
+use crate::approval;
 use crate::discovery::start_discovery_responder;
+use crate::events::{Event, emit};
 
 use crate::protocol::{
     TransferStatus,
@@ -12,16 +15,20 @@ use crate::protocol::{
     send_status,
 };
 
+use crate::tls::ServerSecurity;
 use crate::transfer::receive_file;
-use crate::events::{Event, emit};
 
 const MAX_CONNECTIONS: usize = 4;
 const TCP_PORT: u16 = 7878;
 
 pub fn start_server() -> io::Result<()> {
+    let security = Arc::new(ServerSecurity::new()?);
+
     let listener = TcpListener::bind(
         ("0.0.0.0", TCP_PORT),
     )?;
+
+    let _approval_thread = approval::start_reader()?;
 
     let _discovery_thread =
         start_discovery_responder(TCP_PORT)?;
@@ -34,40 +41,29 @@ pub fn start_server() -> io::Result<()> {
         max_connections: MAX_CONNECTIONS,
     });
 
-    eprintln!("TCP server started on port {}.", TCP_PORT);
-    eprintln!("UDP discovery started on port 7879.");
-    eprintln!("Maximum connections: {}", MAX_CONNECTIONS);
-    eprintln!("Waiting for connections...");
+    eprintln!("Secure TLS server started on port {}.", TCP_PORT);
 
     loop {
         match listener.accept() {
-            Ok((mut stream, address)) => {
+            Ok((socket, address)) => {
                 cleanup_workers(&mut workers);
 
                 if workers.len() >= MAX_CONNECTIONS {
                     eprintln!(
-                        "Connection rejected: {} - server busy",
-                        address
-                    );
-
-                    let _ = stream.set_write_timeout(
-                        Some(Duration::from_secs(1)),
-                    );
-
-                    let _ = send_status(
-                        &mut stream,
-                        TransferStatus::Rejected,
+                        "Connection rejected: server busy"
                     );
 
                     continue;
                 }
 
-                eprintln!("\nConnected device: {}", address);
+                let security = Arc::clone(&security);
 
                 let worker = thread::Builder::new()
                     .name(format!("recv-{}", address))
                     .spawn(move || {
-                        if let Err(error) = handle_client(stream) {
+                        if let Err(error) =
+                            handle_client(socket, &security)
+                        {
                             emit(Event::Error {
                                 context: "receive_session",
                                 message: &error.to_string(),
@@ -89,17 +85,11 @@ pub fn start_server() -> io::Result<()> {
                 match worker {
                     Ok(handle) => {
                         workers.push(handle);
-
-                        eprintln!(
-                            "Active connections: {}/{}",
-                            workers.len(),
-                            MAX_CONNECTIONS
-                        );
                     }
 
                     Err(error) => {
                         eprintln!(
-                            "Failed to create worker: {}",
+                            "Worker creation failed: {}",
                             error
                         );
                     }
@@ -129,14 +119,22 @@ fn cleanup_workers(workers: &mut Vec<JoinHandle<()>>) {
     }
 }
 
-fn handle_client(mut stream: TcpStream) -> io::Result<()> {
-    stream.set_read_timeout(
+fn handle_client(
+    socket: TcpStream,
+    security: &ServerSecurity,
+) -> io::Result<()> {
+    socket.set_read_timeout(
         Some(Duration::from_secs(30)),
     )?;
 
-    stream.set_write_timeout(
+    socket.set_write_timeout(
         Some(Duration::from_secs(30)),
     )?;
+
+    let (mut stream, peer_id) =
+        security.accept(socket)?;
+
+    eprintln!("Authenticated peer: {}", peer_id);
 
     let receive_directory = std::env::var_os(
         "ONYX_RECEIVE_DIRECTORY",
@@ -144,7 +142,9 @@ fn handle_client(mut stream: TcpStream) -> io::Result<()> {
     .map(PathBuf::from)
     .unwrap_or_else(|| PathBuf::from("received"));
 
-    let file_count = match receive_session_header(&mut stream) {
+    let file_count = match receive_session_header(
+        &mut stream,
+    ) {
         Ok(count) => count,
 
         Err(error) => {
@@ -162,11 +162,9 @@ fn handle_client(mut stream: TcpStream) -> io::Result<()> {
         TransferStatus::Ready,
     )?;
 
-    eprintln!("Incoming session: {} file(s).", file_count);
-
     for index in 0..file_count {
         eprintln!(
-            "\nReceiving file {}/{}",
+            "Receiving file {}/{}",
             index + 1,
             file_count
         );
@@ -174,12 +172,11 @@ fn handle_client(mut stream: TcpStream) -> io::Result<()> {
         let path = receive_file(
             &mut stream,
             &receive_directory,
+            &peer_id,
         )?;
 
         eprintln!("Saved to: {}", path.display());
     }
-
-    eprintln!("Transfer session completed.");
 
     Ok(())
 }

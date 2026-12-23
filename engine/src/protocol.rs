@@ -1,7 +1,7 @@
 use std::io::{self, Read, Write};
 
-const MAGIC_BYTES: &[u8; 4] = b"ONX3";
-const MAX_FILENAME_LENGTH: usize = 255;
+const MAGIC_BYTES: &[u8; 4] = b"ONX4";
+const SESSION_MAGIC: &[u8; 4] = b"ONB4";
 const SESSION_MAGIC: &[u8; 4] = b"ONB3";
 const MAX_FILES_PER_SESSION: usize = 256;
 

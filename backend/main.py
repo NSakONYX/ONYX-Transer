@@ -7,9 +7,10 @@ import uvicorn
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 
 from .api import router
-from .config import API_HOST, API_PORT, API_TOKEN, CONFIGURED_TOKEN
+from .config import API_HOST, API_PORT, API_TOKEN, CONFIGURED_TOKEN, DATA_DIRECTORY
 from .database import Database
 from .engine_manager import EngineManager
+from .security import DeviceSecurity
 
 
 @asynccontextmanager
@@ -20,7 +21,11 @@ async def lifespan(app: FastAPI):
 
     settings = await asyncio.to_thread(database.get_settings)
 
-    app.state.manager = EngineManager(database, settings)
+    security = DeviceSecurity(DATA_DIRECTORY / "security")
+
+    await asyncio.to_thread(security.initialize)
+
+    app.state.manager = EngineManager(database, settings, security)
 
     if CONFIGURED_TOKEN is None:
         print(f"Local development API token: {API_TOKEN}", file=sys.stderr)

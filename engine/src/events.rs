@@ -53,6 +53,7 @@ pub enum Event<'a> {
     DeviceFound {
         name: &'a str,
         address: &'a str,
+        peer_id: &'a str,
     },
 
     DiscoveryCompleted {
@@ -84,6 +85,18 @@ pub enum Event<'a> {
     Error {
         context: &'a str,
         message: &'a str,
+    },
+
+    IncomingRequest {
+        request_id: u64,
+        peer_id: &'a str,
+        filename: &'a str,
+        total_bytes: u64,
+    },
+
+    RequestClosed {
+        request_id: u64,
+        decision: &'a str,
     },
 }
 

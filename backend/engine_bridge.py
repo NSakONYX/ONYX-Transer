@@ -21,7 +21,11 @@ class EngineBridge:
             *arguments,
             cwd=str(ENGINE_DIRECTORY),
             env=process_environment,
-            stdin=asyncio.subprocess.DEVNULL,
+            stdin=(
+                asyncio.subprocess.PIPE
+                if arguments[0] == "server"
+                else asyncio.subprocess.DEVNULL
+            ),
             stdout=asyncio.subprocess.PIPE,
             limit=262144,
         )
@@ -45,3 +49,19 @@ class EngineBridge:
                 raise TypeError("Invalid engine event")
 
             yield event
+
+    @staticmethod
+    async def send_decision(process, request_id, accept):
+        if process.stdin is None:
+            raise RuntimeError("Engine stdin unavailable")
+
+        if process.returncode is not None:
+            raise RuntimeError("Engine process already finished")
+
+        command = {"request_id": request_id, "accept": accept}
+
+        data = (json.dumps(command) + "\n").encode("utf-8")
+
+        process.stdin.write(data)
+
+        await process.stdin.drain()
