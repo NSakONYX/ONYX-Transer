@@ -3,6 +3,7 @@ mod client;
 mod protocol;
 mod transfer;
 mod progress;
+mod discovery;
 
 use std::env;
 
@@ -13,6 +14,7 @@ fn main() {
         println!("Usage:");
         println!("  server");
         println!("  client <address> <filepath>");
+        println!("  discover");
         return;
     }
 
@@ -33,6 +35,31 @@ fn main() {
                 client::start_client(&args[2], &args[3])
             {
                 println!("Client error: {}", error);
+            }
+        }
+
+        "discover" => {
+            println!("Searching for ONYX devices...");
+
+            match discovery::discover_devices() {
+                Ok(devices) => {
+                    println!(
+                        "\nFound {} device(s):\n",
+                        devices.len()
+                    );
+
+                    for device in devices {
+                        println!(
+                            "{:<25} {}",
+                            device.name,
+                            device.address
+                        );
+                    }
+                }
+
+                Err(error) => {
+                    println!("Discovery error: {}", error);
+                }
             }
         }
 

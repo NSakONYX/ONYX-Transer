@@ -1,6 +1,6 @@
 use std::io::{self, Read, Write};
 
-const MAGIC_BYTES: &[u8; 4] = b"ONX1";
+const MAGIC_BYTES: &[u8; 4] = b"ONX2";
 const MAX_FILENAME_LENGTH: usize = 255;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -105,4 +105,46 @@ mod tests {
         assert_eq!(original, received);
         assert_eq!(buffer.len(), 23);
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TransferStatus {
+    Rejected = 0,
+    Ready = 1,
+    Complete = 2,
+}
+
+pub fn send_status(
+    stream: &mut impl Write,
+    status: TransferStatus,
+) -> io::Result<()> {
+    stream.write_all(&[status as u8])?;
+
+    Ok(())
+}
+
+pub fn expect_status(
+    stream: &mut impl Read,
+    expected: TransferStatus,
+) -> io::Result<()> {
+    let mut buffer = [0u8; 1];
+
+    stream.read_exact(&mut buffer)?;
+
+    if buffer[0] == TransferStatus::Rejected as u8 {
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            "Transfer rejected by receiver",
+        ));
+    }
+
+    if buffer[0] != expected as u8 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Unexpected transfer status",
+        ));
+    }
+
+    Ok(())
 }

@@ -2,8 +2,17 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
+use sha2::{Digest, Sha256};
 
-use crate::protocol::{FileHeader, send_header, receive_header};
+use crate::protocol::{
+    FileHeader,
+    TransferStatus,
+    send_header,
+    receive_header,
+    send_status,
+    expect_status,
+};
+
 use crate::progress::TransferProgress;
 
 const BUFFER_SIZE: usize = 64 * 1024;
@@ -38,25 +47,55 @@ pub fn send_file(
 
     send_header(stream, &header)?;
 
-    let bytes_sent = copy_with_progress(
+    println!("Waiting for receiver...");
+
+    expect_status(stream, TransferStatus::Ready)?;
+
+    println!("Receiver accepted the transfer.");
+
+    let (bytes_sent, hash) = copy_with_progress(
         &mut file,
         stream,
         filesize,
     )?;
 
-    if bytes_sent != filesize {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "Incomplete file transfer",
-        ));
-    }
-
     println!("Sent {} bytes.", bytes_sent);
+
+    stream.write_all(&hash)?;
+
+    println!("SHA-256: {}", hash_to_hex(&hash));
+    println!("Waiting for integrity verification...");
+
+    expect_status(stream, TransferStatus::Complete)?;
+
+    println!("Transfer verified by receiver.");
 
     Ok(())
 }
 
 pub fn receive_file(
+    stream: &mut TcpStream,
+    directory: &Path,
+) -> io::Result<PathBuf> {
+    match receive_file_inner(stream, directory) {
+        Ok(path) => {
+            send_status(stream, TransferStatus::Complete)?;
+
+            Ok(path)
+        }
+
+        Err(error) => {
+            let _ = send_status(
+                stream,
+                TransferStatus::Rejected,
+            );
+
+            Err(error)
+        }
+    }
+}
+
+fn receive_file_inner(
     stream: &mut TcpStream,
     directory: &Path,
 ) -> io::Result<PathBuf> {
@@ -78,20 +117,40 @@ pub fn receive_file(
     println!("File size: {} bytes", header.filesize);
 
     let result = (|| -> io::Result<()> {
-        let bytes_received = copy_with_progress(
-            stream,
-            &mut file,
-            header.filesize,
-        )?;
+        send_status(stream, TransferStatus::Ready)?;
 
-        if bytes_received != header.filesize {
+        let (bytes_received, calculated_hash) =
+            copy_with_progress(
+                stream,
+                &mut file,
+                header.filesize,
+            )?;
+
+        let mut received_hash = [0u8; 32];
+
+        stream.read_exact(&mut received_hash)?;
+
+        println!("Received bytes: {}", bytes_received);
+        println!(
+            "Expected SHA-256: {}",
+            hash_to_hex(&received_hash)
+        );
+        println!(
+            "Calculated SHA-256: {}",
+            hash_to_hex(&calculated_hash)
+        );
+
+        if received_hash != calculated_hash {
             return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "Incomplete file transfer",
+                io::ErrorKind::InvalidData,
+                "SHA-256 integrity verification failed",
             ));
         }
 
         file.flush()?;
+        file.sync_all()?;
+
+        println!("File integrity verified.");
 
         Ok(())
     })();
@@ -158,11 +217,12 @@ fn copy_with_progress(
     reader: &mut impl Read,
     writer: &mut impl Write,
     filesize: u64,
-) -> io::Result<u64> {
+) -> io::Result<(u64, [u8; 32])> {
     let mut buffer = vec![0u8; BUFFER_SIZE];
     let mut transferred = 0u64;
 
     let mut progress = TransferProgress::new(filesize);
+    let mut hasher = Sha256::new();
 
     while transferred < filesize {
         let remaining = filesize - transferred;
@@ -180,7 +240,11 @@ fn copy_with_progress(
             ));
         }
 
-        writer.write_all(&buffer[..bytes_read])?;
+        let chunk = &buffer[..bytes_read];
+
+        writer.write_all(chunk)?;
+
+        hasher.update(chunk);
 
         transferred += bytes_read as u64;
 
@@ -189,5 +253,55 @@ fn copy_with_progress(
 
     progress.finish();
 
-    Ok(transferred)
+    let hash: [u8; 32] = hasher.finalize().into();
+
+    Ok((transferred, hash))
+}
+
+fn hash_to_hex(hash: &[u8; 32]) -> String {
+    hash.iter()
+        .map(|byte| format!("{:02x}", byte))
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transfer_integrity() {
+        let mut source = &b"abc"[..];
+        let mut destination = Vec::new();
+
+        let (bytes, hash) = copy_with_progress(
+            &mut source,
+            &mut destination,
+            3,
+        )
+        .unwrap();
+
+        assert_eq!(bytes, 3);
+
+        assert_eq!(destination.as_slice(), b"abc");
+
+        assert_eq!(
+            hash_to_hex(&hash),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn incomplete_transfer() {
+        let mut source = &b"abc"[..];
+        let mut destination = Vec::new();
+
+        let result = copy_with_progress(
+            &mut source,
+            &mut destination,
+            10,
+        );
+
+        assert!(result.is_err());
+    }
 }
