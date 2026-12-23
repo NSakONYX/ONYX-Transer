@@ -1,5 +1,8 @@
 use std::net::{TcpListener, TcpStream};
-use std::io::Read;
+use std::path::Path;
+use std::time::Duration;
+
+use crate::transfer::receive_file;
 
 pub fn start_server() -> std::io::Result<()> {
     let listener = TcpListener::bind("0.0.0.0:7878")?;
@@ -27,25 +30,17 @@ pub fn start_server() -> std::io::Result<()> {
 }
 
 fn handle_client(mut stream: TcpStream) -> std::io::Result<()> {
-    let mut buffer = [0u8; 4096];
-    let mut received_data = Vec::new();
+    stream.set_read_timeout(
+        Some(Duration::from_secs(30)),
+    )?;
 
-    loop {
-        let bytes_read = stream.read(&mut buffer)?;
+    let path = receive_file(
+        &mut stream,
+        Path::new("received"),
+    )?;
 
-        if bytes_read == 0 {
-            break;
-        }
-
-        received_data.extend_from_slice(&buffer[..bytes_read]);
-    }
-
-    println!(
-        "Received message: {}",
-        String::from_utf8_lossy(&received_data)
-    );
-
-    println!("Received bytes: {}", received_data.len());
+    println!("File received successfully.");
+    println!("Saved to: {}", path.display());
 
     Ok(())
 }

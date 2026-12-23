@@ -2,6 +2,7 @@ mod server;
 mod client;
 mod protocol;
 mod transfer;
+mod progress;
 
 use std::env;
 

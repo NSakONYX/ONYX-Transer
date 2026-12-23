@@ -4,14 +4,16 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 
 use crate::protocol::{FileHeader, send_header, receive_header};
+use crate::progress::TransferProgress;
 
+const BUFFER_SIZE: usize = 64 * 1024;
 const MAX_FILE_SIZE: u64 = 1024 * 1024 * 1024 * 1024;
 
 pub fn send_file(
     stream: &mut TcpStream,
     path: &Path,
 ) -> io::Result<()> {
-    let file = File::open(path)?;
+    let mut file = File::open(path)?;
 
     let filename = path
         .file_name()
@@ -36,9 +38,10 @@ pub fn send_file(
 
     send_header(stream, &header)?;
 
-    let bytes_sent = io::copy(
-        &mut file.take(filesize),
+    let bytes_sent = copy_with_progress(
+        &mut file,
         stream,
+        filesize,
     )?;
 
     if bytes_sent != filesize {
@@ -75,9 +78,10 @@ pub fn receive_file(
     println!("File size: {} bytes", header.filesize);
 
     let result = (|| -> io::Result<()> {
-        let bytes_received = io::copy(
-            &mut stream.take(header.filesize),
+        let bytes_received = copy_with_progress(
+            stream,
             &mut file,
+            header.filesize,
         )?;
 
         if bytes_received != header.filesize {
@@ -148,4 +152,42 @@ fn validate_filesize(filesize: u64) -> io::Result<()> {
     }
 
     Ok(())
+}
+
+fn copy_with_progress(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    filesize: u64,
+) -> io::Result<u64> {
+    let mut buffer = vec![0u8; BUFFER_SIZE];
+    let mut transferred = 0u64;
+
+    let mut progress = TransferProgress::new(filesize);
+
+    while transferred < filesize {
+        let remaining = filesize - transferred;
+
+        let bytes_to_read =
+            remaining.min(BUFFER_SIZE as u64) as usize;
+
+        let bytes_read =
+            reader.read(&mut buffer[..bytes_to_read])?;
+
+        if bytes_read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "Incomplete file transfer",
+            ));
+        }
+
+        writer.write_all(&buffer[..bytes_read])?;
+
+        transferred += bytes_read as u64;
+
+        progress.update(bytes_read as u64);
+    }
+
+    progress.finish();
+
+    Ok(transferred)
 }
