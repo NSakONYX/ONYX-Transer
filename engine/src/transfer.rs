@@ -13,6 +13,13 @@ use crate::protocol::{
     expect_status,
 };
 
+use crate::events::{
+    Direction,
+    Event,
+    TransferInfo,
+    emit,
+};
+
 use crate::progress::TransferProgress;
 
 const BUFFER_SIZE: usize = 64 * 1024;
@@ -40,37 +47,67 @@ pub fn send_file(
     validate_filename(&filename)?;
     validate_filesize(filesize)?;
 
+    let peer = stream.peer_addr()?.to_string();
+
+    let info = TransferInfo::new(
+        &filename,
+        filesize,
+        Direction::Send,
+        &peer,
+    );
+
     let header = FileHeader {
         filename,
         filesize,
     };
 
-    send_header(stream, &header)?;
+    emit(Event::TransferStarted {
+        transfer: &info,
+    });
 
-    println!("Waiting for receiver...");
+    let result = (|| -> io::Result<[u8; 32]> {
+        send_header(stream, &header)?;
 
-    expect_status(stream, TransferStatus::Ready)?;
+        expect_status(
+            stream,
+            TransferStatus::Ready,
+        )?;
 
-    println!("Receiver accepted the transfer.");
+        let (_, hash) = copy_with_progress(
+            &mut file,
+            stream,
+            &info,
+        )?;
 
-    let (bytes_sent, hash) = copy_with_progress(
-        &mut file,
-        stream,
-        filesize,
-    )?;
+        stream.write_all(&hash)?;
 
-    println!("Sent {} bytes.", bytes_sent);
+        expect_status(
+            stream,
+            TransferStatus::Complete,
+        )?;
 
-    stream.write_all(&hash)?;
+        Ok(hash)
+    })();
 
-    println!("SHA-256: {}", hash_to_hex(&hash));
-    println!("Waiting for integrity verification...");
+    match result {
+        Ok(hash) => {
+            emit(Event::TransferCompleted {
+                transfer: &info,
+                sha256: &hash_to_hex(&hash),
+            });
 
-    expect_status(stream, TransferStatus::Complete)?;
+            Ok(())
+        }
 
-    println!("Transfer verified by receiver.");
+        Err(error) => {
+            emit(Event::TransferFailed {
+                transfer: &info,
+                message: &error.to_string(),
+            });
 
-    Ok(())
+            Err(error)
+        }
+    }
 }
 
 pub fn receive_file(
@@ -104,6 +141,15 @@ fn receive_file_inner(
     validate_filename(&header.filename)?;
     validate_filesize(header.filesize)?;
 
+    let peer = stream.peer_addr()?.to_string();
+
+    let info = TransferInfo::new(
+        &header.filename,
+        header.filesize,
+        Direction::Receive,
+        &peer,
+    );
+
     fs::create_dir_all(directory)?;
 
     let path = directory.join(&header.filename);
@@ -113,34 +159,24 @@ fn receive_file_inner(
         .create_new(true)
         .open(&path)?;
 
-    println!("Receiving file: {}", header.filename);
-    println!("File size: {} bytes", header.filesize);
+    emit(Event::TransferStarted {
+        transfer: &info,
+    });
 
-    let result = (|| -> io::Result<()> {
+    let result = (|| -> io::Result<[u8; 32]> {
         send_status(stream, TransferStatus::Ready)?;
 
-        let (bytes_received, calculated_hash) =
-            copy_with_progress(
-                stream,
-                &mut file,
-                header.filesize,
-            )?;
+        let (_, calculated_hash) = copy_with_progress(
+            stream,
+            &mut file,
+            &info,
+        )?;
 
         let mut received_hash = [0u8; 32];
 
         stream.read_exact(&mut received_hash)?;
 
-        println!("Received bytes: {}", bytes_received);
-        println!(
-            "Expected SHA-256: {}",
-            hash_to_hex(&received_hash)
-        );
-        println!(
-            "Calculated SHA-256: {}",
-            hash_to_hex(&calculated_hash)
-        );
-
-        if received_hash != calculated_hash {
+        if calculated_hash != received_hash {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "SHA-256 integrity verification failed",
@@ -150,19 +186,32 @@ fn receive_file_inner(
         file.flush()?;
         file.sync_all()?;
 
-        println!("File integrity verified.");
-
-        Ok(())
+        Ok(calculated_hash)
     })();
 
     drop(file);
 
-    if let Err(error) = result {
-        let _ = fs::remove_file(&path);
-        return Err(error);
-    }
+    match result {
+        Ok(hash) => {
+            emit(Event::TransferCompleted {
+                transfer: &info,
+                sha256: &hash_to_hex(&hash),
+            });
 
-    Ok(path)
+            Ok(path)
+        }
+
+        Err(error) => {
+            let _ = fs::remove_file(&path);
+
+            emit(Event::TransferFailed {
+                transfer: &info,
+                message: &error.to_string(),
+            });
+
+            Err(error)
+        }
+    }
 }
 
 fn validate_filename(filename: &str) -> io::Result<()> {
@@ -216,12 +265,14 @@ fn validate_filesize(filesize: u64) -> io::Result<()> {
 fn copy_with_progress(
     reader: &mut impl Read,
     writer: &mut impl Write,
-    filesize: u64,
+    info: &TransferInfo,
 ) -> io::Result<(u64, [u8; 32])> {
+    let filesize = info.total_bytes;
+
     let mut buffer = vec![0u8; BUFFER_SIZE];
     let mut transferred = 0u64;
 
-    let mut progress = TransferProgress::new(filesize);
+    let mut progress = TransferProgress::new(info);
     let mut hasher = Sha256::new();
 
     while transferred < filesize {
@@ -274,10 +325,17 @@ mod tests {
         let mut source = &b"abc"[..];
         let mut destination = Vec::new();
 
+        let info = TransferInfo::new(
+            "test.txt",
+            3,
+            Direction::Send,
+            "test",
+        );
+
         let (bytes, hash) = copy_with_progress(
             &mut source,
             &mut destination,
-            3,
+            &info,
         )
         .unwrap();
 
@@ -296,10 +354,17 @@ mod tests {
         let mut source = &b"abc"[..];
         let mut destination = Vec::new();
 
+        let info = TransferInfo::new(
+            "test.txt",
+            10,
+            Direction::Send,
+            "test",
+        );
+
         let result = copy_with_progress(
             &mut source,
             &mut destination,
-            10,
+            &info,
         );
 
         assert!(result.is_err());

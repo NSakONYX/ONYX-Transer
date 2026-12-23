@@ -66,7 +66,7 @@ pub fn start_discovery_responder(
                                 response.as_bytes(),
                                 address,
                             ) {
-                                println!(
+                                eprintln!(
                                     "Discovery response error: {}",
                                     error
                                 );
@@ -79,7 +79,7 @@ pub fn start_discovery_responder(
                             continue;
                         }
 
-                        println!("Discovery error: {}", error);
+                        eprintln!("Discovery error: {}", error);
                         break;
                     }
                 }
@@ -101,7 +101,7 @@ pub fn discover_devices() -> io::Result<Vec<DiscoveredDevice>> {
         DISCOVERY_REQUEST,
         ("255.255.255.255", DISCOVERY_PORT),
     ) {
-        println!("Broadcast error: {}", error);
+        eprintln!("Broadcast error: {}", error);
     }
 
     let start_time = Instant::now();
@@ -202,7 +202,7 @@ mod tests {
             "192.168.1.15:7879".parse().unwrap();
 
         let device = parse_response(
-            b"ONX2_DEVICE|Legion-5|7878",
+            b"ONX3_DEVICE|Legion-5|7878",
             address,
         )
         .unwrap();
@@ -236,7 +236,7 @@ mod tests {
 
         assert!(
             parse_response(
-                b"ONX2_DEVICE|Test|99999",
+                b"ONX3_DEVICE|Test|99999",
                 address,
             )
             .is_none()

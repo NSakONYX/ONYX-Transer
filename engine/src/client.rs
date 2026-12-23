@@ -24,7 +24,7 @@ pub fn start_client(
         Some(Duration::from_secs(30)),
     )?;
 
-    println!("Connected to server: {}", address);
+    eprintln!("Connected to server: {}", address);
 
     send_session_header(
         &mut stream,
@@ -36,13 +36,13 @@ pub fn start_client(
         TransferStatus::Ready,
     )?;
 
-    println!(
+    eprintln!(
         "Starting transfer of {} file(s).",
         filepaths.len()
     );
 
     for (index, filepath) in filepaths.iter().enumerate() {
-        println!(
+        eprintln!(
             "\nSending file {}/{}: {}",
             index + 1,
             filepaths.len(),
@@ -54,10 +54,10 @@ pub fn start_client(
             Path::new(filepath),
         )?;
 
-        println!("File transferred successfully.");
+        eprintln!("File transferred successfully.");
     }
 
-    println!("\nAll files transferred successfully.");
+    eprintln!("\nAll files transferred successfully.");
 
     Ok(())
 }

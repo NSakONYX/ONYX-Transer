@@ -13,6 +13,7 @@ use crate::protocol::{
 };
 
 use crate::transfer::receive_file;
+use crate::events::{Event, emit};
 
 const MAX_CONNECTIONS: usize = 4;
 const TCP_PORT: u16 = 7878;
@@ -27,10 +28,16 @@ pub fn start_server() -> io::Result<()> {
 
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
 
-    println!("TCP server started on port {}.", TCP_PORT);
-    println!("UDP discovery started on port 7879.");
-    println!("Maximum connections: {}", MAX_CONNECTIONS);
-    println!("Waiting for connections...");
+    emit(Event::ServerStarted {
+        tcp_port: TCP_PORT,
+        discovery_port: 7879,
+        max_connections: MAX_CONNECTIONS,
+    });
+
+    eprintln!("TCP server started on port {}.", TCP_PORT);
+    eprintln!("UDP discovery started on port 7879.");
+    eprintln!("Maximum connections: {}", MAX_CONNECTIONS);
+    eprintln!("Waiting for connections...");
 
     loop {
         match listener.accept() {
@@ -38,7 +45,7 @@ pub fn start_server() -> io::Result<()> {
                 cleanup_workers(&mut workers);
 
                 if workers.len() >= MAX_CONNECTIONS {
-                    println!(
+                    eprintln!(
                         "Connection rejected: {} - server busy",
                         address
                     );
@@ -55,20 +62,25 @@ pub fn start_server() -> io::Result<()> {
                     continue;
                 }
 
-                println!("\nConnected device: {}", address);
+                eprintln!("\nConnected device: {}", address);
 
                 let worker = thread::Builder::new()
                     .name(format!("recv-{}", address))
                     .spawn(move || {
                         if let Err(error) = handle_client(stream) {
-                            println!(
+                            emit(Event::Error {
+                                context: "receive_session",
+                                message: &error.to_string(),
+                            });
+
+                            eprintln!(
                                 "[{}] Client error: {}",
                                 address,
                                 error
                             );
                         }
 
-                        println!(
+                        eprintln!(
                             "[{}] Device disconnected.",
                             address
                         );
@@ -78,7 +90,7 @@ pub fn start_server() -> io::Result<()> {
                     Ok(handle) => {
                         workers.push(handle);
 
-                        println!(
+                        eprintln!(
                             "Active connections: {}/{}",
                             workers.len(),
                             MAX_CONNECTIONS
@@ -86,7 +98,7 @@ pub fn start_server() -> io::Result<()> {
                     }
 
                     Err(error) => {
-                        println!(
+                        eprintln!(
                             "Failed to create worker: {}",
                             error
                         );
@@ -95,7 +107,7 @@ pub fn start_server() -> io::Result<()> {
             }
 
             Err(error) => {
-                println!("Connection error: {}", error);
+                eprintln!("Connection error: {}", error);
             }
         }
     }
@@ -109,7 +121,7 @@ fn cleanup_workers(workers: &mut Vec<JoinHandle<()>>) {
             let worker = workers.swap_remove(index);
 
             if worker.join().is_err() {
-                println!("Worker terminated unexpectedly.");
+                eprintln!("Worker terminated unexpectedly.");
             }
         } else {
             index += 1;
@@ -144,10 +156,10 @@ fn handle_client(mut stream: TcpStream) -> io::Result<()> {
         TransferStatus::Ready,
     )?;
 
-    println!("Incoming session: {} file(s).", file_count);
+    eprintln!("Incoming session: {} file(s).", file_count);
 
     for index in 0..file_count {
-        println!(
+        eprintln!(
             "\nReceiving file {}/{}",
             index + 1,
             file_count
@@ -158,10 +170,10 @@ fn handle_client(mut stream: TcpStream) -> io::Result<()> {
             Path::new("received"),
         )?;
 
-        println!("Saved to: {}", path.display());
+        eprintln!("Saved to: {}", path.display());
     }
 
-    println!("Transfer session completed.");
+    eprintln!("Transfer session completed.");
 
     Ok(())
 }
