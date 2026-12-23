@@ -1,0 +1,108 @@
+use std::io::{self, Read, Write};
+
+const MAGIC_BYTES: &[u8; 4] = b"ONX1";
+const MAX_FILENAME_LENGTH: usize = 255;
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct FileHeader {
+    pub filename: String,
+    pub filesize: u64,
+}
+
+pub fn send_header(
+    stream: &mut impl Write,
+    header: &FileHeader,
+) -> io::Result<()> {
+    let filename_bytes = header.filename.as_bytes();
+
+    if filename_bytes.is_empty()
+        || filename_bytes.len() > MAX_FILENAME_LENGTH
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid filename length",
+        ));
+    }
+
+    let filename_length = filename_bytes.len() as u16;
+
+    stream.write_all(MAGIC_BYTES)?;
+    stream.write_all(&filename_length.to_be_bytes())?;
+    stream.write_all(&header.filesize.to_be_bytes())?;
+    stream.write_all(filename_bytes)?;
+
+    Ok(())
+}
+
+pub fn receive_header(
+    stream: &mut impl Read,
+) -> io::Result<FileHeader> {
+    let mut magic = [0u8; 4];
+    let mut filename_length = [0u8; 2];
+    let mut filesize = [0u8; 8];
+
+    stream.read_exact(&mut magic)?;
+
+    if &magic != MAGIC_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid protocol signature",
+        ));
+    }
+
+    stream.read_exact(&mut filename_length)?;
+    stream.read_exact(&mut filesize)?;
+
+    let filename_length =
+        u16::from_be_bytes(filename_length) as usize;
+
+    let filesize = u64::from_be_bytes(filesize);
+
+    if filename_length == 0
+        || filename_length > MAX_FILENAME_LENGTH
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid filename length",
+        ));
+    }
+
+    let mut filename_buffer = vec![0u8; filename_length];
+
+    stream.read_exact(&mut filename_buffer)?;
+
+    let filename = String::from_utf8(filename_buffer)
+        .map_err(|error| {
+            io::Error::new(io::ErrorKind::InvalidData, error)
+        })?;
+
+    Ok(FileHeader {
+        filename,
+        filesize,
+    })
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_roundtrip() {
+        let original = FileHeader {
+            filename: String::from("photo.png"),
+            filesize: 2048,
+        };
+
+        let mut buffer = Vec::new();
+
+        send_header(&mut buffer, &original).unwrap();
+
+        let mut data = buffer.as_slice();
+
+        let received = receive_header(&mut data).unwrap();
+
+        assert_eq!(original, received);
+        assert_eq!(buffer.len(), 23);
+    }
+}
