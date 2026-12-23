@@ -17,7 +17,8 @@ pub struct DiscoveredDevice {
 }
 
 fn get_device_name() -> String {
-    let name = env::var("COMPUTERNAME")
+    let name = env::var("ONYX_DEVICE_NAME")
+        .or_else(|_| env::var("COMPUTERNAME"))
         .or_else(|_| env::var("HOSTNAME"))
         .unwrap_or_else(|_| String::from("ONYX-Device"));
 

@@ -1,8 +1,8 @@
 use std::io;
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+use std::path::PathBuf;
 
 use crate::discovery::start_discovery_responder;
 
@@ -138,6 +138,12 @@ fn handle_client(mut stream: TcpStream) -> io::Result<()> {
         Some(Duration::from_secs(30)),
     )?;
 
+    let receive_directory = std::env::var_os(
+        "ONYX_RECEIVE_DIRECTORY",
+    )
+    .map(PathBuf::from)
+    .unwrap_or_else(|| PathBuf::from("received"));
+
     let file_count = match receive_session_header(&mut stream) {
         Ok(count) => count,
 
@@ -167,7 +173,7 @@ fn handle_client(mut stream: TcpStream) -> io::Result<()> {
 
         let path = receive_file(
             &mut stream,
-            Path::new("received"),
+            &receive_directory,
         )?;
 
         eprintln!("Saved to: {}", path.display());
