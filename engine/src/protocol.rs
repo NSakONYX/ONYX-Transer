@@ -1,7 +1,9 @@
 use std::io::{self, Read, Write};
 
-const MAGIC_BYTES: &[u8; 4] = b"ONX2";
+const MAGIC_BYTES: &[u8; 4] = b"ONX3";
 const MAX_FILENAME_LENGTH: usize = 255;
+const SESSION_MAGIC: &[u8; 4] = b"ONB3";
+const MAX_FILES_PER_SESSION: usize = 256;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct FileHeader {
@@ -147,4 +149,96 @@ pub fn expect_status(
     }
 
     Ok(())
+}
+
+pub fn send_session_header(
+    stream: &mut impl Write,
+    file_count: usize,
+) -> io::Result<()> {
+    if file_count == 0
+        || file_count > MAX_FILES_PER_SESSION
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid file count",
+        ));
+    }
+
+    stream.write_all(SESSION_MAGIC)?;
+
+    stream.write_all(
+        &(file_count as u16).to_be_bytes(),
+    )?;
+
+    Ok(())
+}
+
+pub fn receive_session_header(
+    stream: &mut impl Read,
+) -> io::Result<usize> {
+    let mut magic = [0u8; 4];
+    let mut file_count = [0u8; 2];
+
+    stream.read_exact(&mut magic)?;
+
+    if &magic != SESSION_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid session signature",
+        ));
+    }
+
+    stream.read_exact(&mut file_count)?;
+
+    let file_count =
+        u16::from_be_bytes(file_count) as usize;
+
+    if file_count == 0
+        || file_count > MAX_FILES_PER_SESSION
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid file count",
+        ));
+    }
+
+    Ok(file_count)
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    #[test]
+    fn session_header_roundtrip() {
+        let mut buffer = Vec::new();
+
+        send_session_header(&mut buffer, 3).unwrap();
+
+        let mut data = buffer.as_slice();
+
+        let count =
+            receive_session_header(&mut data).unwrap();
+
+        assert_eq!(count, 3);
+        assert_eq!(buffer.len(), 6);
+    }
+
+    #[test]
+    fn empty_session_rejected() {
+        let mut buffer = Vec::new();
+
+        assert!(
+            send_session_header(&mut buffer, 0).is_err()
+        );
+    }
+
+    #[test]
+    fn oversized_session_rejected() {
+        let mut buffer = Vec::new();
+
+        assert!(
+            send_session_header(&mut buffer, 257).is_err()
+        );
+    }
 }

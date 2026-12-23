@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 const DISCOVERY_PORT: u16 = 7879;
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
 
-const DISCOVERY_REQUEST: &[u8] = b"ONX2_DISCOVER";
-const RESPONSE_PREFIX: &str = "ONX2_DEVICE";
+const DISCOVERY_REQUEST: &[u8] = b"ONX3_DISCOVER";
+const RESPONSE_PREFIX: &str = "ONX3_DEVICE";
 
 #[derive(Debug)]
 pub struct DiscoveredDevice {

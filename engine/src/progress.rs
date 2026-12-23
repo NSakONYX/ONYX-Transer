@@ -1,4 +1,4 @@
-use std::io::{self, Write};
+
 use std::time::{Duration, Instant};
 
 pub struct TransferProgress {
@@ -24,7 +24,7 @@ impl TransferProgress {
         self.transferred_bytes += bytes;
 
         if self.last_update.elapsed() >= Duration::from_millis(250)
-            || self.transferred_bytes == self.total_bytes
+            && self.transferred_bytes < self.total_bytes
         {
             self.display();
             self.last_update = Instant::now();
@@ -74,20 +74,21 @@ impl TransferProgress {
         let speed_mb =
             self.speed() / 1_000_000.0;
 
-        print!(
-            "\rProgress: {:>6.2}% | {:.2}/{:.2} MB | {:.2} MB/s | ETA: {:.1}s    ",
+        let thread = std::thread::current();
+        let thread_name = thread.name().unwrap_or("transfer");
+
+        println!(
+            "[{}] Progress: {:.2}% | {:.2}/{:.2} MB | {:.2} MB/s | ETA: {:.1}s",
+            thread_name,
             self.percentage(),
             transferred_mb,
             total_mb,
             speed_mb,
             self.eta()
         );
-
-        let _ = io::stdout().flush();
     }
 
     pub fn finish(&self) {
         self.display();
-        println!();
     }
 }

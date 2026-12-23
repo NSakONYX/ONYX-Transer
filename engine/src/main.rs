@@ -13,7 +13,7 @@ fn main() {
     if args.len() < 2 {
         println!("Usage:");
         println!("  server");
-        println!("  client <address> <filepath>");
+        println!("  client <address> <filepath> [filepath...]");
         println!("  discover");
         return;
     }
@@ -32,7 +32,7 @@ fn main() {
             }
 
             if let Err(error) =
-                client::start_client(&args[2], &args[3])
+                client::start_client(&args[2], &args[3..])
             {
                 println!("Client error: {}", error);
             }

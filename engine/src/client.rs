@@ -2,11 +2,17 @@ use std::net::TcpStream;
 use std::path::Path;
 use std::time::Duration;
 
+use crate::protocol::{
+    TransferStatus,
+    send_session_header,
+    expect_status,
+};
+
 use crate::transfer::send_file;
 
 pub fn start_client(
     address: &str,
-    filepath: &str,
+    filepaths: &[String],
 ) -> std::io::Result<()> {
     let mut stream = TcpStream::connect(address)?;
 
@@ -20,9 +26,38 @@ pub fn start_client(
 
     println!("Connected to server: {}", address);
 
-    send_file(&mut stream, Path::new(filepath))?;
+    send_session_header(
+        &mut stream,
+        filepaths.len(),
+    )?;
 
-    println!("File transferred successfully.");
+    expect_status(
+        &mut stream,
+        TransferStatus::Ready,
+    )?;
+
+    println!(
+        "Starting transfer of {} file(s).",
+        filepaths.len()
+    );
+
+    for (index, filepath) in filepaths.iter().enumerate() {
+        println!(
+            "\nSending file {}/{}: {}",
+            index + 1,
+            filepaths.len(),
+            filepath
+        );
+
+        send_file(
+            &mut stream,
+            Path::new(filepath),
+        )?;
+
+        println!("File transferred successfully.");
+    }
+
+    println!("\nAll files transferred successfully.");
 
     Ok(())
 }
