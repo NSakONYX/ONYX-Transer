@@ -53,19 +53,9 @@ class EngineManager:
 
             job_id = uuid4().hex
 
-            environment = {
-                "ONYX_DEVICE_NAME": self.settings["device_name"],
-                "ONYX_RECEIVE_DIRECTORY": self.settings["receive_directory"],
-            }
-
-            environment.update(self.security.base_environment())
-
-            if kind == "server":
-                environment.update(self.security.server_environment())
-
-            if kind == "send":
-                environment.update(self.security.client_environment(peer_id))
-
+            environment = await asyncio.to_thread(
+                self._job_environment, kind, peer_id
+            )
             process = await self.bridge.start(arguments, environment)
 
             self.jobs[job_id] = {
@@ -97,10 +87,25 @@ class EngineManager:
 
             return job_id
 
+    def _job_environment(self, kind, peer_id):
+        environment = {
+            "ONYX_DEVICE_NAME": self.settings["device_name"],
+            "ONYX_RECEIVE_DIRECTORY": self.settings["receive_directory"],
+            **self.security.base_environment(),
+        }
+
+        if kind == "server":
+            environment.update(self.security.server_environment())
+        elif kind == "send":
+            environment.update(self.security.client_environment(peer_id))
+
+        return environment
+
     async def watch_process(self, job_id, process):
         job = self.jobs[job_id]
 
-        job["status"] = "running"
+        if not job["stop_requested"]:
+            job["status"] = "running"
 
         self.notify()
 
@@ -118,6 +123,14 @@ class EngineManager:
                     process.kill()
                 except ProcessLookupError:
                     pass
+
+            # Drain the pipe so process.wait() can finish if reading had paused.
+            if process.stdout is not None:
+                try:
+                    while await process.stdout.read(65536):
+                        pass
+                except OSError:
+                    logger.exception("Failed to drain engine stdout")
 
         finally:
             exit_code = await process.wait()
@@ -291,7 +304,7 @@ class EngineManager:
                 except ProcessLookupError:
                     pass
 
-            await task
+            await asyncio.shield(task)
 
     async def stop_server(self):
         for job_id in list(self.processes):
@@ -304,10 +317,13 @@ class EngineManager:
                 await self.stop_job(job_id)
                 return
 
+    def get_devices(self):
+        return [device.copy() for device in self.devices.values()]
+
     def snapshot(self):
         return {
             "jobs": deepcopy(list(self.jobs.values())),
-            "devices": deepcopy(list(self.devices.values())),
+            "devices": self.get_devices(),
             "transfers": self.transfer_manager.get_transfers(),
             "settings": deepcopy(self.settings),
             "server_restart_required": (self.server_restart_required()),

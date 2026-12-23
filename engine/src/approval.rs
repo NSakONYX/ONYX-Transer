@@ -37,16 +37,14 @@ pub fn start_reader() -> io::Result<JoinHandle<()>> {
             let stdin = io::stdin();
 
             for line in stdin.lock().lines().map_while(Result::ok) {
-                if let Ok(command) =
-                    serde_json::from_str::<ApprovalCommand>(&line)
-                {
-                    if let Ok(requests) = pending().lock() {
-                        if let Some(sender) =
-                            requests.get(&command.request_id)
-                        {
-                            let _ = sender.try_send(command.accept);
-                        }
-                    }
+                let Ok(command) = serde_json::from_str::<ApprovalCommand>(&line) else {
+                    continue;
+                };
+                let Ok(requests) = pending().lock() else {
+                    continue;
+                };
+                if let Some(sender) = requests.get(&command.request_id) {
+                    let _ = sender.try_send(command.accept);
                 }
             }
         })

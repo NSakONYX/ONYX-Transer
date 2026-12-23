@@ -1,4 +1,3 @@
-from copy import deepcopy
 from datetime import UTC, datetime
 
 
@@ -69,7 +68,7 @@ class TransferManager:
 
                 transfer["finished_at"] = datetime.now(UTC).isoformat()
 
-        return deepcopy(transfer)
+        return transfer.copy()
 
     def finish_job(self, job_id, message):
         updated_transfers = []
@@ -81,7 +80,7 @@ class TransferManager:
 
                 transfer["finished_at"] = datetime.now(UTC).isoformat()
 
-                updated_transfers.append(deepcopy(transfer))
+                updated_transfers.append(transfer.copy())
 
         return updated_transfers
 
@@ -92,4 +91,4 @@ class TransferManager:
         )
 
     def get_transfers(self):
-        return deepcopy(list(self.transfers.values()))
+        return [transfer.copy() for transfer in self.transfers.values()]

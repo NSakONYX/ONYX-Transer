@@ -131,7 +131,9 @@ class Database:
             )
 
     def get_history(self, limit=50, offset=0):
-        with closing(self.connect()) as connection:
+        with closing(self.connect()) as connection, connection:
+            # Both queries must see the same snapshot during concurrent writes.
+            connection.execute("BEGIN")
             rows = connection.execute(
                 """
                 SELECT *

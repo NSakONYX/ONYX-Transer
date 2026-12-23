@@ -23,6 +23,18 @@ async def require_token(credentials: HTTPAuthorizationCredentials = Depends(secu
 
 router = APIRouter(prefix="/api", dependencies=[Depends(require_token)])
 
+ALLOWED_NETWORKS = tuple(
+    ipaddress.IPv4Network(network)
+    for network in (
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "169.254.0.0/16",
+        "127.0.0.0/8",
+    )
+)
+MAX_HISTORY_OFFSET = 2**63 - 1
+
 
 def validate_send_request(data):
     try:
@@ -32,15 +44,7 @@ def validate_send_request(data):
 
         port = int(port)
 
-        allowed_networks = [
-            ipaddress.ip_network("10.0.0.0/8"),
-            ipaddress.ip_network("172.16.0.0/12"),
-            ipaddress.ip_network("192.168.0.0/16"),
-            ipaddress.ip_network("169.254.0.0/16"),
-            ipaddress.ip_network("127.0.0.0/8"),
-        ]
-
-        if not any(ip in network for network in allowed_networks):
+        if not any(ip in network for network in ALLOWED_NETWORKS):
             raise ValueError("Address outside allowed local networks")
 
         if not 1 <= port <= 65535:
@@ -65,7 +69,7 @@ def validate_send_request(data):
 
         return address, files
 
-    except (ValueError, OSError) as error:
+    except (ValueError, OSError, RuntimeError) as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
 
 
@@ -85,7 +89,7 @@ async def get_transfers(request: Request):
 async def get_devices(request: Request):
     manager = request.app.state.manager
 
-    return manager.snapshot()["devices"]
+    return manager.get_devices()
 
 
 @router.post("/devices/discover", status_code=202)
@@ -158,7 +162,7 @@ async def send_files(data: SendRequest, request: Request):
 async def get_history(
     request: Request,
     limit: int = Query(default=50, ge=1, le=200),
-    offset: int = Query(default=0, ge=0),
+    offset: int = Query(default=0, ge=0, le=MAX_HISTORY_OFFSET),
 ):
     manager = request.app.state.manager
 
@@ -181,23 +185,25 @@ async def get_settings(request: Request):
     }
 
 
+def prepare_receive_directory(value):
+    directory = Path(value).expanduser()
+    if not directory.is_absolute():
+        raise ValueError("Absolute directory path required")
+
+    directory = directory.resolve()
+    directory.mkdir(parents=True, exist_ok=True)
+    return str(directory)
+
+
 @router.put("/settings")
 async def update_settings(data: SettingsUpdate, request: Request):
     manager = request.app.state.manager
 
     try:
-        directory = Path(data.receive_directory).expanduser()
-
-        if not directory.is_absolute():
-            raise ValueError("Absolute directory path required")
-
-        directory = directory.resolve()
-
-        await asyncio.to_thread(directory.mkdir, parents=True, exist_ok=True)
-
         settings = data.model_dump()
-
-        settings["receive_directory"] = str(directory)
+        settings["receive_directory"] = await asyncio.to_thread(
+            prepare_receive_directory, data.receive_directory
+        )
 
     except (ValueError, OSError, RuntimeError) as error:
         raise HTTPException(status_code=400, detail=str(error)) from error

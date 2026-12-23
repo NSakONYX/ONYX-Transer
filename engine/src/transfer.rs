@@ -1,4 +1,4 @@
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use crate::approval;
 use crate::tls::{ClientTls, ServerTls};
@@ -43,7 +43,14 @@ pub fn send_file(
         })?
         .to_string();
 
-    let filesize = file.metadata()?.len();
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Expected a regular file",
+        ));
+    }
+    let filesize = metadata.len();
 
     validate_filename(&filename)?;
     validate_filesize(filesize)?;
@@ -74,7 +81,7 @@ pub fn send_file(
             TransferStatus::Ready,
         )?;
 
-        let (_, hash) = copy_with_progress(
+        let hash = copy_with_progress(
             &mut file,
             stream,
             &info,
@@ -166,10 +173,21 @@ fn receive_file_inner(
 
     let path = directory.join(&header.filename);
 
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)?;
+    match path.symlink_metadata() {
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("Destination already exists: {}", path.display()),
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+
+    let mut file = tempfile::Builder::new()
+        .prefix(".onyx-")
+        .suffix(".part")
+        .tempfile_in(directory)?;
 
     emit(Event::TransferStarted {
         transfer: &info,
@@ -178,7 +196,7 @@ fn receive_file_inner(
     let result = (|| -> io::Result<[u8; 32]> {
         send_status(stream, TransferStatus::Ready)?;
 
-        let (_, calculated_hash) = copy_with_progress(
+        let calculated_hash = copy_with_progress(
             stream,
             &mut file,
             &info,
@@ -196,12 +214,11 @@ fn receive_file_inner(
         }
 
         file.flush()?;
-        file.sync_all()?;
+        file.as_file().sync_all()?;
+        file.persist_noclobber(&path).map_err(io::Error::from)?;
 
         Ok(calculated_hash)
     })();
-
-    drop(file);
 
     match result {
         Ok(hash) => {
@@ -214,8 +231,6 @@ fn receive_file_inner(
         }
 
         Err(error) => {
-            let _ = fs::remove_file(&path);
-
             emit(Event::TransferFailed {
                 transfer: &info,
                 message: &error.to_string(),
@@ -278,7 +293,7 @@ fn copy_with_progress(
     reader: &mut impl Read,
     writer: &mut impl Write,
     info: &TransferInfo,
-) -> io::Result<(u64, [u8; 32])> {
+) -> io::Result<[u8; 32]> {
     let filesize = info.total_bytes;
 
     let mut buffer = vec![0u8; BUFFER_SIZE];
@@ -293,8 +308,10 @@ fn copy_with_progress(
         let bytes_to_read =
             remaining.min(BUFFER_SIZE as u64) as usize;
 
-        let bytes_read =
-            reader.read(&mut buffer[..bytes_to_read])?;
+        let bytes_read = match reader.read(&mut buffer[..bytes_to_read]) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
 
         if bytes_read == 0 {
             return Err(io::Error::new(
@@ -316,16 +333,17 @@ fn copy_with_progress(
 
     progress.finish();
 
-    let hash: [u8; 32] = hasher.finalize().into();
-
-    Ok((transferred, hash))
+    Ok(hasher.finalize().into())
 }
 
 fn hash_to_hex(hash: &[u8; 32]) -> String {
-    hash.iter()
-        .map(|byte| format!("{:02x}", byte))
-        .collect::<Vec<_>>()
-        .join("")
+    const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut hex = String::with_capacity(hash.len() * 2);
+    for &byte in hash {
+        hex.push(char::from(HEX_DIGITS[(byte >> 4) as usize]));
+        hex.push(char::from(HEX_DIGITS[(byte & 0x0f) as usize]));
+    }
+    hex
 }
 
 #[cfg(test)]
@@ -344,14 +362,12 @@ mod tests {
             "test",
         );
 
-        let (bytes, hash) = copy_with_progress(
+        let hash = copy_with_progress(
             &mut source,
             &mut destination,
             &info,
         )
         .unwrap();
-
-        assert_eq!(bytes, 3);
 
         assert_eq!(destination.as_slice(), b"abc");
 
@@ -359,6 +375,36 @@ mod tests {
             hash_to_hex(&hash),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn interrupted_read_is_retried() {
+        struct InterruptedReader<'a> {
+            source: &'a [u8],
+            interrupted: bool,
+        }
+
+        impl Read for InterruptedReader<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                if !self.interrupted {
+                    self.interrupted = true;
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                self.source.read(buffer)
+            }
+        }
+
+        let mut source = InterruptedReader {
+            source: b"abcfollowing-data",
+            interrupted: false,
+        };
+        let mut destination = Vec::new();
+        let info = TransferInfo::new("test.txt", 3, Direction::Send, "test");
+
+        copy_with_progress(&mut source, &mut destination, &info).unwrap();
+
+        assert_eq!(destination, b"abc");
+        assert_eq!(source.source, b"following-data");
     }
 
     #[test]

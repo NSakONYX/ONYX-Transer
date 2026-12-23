@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::env;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
@@ -81,16 +82,11 @@ pub fn start_discovery_responder(
             loop {
                 match socket.recv_from(&mut buffer) {
                     Ok((bytes_read, address)) => {
-                        if &buffer[..bytes_read] == DISCOVERY_REQUEST {
-                            if let Err(error) = socket.send_to(
-                                response.as_bytes(),
-                                address,
-                            ) {
-                                eprintln!(
-                                    "Discovery response error: {}",
-                                    error
-                                );
-                            }
+                        if &buffer[..bytes_read] != DISCOVERY_REQUEST {
+                            continue;
+                        }
+                        if let Err(error) = socket.send_to(response.as_bytes(), address) {
+                            eprintln!("Discovery response error: {}", error);
                         }
                     }
 
@@ -128,7 +124,8 @@ pub fn discover_devices() -> io::Result<Vec<DiscoveredDevice>> {
 
     let mut buffer = [0u8; 1024];
 
-    let mut devices: Vec<DiscoveredDevice> = Vec::new();
+    let mut devices = Vec::new();
+    let mut seen_addresses = HashSet::new();
 
     loop {
         let remaining = DISCOVERY_TIMEOUT
@@ -142,19 +139,11 @@ pub fn discover_devices() -> io::Result<Vec<DiscoveredDevice>> {
 
         match socket.recv_from(&mut buffer) {
             Ok((bytes_read, address)) => {
-                if let Some(device) = parse_response(
-                    &buffer[..bytes_read],
-                    address,
-                ) {
-                    let already_exists = devices
-                        .iter()
-                        .any(|existing| {
-                            existing.address == device.address
-                        });
-
-                    if !already_exists {
-                        devices.push(device);
-                    }
+                let Some(device) = parse_response(&buffer[..bytes_read], address) else {
+                    continue;
+                };
+                if seen_addresses.insert(device.address) {
+                    devices.push(device);
                 }
             }
 
@@ -180,13 +169,12 @@ fn parse_response(
 ) -> Option<DiscoveredDevice> {
     let response = std::str::from_utf8(data).ok()?;
 
-    let parts: Vec<&str> = response.split('|').collect();
-
-    if parts.len() != 4 || parts[0] != RESPONSE_PREFIX {
+    let mut parts = response.split('|');
+    if parts.next()? != RESPONSE_PREFIX {
         return None;
     }
 
-    let name = parts[1];
+    let name = parts.next()?;
 
     if name.is_empty()
         || name.len() > 64
@@ -198,15 +186,15 @@ fn parse_response(
         return None;
     }
 
-    let port = parts[2].parse::<u16>().ok()?;
+    let port = parts.next()?.parse::<u16>().ok()?;
 
     if port == 0 {
         return None;
     }
 
-    let peer_id = parts[3];
-
-    if peer_id.len() != 64
+    let peer_id = parts.next()?;
+    if parts.next().is_some()
+        || peer_id.len() != 64
         || !peer_id.bytes().all(|byte| {
             byte.is_ascii_hexdigit()
                 && !byte.is_ascii_uppercase()

@@ -5,6 +5,7 @@ use std::io::{self, BufReader};
 use std::net::TcpStream;
 use std::sync::Arc;
 
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{
     CertificateDer,
     PrivateKeyDer,
@@ -28,6 +29,13 @@ pub type ClientTls = StreamOwned<ClientConnection, TcpStream>;
 pub type ServerTls = StreamOwned<ServerConnection, TcpStream>;
 
 const TLS_NAME: &str = "onyx.invalid";
+
+fn tls_provider() -> Arc<CryptoProvider> {
+    // The engine enables only the ring provider in Cargo.toml.
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    Arc::new(provider)
+}
 
 fn tls_error(error: impl std::fmt::Display) -> io::Error {
     io::Error::other(error.to_string())
@@ -97,21 +105,23 @@ impl ServerSecurity {
     pub fn new() -> io::Result<Self> {
         let roots = load_roots()?;
 
-        let verifier = WebPkiClientVerifier::builder(
+        let provider = tls_provider();
+        let verifier = WebPkiClientVerifier::builder_with_provider(
             Arc::new(roots),
+            Arc::clone(&provider),
         )
         .build()
         .map_err(tls_error)?;
 
-        let config = ServerConfig::builder_with_protocol_versions(
-            &[&rustls::version::TLS13],
-        )
-        .with_client_cert_verifier(verifier)
-        .with_single_cert(
-            load_certificates("ONYX_TLS_CERT")?,
-            load_private_key()?,
-        )
-        .map_err(tls_error)?;
+        let config = ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(tls_error)?
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(
+                load_certificates("ONYX_TLS_CERT")?,
+                load_private_key()?,
+            )
+            .map_err(tls_error)?;
 
         let allowed_peers = config_value("ONYX_ALLOWED_PEERS")?
             .split(',')
@@ -158,15 +168,15 @@ impl ServerSecurity {
 }
 
 pub fn connect(socket: TcpStream) -> io::Result<ClientTls> {
-    let config = ClientConfig::builder_with_protocol_versions(
-        &[&rustls::version::TLS13],
-    )
-    .with_root_certificates(load_roots()?)
-    .with_client_auth_cert(
-        load_certificates("ONYX_TLS_CERT")?,
-        load_private_key()?,
-    )
-    .map_err(tls_error)?;
+    let config = ClientConfig::builder_with_provider(tls_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(tls_error)?
+        .with_root_certificates(load_roots()?)
+        .with_client_auth_cert(
+            load_certificates("ONYX_TLS_CERT")?,
+            load_private_key()?,
+        )
+        .map_err(tls_error)?;
 
     let server_name = ServerName::try_from(TLS_NAME)
         .map_err(tls_error)?

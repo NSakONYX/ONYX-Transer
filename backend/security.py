@@ -27,16 +27,19 @@ class DeviceSecurity:
 
     @staticmethod
     def write_file(path, data):
-        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as file:
-            temporary_path = file.name
-            file.write(data)
-
+        temporary_path = None
         try:
-            os.replace(temporary_path, path)
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as file:
+                temporary_path = file.name
+                file.write(data)
 
+            os.replace(temporary_path, path)
         finally:
-            if os.path.exists(temporary_path):
-                os.unlink(temporary_path)
+            if temporary_path is not None:
+                try:
+                    os.unlink(temporary_path)
+                except FileNotFoundError:
+                    pass
 
     @staticmethod
     def fingerprint(certificate):
@@ -140,11 +143,12 @@ class DeviceSecurity:
         )
 
     def identity(self):
-        certificate = x509.load_pem_x509_certificate(self.cert_path.read_bytes())
+        certificate_pem = self.cert_path.read_bytes()
+        certificate = x509.load_pem_x509_certificate(certificate_pem)
 
         return {
             "fingerprint": self.fingerprint(certificate),
-            "certificate_pem": self.cert_path.read_text(encoding="utf-8"),
+            "certificate_pem": certificate_pem.decode("utf-8"),
             "ca_pem": self.ca_path.read_text(encoding="utf-8"),
         }
 
@@ -278,6 +282,13 @@ class DeviceSecurity:
 
         path = self.peers_directory / f"{fingerprint}.pem"
 
-        self.write_file(path, peer["ca_pem"].encode())
+        certificate_bundle = peer["ca_pem"].encode()
+        try:
+            existing_bundle = path.read_bytes()
+        except FileNotFoundError:
+            existing_bundle = None
+
+        if existing_bundle != certificate_bundle:
+            self.write_file(path, certificate_bundle)
 
         return {"ONYX_TLS_CA": str(path), "ONYX_EXPECTED_PEER": fingerprint}

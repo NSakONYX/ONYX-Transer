@@ -2,7 +2,8 @@ use std::io::{self, Read, Write};
 
 const MAGIC_BYTES: &[u8; 4] = b"ONX4";
 const SESSION_MAGIC: &[u8; 4] = b"ONB4";
-const SESSION_MAGIC: &[u8; 4] = b"ONB3";
+const MAX_FILENAME_LENGTH: usize = 255;
+const FILE_HEADER_SIZE: usize = 14;
 const MAX_FILES_PER_SESSION: usize = 256;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -27,13 +28,14 @@ pub fn send_header(
     }
 
     let filename_length = filename_bytes.len() as u16;
+    let header_end = FILE_HEADER_SIZE + filename_bytes.len();
+    let mut buffer = [0; FILE_HEADER_SIZE + MAX_FILENAME_LENGTH];
+    buffer[..4].copy_from_slice(MAGIC_BYTES);
+    buffer[4..6].copy_from_slice(&filename_length.to_be_bytes());
+    buffer[6..FILE_HEADER_SIZE].copy_from_slice(&header.filesize.to_be_bytes());
+    buffer[FILE_HEADER_SIZE..header_end].copy_from_slice(filename_bytes);
 
-    stream.write_all(MAGIC_BYTES)?;
-    stream.write_all(&filename_length.to_be_bytes())?;
-    stream.write_all(&header.filesize.to_be_bytes())?;
-    stream.write_all(filename_bytes)?;
-
-    Ok(())
+    stream.write_all(&buffer[..header_end])
 }
 
 pub fn receive_header(
@@ -105,7 +107,7 @@ mod tests {
         let received = receive_header(&mut data).unwrap();
 
         assert_eq!(original, received);
-        assert_eq!(buffer.len(), 23);
+        assert_eq!(buffer, b"ONX4\0\x09\0\0\0\0\0\0\x08\0photo.png");
     }
 }
 
@@ -122,8 +124,7 @@ pub fn send_status(
     status: TransferStatus,
 ) -> io::Result<()> {
     stream.write_all(&[status as u8])?;
-
-    Ok(())
+    stream.flush()
 }
 
 pub fn expect_status(
@@ -135,10 +136,7 @@ pub fn expect_status(
     stream.read_exact(&mut buffer)?;
 
     if buffer[0] == TransferStatus::Rejected as u8 {
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
-            "Transfer rejected by receiver",
-        ));
+        return Err(io::Error::other("Transfer rejected by receiver"));
     }
 
     if buffer[0] != expected as u8 {
@@ -164,13 +162,11 @@ pub fn send_session_header(
         ));
     }
 
-    stream.write_all(SESSION_MAGIC)?;
+    let mut buffer = [0; 6];
+    buffer[..4].copy_from_slice(SESSION_MAGIC);
+    buffer[4..].copy_from_slice(&(file_count as u16).to_be_bytes());
 
-    stream.write_all(
-        &(file_count as u16).to_be_bytes(),
-    )?;
-
-    Ok(())
+    stream.write_all(&buffer)
 }
 
 pub fn receive_session_header(
@@ -221,7 +217,7 @@ mod session_tests {
             receive_session_header(&mut data).unwrap();
 
         assert_eq!(count, 3);
-        assert_eq!(buffer.len(), 6);
+        assert_eq!(buffer, b"ONB4\0\x03");
     }
 
     #[test]
