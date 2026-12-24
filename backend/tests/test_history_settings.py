@@ -61,6 +61,19 @@ class DatabaseHistoryTests(unittest.TestCase):
         self.database = Database(Path(directory.name) / "history.db")
         self.database.initialize()
 
+    def test_existing_settings_enable_discovery_after_migration(self):
+        original = self.database.get_settings() | {"device_name": "Saved-Device"}
+        self.database.update_settings(original)
+        with closing(self.database.connect()) as connection, connection:
+            connection.execute("ALTER TABLE settings DROP COLUMN automatic_discovery")
+
+        self.database.initialize()
+        self.assertEqual(self.database.get_settings(), original)
+        disabled = original | {"automatic_discovery": False}
+        self.database.update_settings(disabled)
+        self.database.initialize()
+        self.assertEqual(self.database.get_settings(), disabled)
+
     def test_large_history_stable_pages_search_and_filters(self):
         self.assertEqual(
             self.database.get_history(),

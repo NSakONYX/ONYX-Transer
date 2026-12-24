@@ -16,6 +16,7 @@ export interface Device {
   address: string;
   peer_id: string;
   last_seen?: string | null;
+  receiver_available: boolean;
 }
 
 export interface Peer {
@@ -36,6 +37,7 @@ export interface Settings {
   device_name: string;
   receive_directory: string;
   max_outgoing_sessions: number;
+  automatic_discovery: boolean;
 }
 
 export interface Transfer {

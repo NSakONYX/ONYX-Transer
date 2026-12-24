@@ -5,7 +5,7 @@ use std::sync::{Arc, mpsc::Receiver};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crate::discovery::start_discovery_responder;
+use crate::discovery::{DISCOVERY_PORT, start_discovery_responder};
 use crate::events::{Direction, Event, emit};
 
 use crate::protocol::{
@@ -22,7 +22,7 @@ use crate::tls::ServerSecurity;
 use crate::transfer::receive_file;
 
 const MAX_CONNECTIONS: usize = 4;
-const TCP_PORT: u16 = 7878;
+pub const TCP_PORT: u16 = 7878;
 
 pub fn start_server(stop_requests: Receiver<String>) -> io::Result<()> {
     let security = Arc::new(ServerSecurity::new()?);
@@ -33,14 +33,15 @@ pub fn start_server(stop_requests: Receiver<String>) -> io::Result<()> {
 
     listener.set_nonblocking(true)?;
 
-    let _discovery_thread =
-        start_discovery_responder(TCP_PORT)?;
+    if let Err(error) = start_discovery_responder(TCP_PORT) {
+        eprintln!("Legacy discovery unavailable: {error}");
+    }
 
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
 
     emit(Event::ServerStarted {
         tcp_port: TCP_PORT,
-        discovery_port: 7879,
+        discovery_port: DISCOVERY_PORT,
         max_connections: MAX_CONNECTIONS,
     });
 

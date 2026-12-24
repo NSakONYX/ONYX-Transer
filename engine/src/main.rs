@@ -92,15 +92,15 @@ fn run() -> io::Result<()> {
             Ok(())
         }
 
+        "advertise" if args.len() == 3 && matches!(args[2].as_str(), "0" | "1") => {
+            discovery::advertise(server::TCP_PORT, args[2] == "1")
+        }
+
         "discover" => {
             let devices = discovery::discover_devices()?;
 
             for device in &devices {
-                emit(Event::DeviceFound {
-                    name: &device.name,
-                    address: &device.address.to_string(),
-                    peer_id: &device.peer_id,
-                });
+                device.emit();
             }
 
             emit(Event::DiscoveryCompleted {

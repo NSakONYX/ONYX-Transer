@@ -38,3 +38,5 @@ class SettingsUpdate(BaseModel):
     receive_directory: str = Field(min_length=1, max_length=4096)
 
     max_outgoing_sessions: int = Field(ge=1, le=16)
+
+    automatic_discovery: bool = Field(default=True, strict=True)

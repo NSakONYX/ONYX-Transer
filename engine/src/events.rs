@@ -74,6 +74,7 @@ pub enum Event<'a> {
         name: &'a str,
         address: &'a str,
         peer_id: &'a str,
+        receiver_available: bool,
     },
 
     DiscoveryCompleted {

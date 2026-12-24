@@ -30,7 +30,8 @@ function localAddress(address: string) {
 }
 
 export function localCandidates(fingerprint: string, devices: Device[]) {
-  return devices.filter((device) => device.peer_id === fingerprint && localAddress(device.address));
+  return devices.filter((device) => device.peer_id === fingerprint
+    && device.receiver_available && localAddress(device.address));
 }
 
 export function groupDiscovered(devices: Device[]) {

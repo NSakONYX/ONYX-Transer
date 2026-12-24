@@ -87,7 +87,7 @@ class SecurityTests(unittest.TestCase):
 class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_observations_retain_addresses_without_creating_trust(self):
         with tempfile.TemporaryDirectory() as directory:
-            security, own = identity_at(Path(directory))
+            security, _ = identity_at(Path(directory))
             manager = EngineManager(None, {}, security)
             manager.jobs["discovery"] = {"kind": "discover"}
             for address in ("192.168.1.1:7878", "192.168.1.2:7878", "192.168.1.1:7878"):
@@ -96,8 +96,9 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
                     {
                         "event": "device_found",
                         "name": "Unverified",
-                        "peer_id": own["fingerprint"],
+                        "peer_id": "a" * 64,
                         "address": address,
+                        "receiver_available": True,
                     },
                 )
             devices = manager.get_devices()

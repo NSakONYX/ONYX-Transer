@@ -80,7 +80,9 @@ class Database:
                     device_name TEXT NOT NULL,
                     receive_directory TEXT NOT NULL,
                     max_outgoing_sessions INTEGER NOT NULL
-                        CHECK(max_outgoing_sessions BETWEEN 1 AND 16)
+                        CHECK(max_outgoing_sessions BETWEEN 1 AND 16),
+                    automatic_discovery INTEGER NOT NULL DEFAULT 1
+                        CHECK(automatic_discovery IN (0, 1))
                 );
             """)
 
@@ -93,6 +95,15 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_transfers_resume_key
                 ON transfers(resume_key) WHERE resume_key IS NOT NULL
             """)
+
+            settings_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(settings)")
+            }
+            if "automatic_discovery" not in settings_columns:
+                connection.execute("""
+                    ALTER TABLE settings ADD COLUMN automatic_discovery
+                    INTEGER NOT NULL DEFAULT 1 CHECK(automatic_discovery IN (0, 1))
+                """)
 
             connection.execute(
                 """
@@ -239,12 +250,13 @@ class Database:
                 SELECT
                     device_name,
                     receive_directory,
-                    max_outgoing_sessions
+                    max_outgoing_sessions,
+                    automatic_discovery
                 FROM settings
                 WHERE id = 1
             """).fetchone()
 
-            return dict(row)
+            return dict(row) | {"automatic_discovery": bool(row["automatic_discovery"])}
 
     def update_settings(self, settings):
         with closing(self.connect()) as connection, connection:
@@ -253,12 +265,14 @@ class Database:
                 UPDATE settings
                 SET device_name = ?,
                     receive_directory = ?,
-                    max_outgoing_sessions = ?
+                    max_outgoing_sessions = ?,
+                    automatic_discovery = ?
                 WHERE id = 1
             """,
                 (
                     settings["device_name"],
                     settings["receive_directory"],
                     settings["max_outgoing_sessions"],
+                    settings["automatic_discovery"],
                 ),
             )

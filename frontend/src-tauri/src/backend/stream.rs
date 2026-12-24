@@ -133,9 +133,16 @@ mod tests {
                     .unwrap();
                 let message = serde_json::json!({
                     "event": "state_updated", "data": {
-                        "jobs": [], "devices": [], "transfers": [], "pending_requests": [],
+                        "jobs": [], "transfers": [], "pending_requests": [],
+                        "devices": [{
+                            "name": "Neighbor", "address": "192.168.1.15:7878",
+                            "peer_id": "a".repeat(64), "receiver_available": name == "second"
+                        }],
                         "server_restart_required": false,
-                        "settings": { "device_name": name, "receive_directory": "/tmp", "max_outgoing_sessions": 4 }
+                        "settings": {
+                            "device_name": name, "receive_directory": "/tmp",
+                            "max_outgoing_sessions": 4, "automatic_discovery": true
+                        }
                     }
                 });
                 socket
@@ -164,7 +171,11 @@ mod tests {
                 .unwrap()
         };
         match next.await {
-            Update::Snapshot(snapshot) => assert_eq!(snapshot.settings.device_name, "first"),
+            Update::Snapshot(snapshot) => {
+                assert_eq!(snapshot.settings.device_name, "first");
+                assert!(snapshot.settings.automatic_discovery);
+                assert!(!snapshot.devices[0].receiver_available);
+            }
             Update::Reconnecting => panic!("missing first state"),
         }
         assert!(matches!(
@@ -178,7 +189,10 @@ mod tests {
             .unwrap()
             .unwrap()
         {
-            Update::Snapshot(snapshot) => assert_eq!(snapshot.settings.device_name, "second"),
+            Update::Snapshot(snapshot) => {
+                assert_eq!(snapshot.settings.device_name, "second");
+                assert!(snapshot.devices[0].receiver_available);
+            }
             Update::Reconnecting => panic!("missing new state"),
         }
         client.abort();

@@ -62,6 +62,7 @@ async def lifespan(app: FastAPI):
             app.state.manager = manager
             await manager.refresh_resume_entries()
             maintenance = asyncio.create_task(maintain_resume_store(manager))
+            manager.discovery.start(manager.discovery_configuration)
 
             if CONFIGURED_TOKEN is None:
                 print(f"Local development API token: {API_TOKEN}", file=sys.stderr)

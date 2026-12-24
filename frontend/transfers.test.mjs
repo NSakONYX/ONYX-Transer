@@ -21,12 +21,14 @@ test("adds one or multiple files, deduplicates aliases and removes by ID", () =>
 
 test("only paired identities with a local address are selectable", () => {
   const peers = [{ fingerprint: "paired", name: "Trusted" }];
-  const device = { peer_id: "paired", name: "UDP label", address: "192.168.1.1:7878" };
+  const device = { peer_id: "paired", name: "UDP label", address: "192.168.1.1:7878", receiver_available: true };
   assert.equal(findDestination("paired", [device], peers), device);
   assert.equal(findDestination("paired", [{ ...device, address: "8.8.8.8:7878" }], peers), undefined);
   assert.equal(findDestination("paired", [device], []), undefined);
   assert.equal(findDestination("paired", [{ ...device, peer_id: "other" }], peers), undefined);
   assert.equal(findDestination("paired", [{ ...device, address: "127.0.0.1:0" }], peers), undefined);
+  assert.equal(findDestination("paired", [{ ...device, receiver_available: false }], peers), undefined);
+  assert.equal(findDestination("paired", [], peers), undefined);
   assert.equal(sendBlocker("connected", [file("first", "/first")], device), null);
   assert.match(sendBlocker("reconnecting", [file("first", "/first")], device), /backend/);
   assert.match(sendBlocker("connected", [file("first", "/first")], undefined), /paired device/);
@@ -65,9 +67,9 @@ test("100 percent remains active until the terminal backend event", () => {
 test("discovery groups observations by fingerprint and keeps all usable addresses", () => {
   const trusted = [{ fingerprint: "a", name: "Same name" }, { fingerprint: "b", name: "Same name" }];
   const reports = [
-    { peer_id: "a", name: "UDP label", address: "192.168.1.7:7878" },
-    { peer_id: "a", name: "UDP label", address: "192.168.1.5:7878" },
-    { peer_id: "b", name: "UDP label", address: "192.168.1.9:7878" },
+    { peer_id: "a", name: "UDP label", address: "192.168.1.7:7878", receiver_available: true },
+    { peer_id: "a", name: "UDP label", address: "192.168.1.5:7878", receiver_available: true },
+    { peer_id: "b", name: "UDP label", address: "192.168.1.9:7878", receiver_available: true },
   ];
   const grouped = groupDiscovered([...reports, reports[0]]);
   assert.equal(grouped.size, 2);

@@ -10,9 +10,15 @@ The WebSocket client reconnects with bounded backoff. React applies versioned sn
 
 During normal exit, the backend asks the engine to stop accepting work. If the receiver has a connection or a transfer is in progress, the desktop prompts before interrupting it. Closing the ownership pipe also stops Python if Tauri disappears. The engine already exits when it loses its Python owner's pipe. Tauri waits for cleanup and terminates its own child if the timeout expires.
 
-If startup fails in development, check the selected interpreter, its dependencies, and the profile path. End the other backend normally or select a different profile if the lock is held. Use **Restart backend** after a failed startup or an unexpected exit. A receiver failure can also indicate a missing engine executable or a conflict on TCP 7878 or UDP 7879. The standalone backend remains available with `python -m backend.main` on loopback port 8000.
+If startup fails in development, check the selected interpreter, its dependencies, and the profile path. End the other backend normally or select a different profile if the lock is held. Use **Restart backend** after a failed startup or an unexpected exit. A receiver failure can also indicate a missing engine executable or a conflict on TCP 7878. The standalone backend remains available with `python -m backend.main` on loopback port 8000.
 
 Development builds can use an absolute `ONYX_BACKEND_EXECUTABLE` for testing the managed backend. The installed desktop locates the packaged backend relative to Tauri's resource directory. The backend resolves the engine beside its own executable.
+
+## LAN discovery
+
+The backend owns a separate Rust discovery process while automatic discovery is enabled. It announces the device name, public identity fingerprint and receiver availability on IPv4 multicast group `239.255.79.88:7880` every five seconds. Multicast traffic uses a one-hop TTL. The worker rechecks active IPv4 interfaces every five seconds and listens for immediate refresh queries. Manual refresh also probes the legacy UDP port 7879, which older applications listen on while their receiver is running.
+
+The backend publishes observations through the existing WebSocket snapshot. It retains up to 256 fingerprint and address combinations and expires each address 16 seconds after its most recent announcement. The source IP comes from the datagram and receiver availability is a claim in the announcement. The saved trust list and mutual TLS determine whether a transfer can proceed. Disabling automatic discovery or closing the backend closes its worker's ownership pipe.
 
 ## History API and live state
 

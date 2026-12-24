@@ -22,7 +22,9 @@ function toDraft(settings: Settings): Draft {
 }
 
 function settingsKey(settings: Settings | undefined): string {
-  return settings ? JSON.stringify([settings.device_name, settings.receive_directory, settings.max_outgoing_sessions]) : "";
+  return settings ? JSON.stringify([
+    settings.device_name, settings.receive_directory, settings.max_outgoing_sessions, settings.automatic_discovery,
+  ]) : "";
 }
 
 export function SettingsPage() {
@@ -48,7 +50,8 @@ export function SettingsPage() {
   const dirty = values && baseline && (
     values.device_name !== baseline.device_name ||
     values.receive_directory !== baseline.receive_directory ||
-    values.max_outgoing_sessions !== baseline.max_outgoing_sessions
+    values.max_outgoing_sessions !== baseline.max_outgoing_sessions ||
+    values.automatic_discovery !== baseline.automatic_discovery
   );
   const online = view.status === "connected" && !!settings;
 
@@ -128,6 +131,12 @@ export function SettingsPage() {
             <input id="device-name" value={values?.device_name ?? ""} placeholder="Unavailable offline"
               required maxLength={64} pattern="[a-zA-Z0-9._\-]+" disabled={!online || pending !== null}
               onChange={(event) => edit({ device_name: event.currentTarget.value })} />
+          </div>
+          <div className="settings-row">
+            <label htmlFor="automatic-discovery">Automatic LAN discovery</label>
+            <input id="automatic-discovery" className="settings-checkbox" type="checkbox"
+              checked={values?.automatic_discovery ?? false} disabled={!online || pending !== null}
+              onChange={(event) => edit({ automatic_discovery: event.currentTarget.checked })} />
           </div>
         </section>
         <section className="page-section separated" aria-labelledby="transfer-settings-heading">

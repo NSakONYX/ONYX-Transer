@@ -112,10 +112,8 @@ export function BackendProvider({ children }: PropsWithChildren) {
     }
   }, []);
 
-  const act = useCallback((action: ReceiverAction) => run(action, async () => {
-    await backendApi[action]();
-    if (action === "discover") setPeerRefresh((previous) => previous + 1);
-  }).catch((error: unknown) => setActionError(describeError(error))), [run]);
+  const act = useCallback((action: ReceiverAction) => run(action, backendApi[action])
+    .catch((error: unknown) => setActionError(describeError(error))), [run]);
 
   const restartReceiver = useCallback(() => run("restartReceiver", backendApi.restartReceiver), [run]);
 

@@ -26,6 +26,8 @@ export function DevicesPage({ onChoose }: { onChoose: (destination: Destination)
   const devices = view.snapshot?.devices ?? [];
   const groups = groupDiscovered(devices.filter((device) => device.peer_id !== local?.data?.fingerprint));
   const trusted = peers?.data ?? [];
+  const unpaired = peers?.data ? [...groups].filter(([fingerprint]) =>
+    !trusted.some((peer) => peer.fingerprint === fingerprint)) : [];
   const authenticated = authenticatedPeers(view.snapshot);
 
   useEffect(() => {
@@ -110,15 +112,17 @@ export function DevicesPage({ onChoose }: { onChoose: (destination: Destination)
         {trusted.length ? (
           <ul className="live-list">
             {trusted.map((peer) => {
-              const lastAddress = groups.get(peer.fingerprint)?.[0];
+              const reports = groups.get(peer.fingerprint) ?? [];
               const destination = localCandidates(peer.fingerprint, devices)[0];
+              const reachable = reports.length > 0 || authenticated.has(peer.fingerprint);
               return (
                 <li className="live-row device-row" key={peer.fingerprint}>
                   <Monitor aria-hidden="true" size={17} />
                   <div className="file-details">
                     <strong>{peer.name}</strong>
-                    <span title={peer.fingerprint}>{peer.fingerprint.slice(0, 12)} · Trusted on this device</span>
-                    <span>{lastAddress ? "Last seen at " + lastAddress.address : "No known address"}</span>
+                    <span title={peer.fingerprint}>{peer.fingerprint.slice(0, 12)} · Trusted · {reachable ? "Online" : "Offline"}</span>
+                    {reports.length > 0 && <span>{reports.map((report) => report.address).join(", ")} · Unverified</span>}
+                    {reports.length > 0 && !destination && <span>Receiver unavailable</span>}
                     {authenticated.has(peer.fingerprint) && <span>TLS verified for current activity</span>}
                   </div>
                   <div className="button-group">
@@ -141,22 +145,21 @@ export function DevicesPage({ onChoose }: { onChoose: (destination: Destination)
           <h2 id="discovered-heading">Discovered devices</h2>
           <button className="button" type="button" disabled={!online || busy !== null || discovering}
             onClick={() => void act("discover")}>
-            <RefreshCw size={15} aria-hidden="true" /> {discovering ? "Discovering…" : "Discover"}
+            <RefreshCw size={15} aria-hidden="true" /> {discovering ? "Discovering…" : "Refresh devices"}
           </button>
         </div>
         {discovery?.status === "failed" && <p className="error-text" role="alert">{discovery.error ?? "Discovery failed."}</p>}
-        {groups.size ? (
+        {unpaired.length ? (
           <ul className="live-list">
-            {[...groups.entries()].map(([fingerprint, reports]) => {
+            {unpaired.map(([fingerprint, reports]) => {
               const latest = reports[0];
               if (!latest) return null;
-              const paired = trusted.find((peer) => peer.fingerprint === fingerprint);
               return (
                 <li className="live-row" key={fingerprint}>
                   <Radio aria-hidden="true" size={16} />
                   <div className="file-details">
-                    <strong>{paired?.name ?? latest.name}</strong>
-                    <span title={fingerprint}>{fingerprint.slice(0, 12)} · Unverified announcement</span>
+                    <strong>{latest.name}</strong>
+                    <span title={fingerprint}>{fingerprint.slice(0, 12)} · Unpaired · Online · Unverified announcement</span>
                     <ul className="discovered-addresses">
                       {reports.map((report) => <li key={report.address}>{report.address}{report.last_seen ? ` · ${formatDate(report.last_seen)}` : ""}</li>)}
                     </ul>
@@ -166,7 +169,7 @@ export function DevicesPage({ onChoose }: { onChoose: (destination: Destination)
             })}
           </ul>
         ) : (
-          <EmptyState icon={Radio} label={!online ? "Connect to discover devices." : discovering ? "Looking for devices…" : "No devices discovered"} />
+          <EmptyState icon={Radio} label={!online ? "Connect to discover devices." : discovering ? "Looking for devices…" : "No unpaired devices discovered"} />
         )}
       </section>
       {dialog && (

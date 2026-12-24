@@ -1,21 +1,42 @@
-use std::collections::HashSet;
+mod multicast;
+
+use std::collections::HashMap;
 use std::env;
 use std::io;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-const DISCOVERY_PORT: u16 = 7879;
+use if_addrs::{IfAddr, get_if_addrs};
+
+use crate::events::{Event, emit};
+
+pub const DISCOVERY_PORT: u16 = 7879;
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_DEVICES: usize = 256;
+const MAX_PACKETS_PER_POLL: usize = 64;
 
 const DISCOVERY_REQUEST: &[u8] = b"ONX4_DISCOVER";
 const RESPONSE_PREFIX: &str = "ONX4_DEVICE";
+const ANNOUNCEMENT_PREFIX: &str = "ONX5_DEVICE";
 
 #[derive(Debug)]
 pub struct DiscoveredDevice {
     pub name: String,
     pub address: SocketAddr,
     pub peer_id: String,
+    pub receiver_available: bool,
+}
+
+impl DiscoveredDevice {
+    pub fn emit(&self) {
+        emit(Event::DeviceFound {
+            name: &self.name,
+            address: &self.address.to_string(),
+            peer_id: &self.peer_id,
+            receiver_available: self.receiver_available,
+        });
+    }
 }
 
 fn get_device_name() -> String {
@@ -26,10 +47,7 @@ fn get_device_name() -> String {
 
     let name: String = name
         .chars()
-        .filter(|c| {
-            c.is_ascii_alphanumeric()
-                || matches!(c, '-' | '_' | '.')
-        })
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
         .take(64)
         .collect();
 
@@ -40,38 +58,16 @@ fn get_device_name() -> String {
     }
 }
 
-pub fn start_discovery_responder(
-    tcp_port: u16,
-) -> io::Result<JoinHandle<()>> {
-    let socket = UdpSocket::bind(
-        ("0.0.0.0", DISCOVERY_PORT),
-    )?;
+pub fn start_discovery_responder(tcp_port: u16) -> io::Result<JoinHandle<()>> {
+    let socket = UdpSocket::bind(("0.0.0.0", DISCOVERY_PORT))?;
 
     let device_name = get_device_name();
 
-    let peer_id = env::var("ONYX_IDENTITY_ID")
-    .map_err(|error| {
-        io::Error::other(error.to_string())
-    })?;
-
-    if peer_id.len() != 64
-        || !peer_id.bytes().all(|byte| {
-            byte.is_ascii_hexdigit()
-                && !byte.is_ascii_uppercase()
-        })
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Invalid device identity",
-        ));
-    }
+    let peer_id = local_identity()?;
 
     let response = format!(
         "{}|{}|{}|{}",
-        RESPONSE_PREFIX,
-        device_name,
-        tcp_port,
-        peer_id,
+        RESPONSE_PREFIX, device_name, tcp_port, peer_id,
     );
 
     thread::Builder::new()
@@ -103,74 +99,124 @@ pub fn start_discovery_responder(
         })
 }
 
+fn valid_peer_id(peer_id: &str) -> bool {
+    peer_id.len() == 64
+        && peer_id
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+fn local_identity() -> io::Result<String> {
+    env::var("ONYX_IDENTITY_ID")
+        .ok()
+        .filter(|id| valid_peer_id(id))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid device identity"))
+}
+
+fn ipv4_interfaces() -> io::Result<Vec<(Option<u32>, if_addrs::Ifv4Addr)>> {
+    Ok(get_if_addrs()?
+        .into_iter()
+        .filter(|interface| interface.is_oper_up())
+        .filter_map(|interface| match interface.addr {
+            IfAddr::V4(address) => Some((interface.index, address)),
+            IfAddr::V6(_) => None,
+        })
+        .collect())
+}
+
+pub fn advertise(tcp_port: u16, receiver_available: bool) -> io::Result<()> {
+    let peer_id = local_identity()?;
+    let name = get_device_name();
+    let announcement = format!(
+        "{ANNOUNCEMENT_PREFIX}|{name}|{tcp_port}|{peer_id}|{}",
+        u8::from(receiver_available)
+    );
+    multicast::advertise(&announcement, &peer_id)
+}
+
 pub fn discover_devices() -> io::Result<Vec<DiscoveredDevice>> {
     let socket = UdpSocket::bind("0.0.0.0:0")?;
-
     socket.set_broadcast(true)?;
-
-    socket.send_to(
-        DISCOVERY_REQUEST,
-        ("127.0.0.1", DISCOVERY_PORT),
-    )?;
-
-    if let Err(error) = socket.send_to(
-        DISCOVERY_REQUEST,
-        ("255.255.255.255", DISCOVERY_PORT),
-    ) {
-        eprintln!("Broadcast error: {}", error);
+    socket.set_nonblocking(true)?;
+    socket.send_to(DISCOVERY_REQUEST, (Ipv4Addr::LOCALHOST, DISCOVERY_PORT))?;
+    let _ = socket.send_to(DISCOVERY_REQUEST, (Ipv4Addr::BROADCAST, DISCOVERY_PORT));
+    if let Ok(interfaces) = ipv4_interfaces() {
+        for (_, interface) in interfaces {
+            if let Some(broadcast) = interface.broadcast {
+                let _ = socket.send_to(DISCOVERY_REQUEST, (broadcast, DISCOVERY_PORT));
+            }
+        }
     }
 
-    let start_time = Instant::now();
+    // Keep the legacy probe usable if joining the multicast group fails.
+    let multicast = multicast::LanSocket::open().ok();
+    if let Some(lan) = &multicast {
+        lan.send(multicast::QUERY);
+    }
 
-    let mut buffer = [0u8; 1024];
-
-    let mut devices = Vec::new();
-    let mut seen_addresses = HashSet::new();
-
-    loop {
-        let remaining = DISCOVERY_TIMEOUT
-            .saturating_sub(start_time.elapsed());
-
-        if remaining.is_zero() {
-            break;
-        }
-
-        socket.set_read_timeout(Some(remaining))?;
-
-        match socket.recv_from(&mut buffer) {
-            Ok((bytes_read, address)) => {
-                let Some(device) = parse_response(&buffer[..bytes_read], address) else {
+    let own_id = local_identity().ok();
+    let deadline = Instant::now() + DISCOVERY_TIMEOUT;
+    let mut devices = HashMap::new();
+    let mut buffer = [0; 65535];
+    while Instant::now() < deadline {
+        for (incoming, modern) in [
+            (Some(&socket), false),
+            (multicast.as_ref().map(|lan| &lan.socket), true),
+        ] {
+            let Some(incoming) = incoming else { continue };
+            for _ in 0..MAX_PACKETS_PER_POLL {
+                let Ok((size, source)) = incoming.recv_from(&mut buffer) else {
+                    break;
+                };
+                let Some(device) = parse_response(&buffer[..size], source, modern) else {
                     continue;
                 };
-                if seen_addresses.insert(device.address) {
-                    devices.push(device);
+                // The legacy manual probe also supports a receiver on this
+                // profile, which can be used to recover loopback transfers.
+                if modern && own_id.as_ref() == Some(&device.peer_id) {
+                    continue;
                 }
-            }
 
-            Err(error) => {
-                match error.kind() {
-                    io::ErrorKind::WouldBlock
-                    | io::ErrorKind::TimedOut => break,
-
-                    io::ErrorKind::Interrupted => continue,
-
-                    _ => return Err(error),
+                let key = (device.peer_id.clone(), device.address);
+                use std::collections::hash_map::Entry;
+                let has_room = devices.len() < MAX_DEVICES;
+                match devices.entry(key) {
+                    Entry::Occupied(mut entry) if modern => {
+                        entry.insert(device);
+                    }
+                    Entry::Vacant(entry) if has_room => {
+                        entry.insert(device);
+                    }
+                    _ => {}
                 }
             }
         }
+        thread::sleep(multicast::POLL_INTERVAL);
     }
 
+    let mut devices: Vec<_> = devices.into_values().collect();
+    // Emit loopback observations last so local profiles prefer the local route.
+    devices.sort_by_key(|device| (device.address.ip().is_loopback(), device.address));
     Ok(devices)
 }
 
-fn parse_response(
-    data: &[u8],
-    mut address: SocketAddr,
-) -> Option<DiscoveredDevice> {
+fn parse_response(data: &[u8], mut address: SocketAddr, modern: bool) -> Option<DiscoveredDevice> {
+    let SocketAddr::V4(source) = address else {
+        return None;
+    };
+    if source.ip().is_unspecified() || source.ip().is_multicast() || source.ip().is_broadcast() {
+        return None;
+    }
+
     let response = std::str::from_utf8(data).ok()?;
 
     let mut parts = response.split('|');
-    if parts.next()? != RESPONSE_PREFIX {
+    let prefix = if modern {
+        ANNOUNCEMENT_PREFIX
+    } else {
+        RESPONSE_PREFIX
+    };
+    if parts.next()? != prefix {
         return None;
     }
 
@@ -178,10 +224,9 @@ fn parse_response(
 
     if name.is_empty()
         || name.len() > 64
-        || !name.chars().all(|c| {
-            c.is_ascii_alphanumeric()
-                || matches!(c, '-' | '_' | '.')
-        })
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
     {
         return None;
     }
@@ -193,13 +238,16 @@ fn parse_response(
     }
 
     let peer_id = parts.next()?;
-    if parts.next().is_some()
-        || peer_id.len() != 64
-        || !peer_id.bytes().all(|byte| {
-            byte.is_ascii_hexdigit()
-                && !byte.is_ascii_uppercase()
-        })
-    {
+    let receiver_available = if modern {
+        match parts.next()? {
+            "0" => false,
+            "1" => true,
+            _ => return None,
+        }
+    } else {
+        true
+    };
+    if parts.next().is_some() || !valid_peer_id(peer_id) {
         return None;
     }
 
@@ -209,6 +257,7 @@ fn parse_response(
         name: name.to_string(),
         address,
         peer_id: peer_id.to_string(),
+        receiver_available,
     })
 }
 
@@ -218,75 +267,57 @@ mod tests {
 
     #[test]
     fn valid_discovery_response() {
-        let address: SocketAddr =
-            "192.168.1.15:7879".parse().unwrap();
+        let address: SocketAddr = "192.168.1.15:7879".parse().unwrap();
 
         let fingerprint = "a".repeat(64);
 
-        let response = format!(
-            "ONX4_DEVICE|Legion-5|7878|{}",
-            fingerprint
-        );
+        let response = format!("ONX4_DEVICE|Legion-5|7878|{}", fingerprint);
 
-        let device = parse_response(
-            response.as_bytes(),
-            address,
-        )
-        .unwrap();
+        let device = parse_response(response.as_bytes(), address, false).unwrap();
 
         assert_eq!(device.name, "Legion-5");
         assert_eq!(device.peer_id, fingerprint);
+        assert!(device.receiver_available);
 
-        assert_eq!(
-            device.address.to_string(),
-            "192.168.1.15:7878"
-        );
+        assert_eq!(device.address.to_string(), "192.168.1.15:7878");
     }
 
     #[test]
     fn invalid_discovery_response() {
-        let address: SocketAddr =
-            "127.0.0.1:7879".parse().unwrap();
+        let address: SocketAddr = "127.0.0.1:7879".parse().unwrap();
 
-        assert!(
-            parse_response(
-                b"INVALID|Test|7878",
-                address,
-            )
-            .is_none()
-        );
+        assert!(parse_response(b"INVALID|Test|7878", address, false,).is_none());
     }
 
     #[test]
     fn invalid_discovery_port() {
-        let address: SocketAddr =
-            "127.0.0.1:7879".parse().unwrap();
+        let address: SocketAddr = "127.0.0.1:7879".parse().unwrap();
 
-        let response = format!(
-            "ONX4_DEVICE|Test|99999|{}",
-            "a".repeat(64)
-        );
+        let response = format!("ONX4_DEVICE|Test|99999|{}", "a".repeat(64));
 
-        assert!(
-            parse_response(
-                response.as_bytes(),
-                address,
-            )
-            .is_none()
-        );
+        assert!(parse_response(response.as_bytes(), address, false,).is_none());
     }
 
     #[test]
     fn invalid_peer_fingerprint() {
-        let address: SocketAddr =
-            "127.0.0.1:7879".parse().unwrap();
+        let address: SocketAddr = "127.0.0.1:7879".parse().unwrap();
 
-        assert!(
-            parse_response(
-                b"ONX4_DEVICE|Test|7878|invalid",
-                address,
-            )
-            .is_none()
-        );
+        assert!(parse_response(b"ONX4_DEVICE|Test|7878|invalid", address, false,).is_none());
+    }
+
+    #[test]
+    fn multicast_presence_tracks_receiver_availability() {
+        let address = "192.168.1.15:7880".parse().unwrap();
+        let id = "a".repeat(64);
+        for (flag, expected) in [("0", false), ("1", true)] {
+            let announcement = format!("ONX5_DEVICE|Test|7878|{id}|{flag}");
+            let device = parse_response(announcement.as_bytes(), address, true).unwrap();
+            assert_eq!(device.receiver_available, expected);
+            assert_eq!(device.address.to_string(), "192.168.1.15:7878");
+        }
+        for flag in ["2", "true", "1|extra"] {
+            let announcement = format!("ONX5_DEVICE|Test|7878|{id}|{flag}");
+            assert!(parse_response(announcement.as_bytes(), address, true).is_none());
+        }
     }
 }

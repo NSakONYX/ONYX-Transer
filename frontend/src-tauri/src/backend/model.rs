@@ -78,6 +78,7 @@ pub struct Settings {
     pub device_name: String,
     pub receive_directory: String,
     pub max_outgoing_sessions: u8,
+    pub automatic_discovery: bool,
 }
 
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
@@ -86,6 +87,7 @@ pub struct Device {
     pub address: String,
     pub peer_id: String,
     pub last_seen: Option<String>,
+    pub receiver_available: bool,
 }
 
 #[derive(Clone, Deserialize, Serialize)]

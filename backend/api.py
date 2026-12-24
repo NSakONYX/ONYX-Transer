@@ -293,7 +293,7 @@ async def update_settings(data: SettingsUpdate, request: Request):
     manager = request.app.state.manager
 
     try:
-        settings = data.model_dump()
+        settings = data.model_dump(exclude_unset=True)
         settings["receive_directory"] = await asyncio.to_thread(
             prepare_receive_directory, data.receive_directory
         )

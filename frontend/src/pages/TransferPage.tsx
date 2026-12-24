@@ -5,7 +5,7 @@ import { TransferFeed } from "../components/ui/TransferFeed";
 import { PartialTransfers } from "../components/ui/PartialTransfers";
 import { useBackend } from "../context/BackendProvider";
 import { formatBytes } from "../services/format";
-import { findDestination, groupDiscovered, localCandidates, sendBlocker } from "../services/transfers";
+import { findDestination, localCandidates, sendBlocker } from "../services/transfers";
 import type { Destination } from "../types/backend";
 import type { useFileSelection } from "../hooks/useFileSelection";
 
@@ -75,8 +75,6 @@ export function TransferPage({ selection, target, onTarget }: {
     (job) => job.kind === "discover" && (job.status === "starting" || job.status === "running"),
   );
   const blocker = sendBlocker(view.status, files, destination);
-  const unpaired = peers?.data && [...groupDiscovered(devices)].filter(([id]) =>
-    !trusted.some((peer) => peer.fingerprint === id));
 
   return (
     <>
@@ -106,16 +104,11 @@ export function TransferPage({ selection, target, onTarget }: {
               {trusted.map((peer) => {
                 const device = findDestination(peer.fingerprint, devices, trusted);
                 return <option key={peer.fingerprint} value={peer.fingerprint} disabled={!device}>
-                  {peer.name} · {peer.fingerprint.slice(0, 12)} · {device ? "Address found" : "No known address"}
+                  {peer.name} · {peer.fingerprint.slice(0, 12)} · {device
+                    ? device.address : devices.some((report) => report.peer_id === peer.fingerprint)
+                      ? "Receiver unavailable" : "Offline"}
                 </option>;
               })}
-              {unpaired && unpaired.length > 0 && (
-                <optgroup label="Unpaired announcements">
-                  {unpaired.map(([id, reports]) => <option key={id} disabled>
-                    {reports[0]?.name} · {id.slice(0, 12)}
-                  </option>)}
-                </optgroup>
-              )}
             </select>
             <ChevronDown aria-hidden="true" size={16} />
           </div>

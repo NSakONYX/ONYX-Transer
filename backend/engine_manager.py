@@ -8,11 +8,11 @@ from pathlib import Path
 from uuid import uuid4
 
 from .config import DATA_DIRECTORY
+from .discovery import Discovery
 from .engine_bridge import EngineBridge
 from .transfer_manager import TransferManager
 
 logger = logging.getLogger(__name__)
-MAX_DISCOVERY_ADDRESSES = 256
 RECENT_JOB_LIMIT = 32
 
 
@@ -35,7 +35,7 @@ class EngineManager:
         self.transfer_manager = TransferManager()
 
         self.jobs = {}
-        self.devices = {}
+        self.discovery = Discovery(self.bridge, self.security, self.notify)
         self.trust_revision = 0
         self.history_revision = 0
 
@@ -110,6 +110,9 @@ class EngineManager:
         return job_id
 
     def _job_environment(self, kind, peer_id):
+        if kind == "discover":
+            return {"ONYX_IDENTITY_ID": self.security.identity()["fingerprint"]}
+
         environment = {
             "ONYX_DEVICE_NAME": self.settings["device_name"],
             "ONYX_RECEIVE_DIRECTORY": self.settings["receive_directory"],
@@ -230,19 +233,8 @@ class EngineManager:
                     response.set_result(accepted)
 
             case "device_found":
-                address = event["address"]
-
-                peer_id = event["peer_id"]
-                key = (peer_id, address)
-                self.devices.pop(key, None)
-                self.devices[key] = {
-                    "name": event["name"],
-                    "address": address,
-                    "peer_id": peer_id,
-                    "last_seen": datetime.now(UTC).isoformat(),
-                }
-                if len(self.devices) > MAX_DISCOVERY_ADDRESSES:
-                    self.devices.pop(next(iter(self.devices)))
+                self.discovery.observe(event)
+                return
 
             case "session_started":
                 engine_id = event["session_id"]
@@ -407,8 +399,9 @@ class EngineManager:
         async with self.lock:
 
             async def commit():
-                await asyncio.to_thread(self.database.update_settings, settings)
-                self.settings = deepcopy(settings)
+                merged = self.settings | settings
+                await asyncio.to_thread(self.database.update_settings, merged)
+                self.settings = merged
                 self.notify()
                 return {
                     "settings": deepcopy(self.settings),
@@ -456,6 +449,15 @@ class EngineManager:
 
     async def discover(self):
         return await self.start_job("discover", ["discover"])
+
+    def discovery_configuration(self):
+        if self.closing or not self.settings["automatic_discovery"]:
+            return None
+        receiver_available = any(
+            self.jobs[job_id]["kind"] == "server" and self.jobs[job_id]["ready"]
+            for job_id in self.processes
+        )
+        return self.settings["device_name"], receiver_available
 
     async def send_files(self, address, files, peer_id):
         return await self.start_job(
@@ -514,7 +516,7 @@ class EngineManager:
             peer_id = entry["peer_id"]
             address = validate_address(entry["address"])
             for device in self.get_devices():
-                if device["peer_id"] != peer_id:
+                if device["peer_id"] != peer_id or not device["receiver_available"]:
                     continue
                 try:
                     address = validate_address(device["address"])
@@ -607,7 +609,9 @@ class EngineManager:
 
     async def change_peer(self, operation, *args):
         async with self.lock:
-            if self.processes or self.closing:
+            if self.closing or any(
+                self.jobs[job_id]["kind"] in ("server", "send") for job_id in self.processes
+            ):
                 raise RuntimeError(
                     "Wait for active jobs and stop the receiver before changing trust."
                 )
@@ -622,7 +626,7 @@ class EngineManager:
             return await self._finish_operation(commit())
 
     def get_devices(self):
-        return [device.copy() for device in reversed(self.devices.values())]
+        return self.discovery.devices()
 
     def snapshot(self):
         return {
@@ -690,7 +694,9 @@ class EngineManager:
             self.closing = True
             job_ids = list(self.processes)
 
-        await asyncio.gather(*[self.stop_job(job_id) for job_id in job_ids])
+        await asyncio.gather(
+            self.discovery.close(), *(self.stop_job(job_id) for job_id in job_ids)
+        )
 
     async def cancel_session(self, session_key):
         async with self.lock:
