@@ -3,10 +3,10 @@ use std::io::{self, BufRead};
 use std::sync::{
     Mutex,
     OnceLock,
-    mpsc::{self, SyncSender},
+    mpsc::{self, Sender, SyncSender},
     atomic::{AtomicU64, Ordering},
 };
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -30,24 +30,48 @@ struct ApprovalCommand {
     accept: bool,
 }
 
-pub fn start_reader() -> io::Result<JoinHandle<()>> {
+#[derive(Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case")]
+enum ServerCommand {
+    Stop { request_id: String },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Command {
+    Server(ServerCommand),
+    Approval(ApprovalCommand),
+}
+
+pub fn start_reader(stop_sender: Sender<String>, managed: bool) -> io::Result<()> {
     thread::Builder::new()
-        .name(String::from("approval-reader"))
-        .spawn(|| {
+        .name(String::from("control-reader"))
+        .spawn(move || {
             let stdin = io::stdin();
 
             for line in stdin.lock().lines().map_while(Result::ok) {
-                let Ok(command) = serde_json::from_str::<ApprovalCommand>(&line) else {
-                    continue;
-                };
-                let Ok(requests) = pending().lock() else {
-                    continue;
-                };
-                if let Some(sender) = requests.get(&command.request_id) {
-                    let _ = sender.try_send(command.accept);
+                match serde_json::from_str::<Command>(&line) {
+                    Ok(Command::Server(ServerCommand::Stop { request_id })) => {
+                        let _ = stop_sender.send(request_id);
+                    }
+                    Ok(Command::Approval(command)) => {
+                        let Ok(requests) = pending().lock() else {
+                            continue;
+                        };
+                        if let Some(sender) = requests.get(&command.request_id) {
+                            let _ = sender.try_send(command.accept);
+                        }
+                    }
+                    Err(_) => {}
                 }
             }
+
+            // The backend owns the only writing end of stdin for managed engines.
+            if managed {
+                std::process::exit(0);
+            }
         })
+        .map(drop)
 }
 
 pub fn request(

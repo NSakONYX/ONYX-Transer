@@ -31,6 +31,8 @@ class EngineManager:
         self.subscribers = set()
 
         self.lock = asyncio.Lock()
+        self.server_stop_lock = asyncio.Lock()
+        self.server_stop_responses = {}
         self.closing = False
 
     async def start_job(self, kind, arguments, peer_id=None):
@@ -183,6 +185,17 @@ class EngineManager:
             case "server_started":
                 job["ready"] = True
 
+            case "server_stop_result":
+                accepted = event["accepted"]
+                if accepted:
+                    job["stop_requested"] = True
+                    job["status"] = "stopping"
+                    job["ready"] = False
+
+                response = self.server_stop_responses.get(event["request_id"])
+                if response is not None and not response.done():
+                    response.set_result(accepted)
+
             case "device_found":
                 address = event["address"]
 
@@ -288,11 +301,8 @@ class EngineManager:
 
         self.notify()
 
-        if process.returncode is None:
-            try:
-                process.terminate()
-            except ProcessLookupError:
-                pass
+        if process.stdin is not None:
+            process.stdin.close()
 
         try:
             await asyncio.wait_for(asyncio.shield(task), timeout=5)
@@ -307,15 +317,38 @@ class EngineManager:
             await asyncio.shield(task)
 
     async def stop_server(self):
-        for job_id in list(self.processes):
-            job = self.jobs[job_id]
-
-            if job["kind"] == "server":
-                if self.transfer_manager.has_active_transfers(job_id):
-                    raise RuntimeError("Server has active transfers")
-
-                await self.stop_job(job_id)
+        async with self.server_stop_lock:
+            server_id = next(
+                (
+                    job_id
+                    for job_id in self.processes
+                    if self.jobs[job_id]["kind"] == "server"
+                ),
+                None,
+            )
+            if server_id is None:
                 return
+
+            process = self.processes[server_id]
+            watcher = self.tasks[server_id]
+            request_id = uuid4().hex
+            response = asyncio.get_running_loop().create_future()
+            self.server_stop_responses[request_id] = response
+
+            try:
+                async with asyncio.timeout(5):
+                    await self.bridge.send_stop(process, request_id)
+                    await asyncio.wait(
+                        (response, watcher), return_when=asyncio.FIRST_COMPLETED
+                    )
+                    if not response.done():
+                        raise OSError("Server exited before answering the stop request")
+                    if not response.result():
+                        raise RuntimeError("Server has active connections or transfers")
+
+                    await asyncio.shield(watcher)
+            finally:
+                del self.server_stop_responses[request_id]
 
     def get_devices(self):
         return [device.copy() for device in self.devices.values()]

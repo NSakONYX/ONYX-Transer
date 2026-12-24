@@ -1,11 +1,10 @@
 use std::io;
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc::Receiver};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crate::approval;
 use crate::discovery::start_discovery_responder;
 use crate::events::{Event, emit};
 
@@ -21,14 +20,14 @@ use crate::transfer::receive_file;
 const MAX_CONNECTIONS: usize = 4;
 const TCP_PORT: u16 = 7878;
 
-pub fn start_server() -> io::Result<()> {
+pub fn start_server(stop_requests: Receiver<String>) -> io::Result<()> {
     let security = Arc::new(ServerSecurity::new()?);
 
     let listener = TcpListener::bind(
         ("0.0.0.0", TCP_PORT),
     )?;
 
-    let _approval_thread = approval::start_reader()?;
+    listener.set_nonblocking(true)?;
 
     let _discovery_thread =
         start_discovery_responder(TCP_PORT)?;
@@ -44,10 +43,23 @@ pub fn start_server() -> io::Result<()> {
     eprintln!("Secure TLS server started on port {}.", TCP_PORT);
 
     loop {
+        cleanup_workers(&mut workers);
+
+        if let Ok(request_id) = stop_requests.try_recv() {
+            // Only this loop accepts connections, so no worker can start after
+            // an accepted stop request.
+            let accepted = workers.is_empty();
+            emit(Event::ServerStopResult {
+                request_id: &request_id,
+                accepted,
+            });
+            if accepted {
+                return Ok(());
+            }
+        }
+
         match listener.accept() {
             Ok((socket, address)) => {
-                cleanup_workers(&mut workers);
-
                 if workers.len() >= MAX_CONNECTIONS {
                     eprintln!(
                         "Connection rejected: server busy"
@@ -96,8 +108,12 @@ pub fn start_server() -> io::Result<()> {
                 }
             }
 
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => {
-                eprintln!("Connection error: {}", error);
+                if error.kind() != io::ErrorKind::WouldBlock {
+                    eprintln!("Connection error: {}", error);
+                }
+                thread::sleep(Duration::from_millis(20));
             }
         }
     }
@@ -123,6 +139,7 @@ fn handle_client(
     socket: TcpStream,
     security: &ServerSecurity,
 ) -> io::Result<()> {
+    socket.set_nonblocking(false)?;
     socket.set_read_timeout(
         Some(Duration::from_secs(30)),
     )?;

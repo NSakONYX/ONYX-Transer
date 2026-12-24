@@ -2,7 +2,7 @@ import asyncio
 import json
 import os
 
-from .config import ENGINE_DIRECTORY, ENGINE_PATH
+from .config import ENGINE_PATH
 
 
 class EngineBridge:
@@ -15,17 +15,14 @@ class EngineBridge:
 
         if environment:
             process_environment.update(environment)
+        process_environment["ONYX_MANAGED_ENGINE"] = "1"
 
         return await asyncio.create_subprocess_exec(
             str(ENGINE_PATH),
             *arguments,
-            cwd=str(ENGINE_DIRECTORY),
+            cwd=str(ENGINE_PATH.parent),
             env=process_environment,
-            stdin=(
-                asyncio.subprocess.PIPE
-                if arguments[0] == "server"
-                else asyncio.subprocess.DEVNULL
-            ),
+            stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             limit=262144,
         )
@@ -52,13 +49,23 @@ class EngineBridge:
 
     @staticmethod
     async def send_decision(process, request_id, accept):
-        if process.stdin is None:
-            raise RuntimeError("Engine stdin unavailable")
+        await EngineBridge.send_command(
+            process, {"request_id": request_id, "accept": accept}
+        )
+
+    @staticmethod
+    async def send_stop(process, request_id):
+        await EngineBridge.send_command(
+            process, {"command": "stop", "request_id": request_id}
+        )
+
+    @staticmethod
+    async def send_command(process, command):
+        if process.stdin is None or process.stdin.is_closing():
+            raise OSError("Engine stdin unavailable")
 
         if process.returncode is not None:
-            raise RuntimeError("Engine process already finished")
-
-        command = {"request_id": request_id, "accept": accept}
+            raise OSError("Engine process already finished")
 
         data = (json.dumps(command) + "\n").encode("utf-8")
 

@@ -134,7 +134,15 @@ async def stop_server(request: Request):
         return {"status": "stopped"}
 
     except RuntimeError as error:
-        raise HTTPException(status_code=409, detail=str(error))
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+    except TimeoutError as error:
+        raise HTTPException(
+            status_code=503, detail="Server stop request timed out"
+        ) from error
+
+    except OSError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
 
 
 @router.post("/transfers/send", status_code=202)

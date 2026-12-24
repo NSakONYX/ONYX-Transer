@@ -10,31 +10,43 @@ from .api import router
 from .config import API_HOST, API_PORT, API_TOKEN, CONFIGURED_TOKEN, DATA_DIRECTORY
 from .database import Database
 from .engine_manager import EngineManager
+from .profile_lock import lock_profile
 from .security import DeviceSecurity
+
+
+def initialize_profile():
+    database = Database()
+    database.initialize()
+
+    security = DeviceSecurity(DATA_DIRECTORY / "security")
+    security.initialize()
+
+    return database, database.get_settings(), security
+
+
+async def finish_on_cancellation(coroutine):
+    task = asyncio.create_task(coroutine)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await task
+        raise
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    database = Database()
+    with lock_profile(DATA_DIRECTORY):
+        profile = await finish_on_cancellation(asyncio.to_thread(initialize_profile))
+        manager = EngineManager(*profile)
+        app.state.manager = manager
 
-    await asyncio.to_thread(database.initialize)
+        if CONFIGURED_TOKEN is None:
+            print(f"Local development API token: {API_TOKEN}", file=sys.stderr)
 
-    settings = await asyncio.to_thread(database.get_settings)
-
-    security = DeviceSecurity(DATA_DIRECTORY / "security")
-
-    await asyncio.to_thread(security.initialize)
-
-    app.state.manager = EngineManager(database, settings, security)
-
-    if CONFIGURED_TOKEN is None:
-        print(f"Local development API token: {API_TOKEN}", file=sys.stderr)
-
-    try:
-        yield
-
-    finally:
-        await app.state.manager.close()
+        try:
+            yield
+        finally:
+            await finish_on_cancellation(manager.close())
 
 
 app = FastAPI(title="ONYX-Transfer API", version="0.1.0", lifespan=lifespan)

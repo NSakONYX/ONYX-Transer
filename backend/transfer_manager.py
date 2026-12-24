@@ -84,11 +84,5 @@ class TransferManager:
 
         return updated_transfers
 
-    def has_active_transfers(self, job_id):
-        return any(
-            transfer["job_id"] == job_id and transfer["status"] == "active"
-            for transfer in self.transfers.values()
-        )
-
     def get_transfers(self):
         return [transfer.copy() for transfer in self.transfers.values()]

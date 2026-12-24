@@ -11,6 +11,7 @@ mod approval;
 use std::env;
 use std::io;
 use std::process::ExitCode;
+use std::sync::mpsc;
 
 use crate::events::{Event, emit};
 
@@ -39,9 +40,16 @@ fn run() -> io::Result<()> {
         ));
     }
 
-    match args[1].as_str() {
+    let command = args[1].as_str();
+    let managed = env::var("ONYX_MANAGED_ENGINE").is_ok_and(|value| value == "1");
+    let (stop_sender, stop_requests) = mpsc::channel();
+    if managed || command == "server" {
+        approval::start_reader(stop_sender, managed)?;
+    }
+
+    match command {
         "server" => {
-            server::start_server()
+            server::start_server(stop_requests)
         }
 
         "client" => {

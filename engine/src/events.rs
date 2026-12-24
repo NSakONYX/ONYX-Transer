@@ -50,6 +50,11 @@ pub enum Event<'a> {
         max_connections: usize,
     },
 
+    ServerStopResult {
+        request_id: &'a str,
+        accepted: bool,
+    },
+
     DeviceFound {
         name: &'a str,
         address: &'a str,
