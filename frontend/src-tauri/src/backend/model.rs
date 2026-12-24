@@ -28,6 +28,8 @@ pub struct Snapshot {
     pub settings: Settings,
     pub server_restart_required: bool,
     pub pending_requests: Vec<IncomingRequest>,
+    #[serde(default)]
+    pub request_results: Vec<RequestResult>,
 }
 
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
@@ -36,6 +38,10 @@ pub struct Job {
     pub kind: JobKind,
     pub status: JobStatus,
     pub ready: bool,
+    pub filename: Option<String>,
+    pub address: Option<String>,
+    pub peer_id: Option<String>,
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
@@ -83,6 +89,7 @@ pub struct Transfer {
     pub filename: String,
     pub direction: Direction,
     pub peer: String,
+    pub peer_id: Option<String>,
     pub total_bytes: u64,
     pub transferred_bytes: u64,
     pub percentage: f64,
@@ -91,6 +98,9 @@ pub struct Transfer {
     pub status: TransferStatus,
     pub started_at: String,
     pub finished_at: Option<String>,
+    pub error: Option<String>,
+    #[serde(default)]
+    pub awaiting_receiver: bool,
 }
 
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
@@ -116,6 +126,35 @@ pub struct IncomingRequest {
     pub filename: String,
     pub total_bytes: u64,
     pub status: ApprovalStatus,
+    pub receive_directory: Option<String>,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub struct RequestResult {
+    pub id: String,
+    pub filename: String,
+    pub decision: RequestOutcome,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestOutcome {
+    Rejected,
+    Expired,
+    Interrupted,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct SendRequest {
+    pub address: String,
+    pub peer_id: String,
+    pub files: Vec<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct SendReceipt {
+    pub job_id: String,
+    pub status: String,
 }
 
 #[derive(Clone, Deserialize, PartialEq, Serialize)]

@@ -1,0 +1,53 @@
+import type { BackendStatus, Device, Peer, SelectedFile, Transfer } from "../types/backend";
+
+export const MAX_SESSION_FILES = 256;
+
+export function mergeFiles(previous: SelectedFile[], added: SelectedFile[]) {
+  const files = new Map(previous.map((file) => [file.id, file]));
+  const paths = new Map(previous.map((file) => [file.path, file.id]));
+  for (const file of added) {
+    const formerId = paths.get(file.path);
+    if (formerId && formerId !== file.id) files.delete(formerId);
+    const alias = files.get(file.id);
+    if (alias) paths.delete(alias.path);
+    files.set(file.id, file);
+    paths.set(file.path, file.id);
+  }
+  return [...files.values()];
+}
+
+export function removeFile(files: SelectedFile[], id: string) {
+  return files.filter((file) => file.id !== id);
+}
+
+function localAddress(address: string) {
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3}):(\d{1,5})$/.exec(address);
+  if (!match) return false;
+  const [a = 0, b = 0, c = 0, d = 0, port = 0] = match.slice(1).map(Number);
+  return Math.max(a, b, c, d) <= 255 && port > 0 && port <= 65535
+    && (a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31)
+      || (a === 192 && b === 168) || (a === 169 && b === 254));
+}
+
+export function findDestination(fingerprint: string, devices: Device[], peers: Peer[]) {
+  if (!peers.some((peer) => peer.fingerprint === fingerprint)) return undefined;
+  return devices.find((device) => device.peer_id === fingerprint && localAddress(device.address));
+}
+
+export function sendBlocker(status: BackendStatus, files: SelectedFile[], device: Device | undefined) {
+  if (status !== "connected") return "Connect to the backend to send files.";
+  if (!files.length) return "Add files to send.";
+  if (files.length > MAX_SESSION_FILES) return "A session can contain up to 256 files. Remove files or send smaller batches.";
+  if (files.some((file) => file.error || file.bytes === null)) return "Resolve the file errors before sending.";
+  if (!device) return "Choose a paired device with a discovered local address.";
+  return null;
+}
+
+export function transferStatus(transfer: Transfer) {
+  switch (transfer.status) {
+    case "active": return transfer.awaiting_receiver ? "Waiting for receiver" : "Transferring";
+    case "completed": return "Completed";
+    case "interrupted": return "Interrupted";
+    case "failed": return transfer.error === "Transfer rejected by receiver" ? "Rejected by receiver" : "Failed";
+  }
+}

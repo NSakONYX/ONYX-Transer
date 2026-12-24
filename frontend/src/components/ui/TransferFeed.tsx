@@ -1,0 +1,88 @@
+import { ArrowDownLeft, ArrowLeftRight, ArrowUpRight } from "lucide-react";
+import { EmptyState } from "./EmptyState";
+import { formatBytes, formatEta, formatProgress, formatSpeed, progressValue } from "../../services/format";
+import { transferStatus } from "../../services/transfers";
+import type { BackendView, Peer } from "../../types/backend";
+
+export function TransferFeed({ view, peers }: { view: BackendView; peers: Peer[] }) {
+  const transfers = view.snapshot?.transfers ?? [];
+  const jobs = view.snapshot?.jobs ?? [];
+  const active = transfers.filter((transfer) => transfer.status === "active");
+  const recent = transfers.filter((transfer) => transfer.status !== "active").slice(-12).reverse();
+  const names = new Map(peers.map((peer) => [peer.fingerprint, peer.name]));
+  const sends = new Map(jobs.filter((job) => job.kind === "send").map((job) => [job.id, job]));
+  const jobErrors = new Map<string, Set<string>>();
+  const jobsWithTransfers = new Set<string>();
+  for (const transfer of transfers) {
+    const jobId = transfer.id.split(":", 1)[0] ?? transfer.id;
+    jobsWithTransfers.add(jobId);
+    if (!transfer.error) continue;
+    const errors = jobErrors.get(jobId) ?? new Set<string>();
+    errors.add(transfer.error);
+    jobErrors.set(jobId, errors);
+  }
+  const preparing = [...sends.values()].filter((job) =>
+    (job.status === "starting" || job.status === "running") && !jobsWithTransfers.has(job.id));
+  const failures = jobs.filter((job) =>
+    job.status === "failed" && job.error && !jobErrors.get(job.id)?.has(job.error)).slice(-6).reverse();
+
+  return (
+    <section className="page-section separated" aria-labelledby="transfers-heading">
+      <div className="section-heading"><h2 id="transfers-heading">Transfers</h2></div>
+      {active.length || recent.length || preparing.length || failures.length ? (
+        <ul className="live-list">
+          {preparing.map((job) => (
+            <li className="live-row" key={job.id}>
+              <ArrowUpRight size={17} aria-hidden="true" />
+              <div className="file-details">
+                <strong>{job.filename ?? "Outgoing session"}</strong>
+                <span>{(job.peer_id && names.get(job.peer_id)) || job.address}</span>
+              </div>
+              <span className="field-note">Connecting</span>
+            </li>
+          ))}
+          {[...active, ...recent].map((transfer) => {
+            const receiving = transfer.direction === "receive";
+            const job = sends.get(transfer.id.split(":", 1)[0] ?? transfer.id);
+            const fingerprint = transfer.peer_id ?? job?.peer_id;
+            const name = fingerprint && names.get(fingerprint);
+            const progress = progressValue(transfer.percentage);
+            const moving = transfer.status === "active" && !transfer.awaiting_receiver;
+            const Icon = receiving ? ArrowDownLeft : ArrowUpRight;
+            return (
+              <li className="live-row transfer-row" key={transfer.id}>
+                <div className="transfer-heading">
+                  <strong title={transfer.filename}>{transfer.filename}</strong>
+                  <span>{transferStatus(transfer)}</span>
+                </div>
+                {progress !== undefined && !transfer.awaiting_receiver && (
+                  <progress aria-label={`Progress for ${transfer.filename}`} max={100} value={progress} />
+                )}
+                <div className="transfer-heading">
+                  <span title={transfer.peer}>
+                    <Icon size={13} aria-hidden="true" /> {receiving ? "From " : "To "}{name || transfer.peer}
+                  </span>
+                  <span>{formatBytes(transfer.transferred_bytes)} / {formatBytes(transfer.total_bytes)} · {formatProgress(progress)}</span>
+                </div>
+                {moving && <span className="field-note">{formatSpeed(transfer.speed_bps)} · ETA {formatEta(transfer.eta_seconds, transfer.speed_bps)}</span>}
+                {transfer.error && <p className="error-text">{transfer.error}</p>}
+              </li>
+            );
+          })}
+          {failures.map((job) => (
+            <li className="live-row transfer-row" key={job.id}>
+              <div className="transfer-heading">
+                <strong>{job.filename ?? (job.kind === "send" ? "Outgoing session" : job.kind === "discover" ? "Discovery" : "Receiver")}</strong>
+                <span>Failed</span>
+              </div>
+              {job.address && <span className="field-note">{(job.peer_id && names.get(job.peer_id)) || job.address}</span>}
+              <p className="error-text">{job.error}</p>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <EmptyState icon={ArrowLeftRight} label={view.status === "connected" ? "No transfers yet" : "Connect to view transfers."} />
+      )}
+    </section>
+  );
+}

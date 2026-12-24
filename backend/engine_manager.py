@@ -1,8 +1,10 @@
 import asyncio
 import logging
 import sqlite3
+from collections import deque
 from copy import deepcopy
 from datetime import UTC, datetime
+from pathlib import Path
 from uuid import uuid4
 
 from .engine_bridge import EngineBridge
@@ -18,6 +20,7 @@ class EngineManager:
         self.security = security
 
         self.pending_requests = {}
+        self.request_results = deque(maxlen=8)
 
         self.bridge = EngineBridge()
         self.transfer_manager = TransferManager()
@@ -75,6 +78,12 @@ class EngineManager:
 
             if kind == "server":
                 self.jobs[job_id]["effective_settings"] = deepcopy(self.settings)
+            elif kind == "send":
+                self.jobs[job_id].update(
+                    address=arguments[1],
+                    peer_id=peer_id,
+                    filename=Path(arguments[2]).name if len(arguments) == 3 else None,
+                )
 
             self.processes[job_id] = process
 
@@ -169,7 +178,7 @@ class EngineManager:
             ]
 
             for key in expired_requests:
-                self.pending_requests.pop(key, None)
+                self.close_request(key, "interrupted")
 
             self.processes.pop(job_id, None)
             self.tasks.pop(job_id, None)
@@ -216,12 +225,13 @@ class EngineManager:
                     "filename": event["filename"],
                     "total_bytes": event["total_bytes"],
                     "status": "pending",
+                    "receive_directory": job["effective_settings"]["receive_directory"],
                 }
 
             case "request_closed":
                 request_key = f"{job_id}:{event['request_id']}"
 
-                self.pending_requests.pop(request_key, None)
+                self.close_request(request_key, event["decision"])
 
             case "error":
                 if job["kind"] != "server":
@@ -236,6 +246,17 @@ class EngineManager:
             await self.persist_transfer(job_id, transfer)
 
         self.notify()
+
+    def close_request(self, request_key, decision):
+        request = self.pending_requests.pop(request_key, None)
+        if request is not None and decision in ("rejected", "expired", "interrupted"):
+            self.request_results.append(
+                {
+                    "id": request_key,
+                    "filename": request["filename"],
+                    "decision": decision,
+                }
+            )
 
     async def persist_transfer(self, job_id, transfer):
         try:
@@ -361,6 +382,7 @@ class EngineManager:
             "settings": deepcopy(self.settings),
             "server_restart_required": (self.server_restart_required()),
             "pending_requests": deepcopy(list(self.pending_requests.values())),
+            "request_results": deepcopy(list(self.request_results)),
         }
 
     def subscribe(self):

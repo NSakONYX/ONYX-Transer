@@ -16,6 +16,8 @@
     "allow-discover-devices",
     "allow-start-receiver",
     "allow-stop-receiver",
-    "allow-decide-request"
+    "allow-decide-request",
+    "allow-inspect-files",
+    "allow-send-files"
   ]
 }

@@ -1,8 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { BackendView, History, Peer } from "../types/backend";
+import type { BackendView, History, Peer, SelectedFile, SendReceipt, SendRequest } from "../types/backend";
 
 export const backendApi = {
+  inspectFiles: (paths: string[]) => invoke<SelectedFile[]>("inspect_files", { paths }),
+  send: (request: SendRequest) => invoke<SendReceipt>("send_files", { request }),
   getView: () => invoke<BackendView>("get_backend"),
   listen: (onView: (view: BackendView) => void) =>
     listen<BackendView>("backend-state", ({ payload }) => onView(payload)),
@@ -16,6 +18,9 @@ export const backendApi = {
 };
 
 export function describeError(error: unknown): string {
+  if (typeof error === "object" && error !== null && "detail" in error && typeof error.detail === "string") {
+    return error.detail;
+  }
   if (
     typeof error === "object" &&
     error !== null &&

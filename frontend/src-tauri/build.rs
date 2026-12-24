@@ -8,6 +8,8 @@ fn main() {
         "start_receiver",
         "stop_receiver",
         "decide_request",
+        "inspect_files",
+        "send_files",
     ];
     tauri_build::try_build(
         tauri_build::Attributes::new()

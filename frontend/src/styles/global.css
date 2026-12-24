@@ -374,3 +374,27 @@ td .empty-state { min-width: 320px; }
   .page-content { padding: 21px 19px 24px; }
   .default-label { display: none; }
 }
+
+
+
+.file-picker[data-dragging="true"] { border-color: var(--accent); background: var(--accent-soft); }
+.file-details .error-text { margin-top: 2px; color: var(--error); white-space: normal; overflow-wrap: anywhere; }
+.file-row > .field-note { margin: 0; white-space: nowrap; }
+.icon-button:disabled, .text-button:disabled { opacity: 0.6; }
+.incoming-notices {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  max-height: 45vh;
+  overflow: auto;
+  margin-bottom: 20px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+.incoming-notices h2 { font-size: 14px; }
+.incoming-notices .live-list { border: 0; }
+.incoming-notices .live-row { padding-inline: 0; }
+.transfer-heading .row-status { text-transform: none; }
+.transfer-row .error-text { margin: 0; overflow-wrap: anywhere; }

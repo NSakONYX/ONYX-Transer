@@ -1,22 +1,28 @@
 use std::{sync::Arc, time::Duration};
 
-use reqwest::{Client, Method, StatusCode};
+use reqwest::{Client, Method, Response, StatusCode};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-use super::model::{History, Peer, Snapshot};
+use super::model::{History, Peer, SendReceipt, SendRequest, Snapshot};
 
 pub const MAX_RESPONSE: usize = 4 * 1024 * 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ApiError {
     pub code: &'static str,
     pub message: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 impl ApiError {
     pub const fn new(code: &'static str, message: &'static str) -> Self {
-        Self { code, message }
+        Self {
+            code,
+            message,
+            detail: None,
+        }
     }
 
     pub const OFFLINE: Self = Self::new("offline", "The local backend is disconnected.");
@@ -78,6 +84,11 @@ struct Acknowledgement {
     status: String,
 }
 
+#[derive(Deserialize)]
+struct ErrorDetail {
+    detail: String,
+}
+
 impl BackendApi {
     pub fn new(client: Client, port: u16, token: Arc<str>) -> Self {
         Self {
@@ -99,10 +110,28 @@ impl BackendApi {
             request = request.json(&body);
         }
 
-        let mut response = request.send().await.map_err(ApiError::network)?;
-        if !response.status().is_success() {
-            return Err(ApiError::http(response.status()));
+        let response = request.send().await.map_err(ApiError::network)?;
+        let status = response.status();
+        if !status.is_success() {
+            let mut error = ApiError::http(status);
+            if matches!(
+                status,
+                StatusCode::BAD_REQUEST
+                    | StatusCode::NOT_FOUND
+                    | StatusCode::CONFLICT
+                    | StatusCode::SERVICE_UNAVAILABLE
+            ) {
+                error.detail = Self::decode::<ErrorDetail>(response)
+                    .await
+                    .ok()
+                    .map(|body| body.detail);
+            }
+            return Err(error);
         }
+        Self::decode(response).await
+    }
+
+    async fn decode<T: DeserializeOwned>(mut response: Response) -> Result<T, ApiError> {
         if response
             .content_length()
             .is_some_and(|size| size > MAX_RESPONSE as u64)
@@ -144,6 +173,36 @@ impl BackendApi {
             None,
         )
         .await
+    }
+
+    pub async fn send(&self, data: SendRequest) -> Result<SendReceipt, ApiError> {
+        async fn submit(api: &BackendApi, data: SendRequest) -> Result<SendReceipt, ApiError> {
+            let receipt: SendReceipt = api
+                .request(Method::POST, "/api/transfers/send", Some(json!(data)))
+                .await?;
+            if receipt.status != "accepted"
+                || receipt.job_id.len() != 32
+                || !receipt
+                    .job_id
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            {
+                return Err(ApiError::INVALID_RESPONSE);
+            }
+            Ok(receipt)
+        }
+
+        submit(self, data).await.map_err(|error| {
+            if matches!(error.code, "timeout" | "offline" | "invalid_response")
+                || (error.code == "unavailable" && error.detail.is_none())
+            {
+                return ApiError::new(
+                    "send_unconfirmed",
+                    "Could not confirm submission. Check Transfers before sending these files again.",
+                );
+            }
+            error
+        })
     }
 
     pub async fn discover(&self) -> Result<(), ApiError> {
@@ -259,6 +318,55 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn send_submits_paths_and_requires_a_valid_receipt() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            for id in ["a".repeat(32), "invalid".into()] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut header = Vec::new();
+                while !header.ends_with(b"\r\n\r\n") {
+                    header.push(socket.read_u8().await.unwrap());
+                }
+                let header = String::from_utf8(header).unwrap();
+                assert!(header.starts_with("POST /api/transfers/send HTTP/1.1\r\n"));
+                assert!(header.contains("authorization: Bearer test-token\r\n"));
+                let length = header
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length: ")?.parse::<usize>().ok())
+                    .unwrap();
+                let mut body = vec![0; length];
+                socket.read_exact(&mut body).await.unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&body).unwrap(),
+                    json!({
+                        "address": "127.0.0.1:7878",
+                        "peer_id": "b".repeat(64),
+                        "files": ["C:\\files\\Zażółć.txt"],
+                    })
+                );
+                let response = json!({ "status": "accepted", "job_id": id }).to_string();
+                socket.write_all(format!(
+                    "HTTP/1.1 202 Accepted\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    response.len(), response,
+                ).as_bytes()).await.unwrap();
+            }
+        });
+        let api = BackendApi::new(http_client().unwrap(), port, "test-token".into());
+        let data = || SendRequest {
+            address: "127.0.0.1:7878".into(),
+            peer_id: "b".repeat(64),
+            files: vec!["C:\\files\\Zażółć.txt".into()],
+        };
+        assert_eq!(api.send(data()).await.unwrap().job_id, "a".repeat(32));
+        assert_eq!(
+            api.send(data()).await.err().unwrap().code,
+            "send_unconfirmed"
+        );
+        server.await.unwrap();
     }
 
     #[test]

@@ -2,7 +2,7 @@ use std::io::{self, Read, Write};
 
 const MAGIC_BYTES: &[u8; 4] = b"ONX4";
 const SESSION_MAGIC: &[u8; 4] = b"ONB4";
-const MAX_FILENAME_LENGTH: usize = 255;
+use crate::file_limits::MAX_FILENAME_LENGTH;
 const FILE_HEADER_SIZE: usize = 14;
 const MAX_FILES_PER_SESSION: usize = 256;
 

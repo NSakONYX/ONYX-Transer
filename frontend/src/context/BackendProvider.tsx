@@ -12,7 +12,7 @@ const initialView: BackendView = {
   snapshot: null,
 };
 
-type BackendAction = "startReceiver" | "stopReceiver" | "discover" | "restart" | "decide";
+type BackendAction = "startReceiver" | "stopReceiver" | "discover" | "restart";
 
 type Result<T> = {
   connection: number;
@@ -29,8 +29,7 @@ interface BackendContextValue {
   busy: BackendAction | null;
   actionError: string | null;
   clearActionError: () => void;
-  act: (action: Exclude<BackendAction, "decide">) => Promise<void>;
-  decide: (id: string, accept: boolean) => Promise<void>;
+  act: (action: BackendAction) => Promise<void>;
 }
 
 const BackendContext = createContext<BackendContextValue | null>(null);
@@ -38,6 +37,7 @@ const BackendContext = createContext<BackendContextValue | null>(null);
 export function BackendProvider({ children }: PropsWithChildren) {
   const [view, setView] = useState(initialView);
   const [peers, setPeers] = useState<Result<Peer[]> | null>(null);
+  const [peerRefresh, setPeerRefresh] = useState(0);
   const [history, setHistory] = useState<(Result<History> & { offset: number }) | null>(null);
   const [historyOffset, setHistoryOffset] = useState(0);
   const [busy, setBusy] = useState<BackendAction | null>(null);
@@ -95,7 +95,7 @@ export function BackendProvider({ children }: PropsWithChildren) {
       (error: unknown) => { if (current) setPeers({ connection, data: null, error: describeError(error) }); },
     );
     return () => { current = false; };
-  }, [connection]);
+  }, [connection, peerRefresh]);
 
   useEffect(() => {
     if (!connection) return;
@@ -124,9 +124,10 @@ export function BackendProvider({ children }: PropsWithChildren) {
     }
   }, []);
 
-  const act = useCallback((action: Exclude<BackendAction, "decide">) => run(action, backendApi[action]), [run]);
-  const decide = useCallback((id: string, accept: boolean) =>
-    run("decide", () => backendApi.decide(id, accept)), [run]);
+  const act = useCallback((action: BackendAction) => run(action, async () => {
+    await backendApi[action]();
+    if (action === "discover") setPeerRefresh((previous) => previous + 1);
+  }), [run]);
   const clearActionError = useCallback(() => setActionError(null), []);
 
   const value = useMemo(() => ({
@@ -139,8 +140,7 @@ export function BackendProvider({ children }: PropsWithChildren) {
     actionError,
     clearActionError,
     act,
-    decide,
-  }), [view, peers, history, connection, historyOffset, busy, actionError, clearActionError, act, decide]);
+  }), [view, peers, history, connection, historyOffset, busy, actionError, clearActionError, act]);
 
   return <BackendContext.Provider value={value}>{children}</BackendContext.Provider>;
 }

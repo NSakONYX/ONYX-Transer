@@ -7,6 +7,7 @@ mod discovery;
 mod events;
 mod tls;
 mod approval;
+mod file_limits;
 
 use std::env;
 use std::io;

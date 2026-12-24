@@ -3,6 +3,7 @@ import ipaddress
 import secrets
 import sqlite3
 from pathlib import Path
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -13,7 +14,9 @@ from .models import ApprovalDecision, PairRequest, SendRequest, SettingsUpdate
 security = HTTPBearer(auto_error=False)
 
 
-async def require_token(credentials: HTTPAuthorizationCredentials = Depends(security)):
+async def require_token(
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(security)],
+):
     if credentials is None:
         raise HTTPException(status_code=401, detail="API token required")
 
@@ -160,7 +163,10 @@ async def send_files(data: SendRequest, request: Request):
         raise HTTPException(status_code=409, detail=str(error))
 
     except OSError as error:
-        raise HTTPException(status_code=503, detail=str(error))
+        message = str(error)
+        if getattr(error, "winerror", None) == 206:
+            message = "The combined file paths are too long for one Windows session. Send in smaller batches."
+        raise HTTPException(status_code=503, detail=message) from error
 
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error

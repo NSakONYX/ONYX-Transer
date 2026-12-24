@@ -2,6 +2,9 @@
 
 mod backend;
 mod commands;
+#[path = "../../../engine/src/file_limits.rs"]
+mod file_limits;
+mod files;
 
 use std::sync::Arc;
 use tauri::{Manager, RunEvent, WindowEvent};
@@ -31,6 +34,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::start_receiver,
             commands::stop_receiver,
             commands::decide_request,
+            commands::inspect_files,
+            commands::send_files,
         ])
         .build(tauri::generate_context!())?;
 

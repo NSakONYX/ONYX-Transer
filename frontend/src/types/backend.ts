@@ -5,6 +5,10 @@ export interface Job {
   kind: "server" | "send" | "discover";
   status: "starting" | "running" | "stopping" | "stopped" | "completed" | "failed";
   ready: boolean;
+  filename: string | null;
+  address: string | null;
+  peer_id: string | null;
+  error: string | null;
 }
 
 export interface Device {
@@ -29,6 +33,7 @@ export interface Transfer {
   filename: string;
   direction: "send" | "receive";
   peer: string;
+  peer_id: string | null;
   total_bytes: number;
   transferred_bytes: number;
   percentage: number;
@@ -37,6 +42,8 @@ export interface Transfer {
   status: "active" | "completed" | "failed" | "interrupted";
   started_at: string;
   finished_at: string | null;
+  error: string | null;
+  awaiting_receiver: boolean;
 }
 
 export interface IncomingRequest {
@@ -45,6 +52,32 @@ export interface IncomingRequest {
   filename: string;
   total_bytes: number;
   status: "pending" | "responded";
+  receive_directory: string | null;
+}
+
+export interface RequestResult {
+  id: string;
+  filename: string;
+  decision: "rejected" | "expired" | "interrupted";
+}
+
+export interface SelectedFile {
+  id: string;
+  path: string;
+  name: string;
+  bytes: number | null;
+  error: string | null;
+}
+
+export interface SendRequest {
+  address: string;
+  peer_id: string;
+  files: string[];
+}
+
+export interface SendReceipt {
+  job_id: string;
+  status: "accepted";
 }
 
 export interface Snapshot {
@@ -54,6 +87,7 @@ export interface Snapshot {
   settings: Settings;
   server_restart_required: boolean;
   pending_requests: IncomingRequest[];
+  request_results: RequestResult[];
 }
 
 export interface BackendView {

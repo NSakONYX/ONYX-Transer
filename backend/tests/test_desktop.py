@@ -236,6 +236,219 @@ class ManagedBackendTests(unittest.TestCase):
             wait_for(lambda: request(port, token, "desktop/shutdown", {"force": False})[0] == 200)
             self.assertEqual(process.wait(timeout=10), 0)
 
+    @unittest.skipUnless(ENGINE_PATH.is_file(), "Build the transfer engine first")
+    def test_paired_concurrent_sends_receive_decisions_and_disconnect(self):
+        with socket.socket() as probe:
+            try:
+                probe.bind(("127.0.0.1", 7878))
+            except OSError:
+                self.skipTest("The receiver port is already in use")
+
+        source = self.root / "source with spaces"
+        source.mkdir()
+        receiver_profile = self.root / "receive-profile"
+        sender_profile = self.root / "send-profile"
+        destination = self.root / "received"
+        files = {
+            "Zażółć 東京.txt": b"data across TLS" * 50_000,
+            "empty.txt": b"",
+            "decline.txt": b"declined",
+        }
+        for name, body in files.items():
+            (source / name).write_bytes(body)
+
+        with (
+            desktop(receiver_profile) as (_, receive_token, receive_events),
+            desktop(sender_profile) as (_, send_token, send_events),
+        ):
+            receive_port = receive_events.get(timeout=15)["port"]
+            send_port = send_events.get(timeout=15)["port"]
+
+            def receiver(path, body=None, **options):
+                return request(receive_port, receive_token, path, body, **options)
+
+            def sender(path, body=None, **options):
+                return request(send_port, send_token, path, body, **options)
+
+            receiver_id = receiver("identity")[1]
+            sender_id = sender("identity")[1]
+            for api, identity, name in (
+                (receiver, sender_id, "Sender"),
+                (sender, receiver_id, "Receiver"),
+            ):
+                code, peer = api(
+                    "peers",
+                    {
+                        "name": name,
+                        "expected_fingerprint": identity["fingerprint"],
+                        "certificate_pem": identity["certificate_pem"],
+                        "ca_pem": identity["ca_pem"],
+                    },
+                )
+                self.assertEqual(code, 200, peer)
+                self.assertEqual(peer["fingerprint"], identity["fingerprint"])
+
+            self.assertEqual(
+                receiver(
+                    "settings",
+                    {
+                        "device_name": "Receiver",
+                        "receive_directory": str(destination),
+                        "max_outgoing_sessions": 4,
+                    },
+                    method="PUT",
+                )[0],
+                200,
+            )
+            self.assertEqual(receiver("server/start", method="POST")[0], 202)
+            wait_for(lambda: any(job["ready"] for job in receiver("state")[1]["jobs"]))
+            self.assertEqual(sender("devices/discover", method="POST")[0], 202)
+            device = wait_for(
+                lambda: next(
+                    (
+                        item
+                        for item in sender("devices")[1]
+                        if item["peer_id"] == receiver_id["fingerprint"]
+                        and item["address"] == "127.0.0.1:7878"
+                    ),
+                    None,
+                )
+            )
+
+            def send(*names, peer_id=device["peer_id"], address=device["address"]):
+                return sender(
+                    "transfers/send",
+                    {
+                        "peer_id": peer_id,
+                        "address": address,
+                        "files": [str(source / name) for name in names],
+                    },
+                )
+
+            self.assertEqual(send("missing.txt")[0], 400)
+            self.assertEqual(send("empty.txt", peer_id="0" * 64)[0], 400)
+            self.assertEqual(send("empty.txt", address="8.8.8.8:7878")[0], 400)
+
+            url = f"ws://127.0.0.1:{receive_port}/ws"
+            with connect(
+                url, subprotocols=["onyx", receive_token], proxy=None
+            ) as websocket:
+                read_state(websocket)
+                job_ids = set()
+                for name in files:
+                    code, response = send(name)
+                    self.assertEqual(code, 202, response)
+                    job_ids.add(response["job_id"])
+                self.assertEqual(len(job_ids), 3)
+                for _ in range(25):
+                    incoming = read_state(websocket)["pending_requests"]
+                    if len(incoming) == 3:
+                        break
+                self.assertEqual(len(incoming), 3)
+                self.assertEqual(len({entry["id"] for entry in incoming}), 3)
+                wait_for(
+                    lambda: (
+                        sum(
+                            item["awaiting_receiver"] for item in sender("transfers")[1]
+                        )
+                        == 3
+                    )
+                )
+
+                for entry in incoming:
+                    self.assertEqual(entry["peer_id"], sender_id["fingerprint"])
+                    self.assertEqual(entry["receive_directory"], str(destination))
+                    self.assertEqual(
+                        entry["total_bytes"], len(files[entry["filename"]])
+                    )
+                    decision = f"requests/{entry['id']}/decision"
+                    body = {"accept": entry["filename"] != "decline.txt"}
+                    self.assertEqual(receiver(decision, body)[0], 200)
+                    self.assertIn(receiver(decision, body)[0], (404, 409))
+
+                for _ in range(30):
+                    transfers = read_state(websocket)["transfers"]
+                    if sum(item["status"] == "completed" for item in transfers) == 2:
+                        break
+                self.assertEqual(
+                    sum(item["status"] == "completed" for item in transfers), 2
+                )
+                wait_for(
+                    lambda: (
+                        sum(
+                            item["status"] == "completed"
+                            for item in sender("transfers")[1]
+                        )
+                        == 2
+                    )
+                )
+                for item in sender("transfers")[1]:
+                    name = item["filename"]
+                    if name == "decline.txt":
+                        self.assertEqual(item["status"], "failed")
+                        self.assertIn("rejected", item["error"])
+                    else:
+                        received = (destination / name).read_bytes()
+                        digest = hashlib.sha256(files[name]).hexdigest()
+                        self.assertEqual(hashlib.sha256(received).hexdigest(), digest)
+                        self.assertEqual(item["sha256"], digest)
+                self.assertFalse((destination / "decline.txt").exists())
+                self.assertEqual(
+                    receiver("state")[1]["request_results"][-1]["decision"], "rejected"
+                )
+
+                security = sender_profile / "security"
+                context = ssl.create_default_context(
+                    cafile=str(receiver_profile / "security" / "ca.pem")
+                )
+                context.load_cert_chain(
+                    security / "device.pem", security / "device.key"
+                )
+                raw = socket.create_connection(("127.0.0.1", 7878), timeout=5)
+                partial = b"part.bin"
+                with context.wrap_socket(raw, server_hostname="onyx.invalid") as peer:
+                    peer.sendall(b"ONB4" + struct.pack(">H", 1))
+                    self.assertEqual(peer.recv(1), b"\x01")
+                    peer.sendall(
+                        b"ONX4" + struct.pack(">HQ", len(partial), 131072) + partial
+                    )
+                    pending = wait_for(lambda: receiver("requests")[1])[0]
+                    self.assertEqual(
+                        receiver(
+                            f"requests/{pending['id']}/decision", {"accept": True}
+                        )[0],
+                        200,
+                    )
+                    self.assertEqual(peer.recv(1), b"\x01")
+                    time.sleep(0.3)
+                    peer.sendall(b"a" * 65536)
+                    for _ in range(20):
+                        progress = next(
+                            (
+                                item
+                                for item in read_state(websocket)["transfers"]
+                                if item["filename"] == "part.bin"
+                            ),
+                            None,
+                        )
+                        if progress and progress["transferred_bytes"]:
+                            break
+                    self.assertGreater(progress["transferred_bytes"], 0)
+                    self.assertLessEqual(progress["transferred_bytes"], 65536)
+                    self.assertEqual(progress["status"], "active")
+                    self.assertEqual(
+                        progress["percentage"],
+                        progress["transferred_bytes"] / 131072 * 100,
+                    )
+                wait_for(
+                    lambda: any(
+                        item["filename"] == "part.bin" and item["status"] == "failed"
+                        for item in receiver("transfers")[1]
+                    )
+                )
+                self.assertFalse((destination / "part.bin").exists())
+                self.assertFalse(list(destination.glob(".onyx-*.part")))
+
 
 if __name__ == "__main__":
     unittest.main()

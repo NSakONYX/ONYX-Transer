@@ -1,11 +1,41 @@
 const decimal = new Intl.NumberFormat("en", { maximumFractionDigits: 1 });
 const dateTime = new Intl.DateTimeFormat("en", { dateStyle: "medium", timeStyle: "short" });
 
-export function formatBytes(bytes: number): string {
+function valid(value: number | null | undefined): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+export function formatBytes(bytes: number | null | undefined): string {
+  if (!valid(bytes)) return "—";
+  if (bytes >= 1024 ** 4) return decimal.format(bytes / 1024 ** 4) + " TiB";
   if (bytes >= 1024 ** 3) return decimal.format(bytes / 1024 ** 3) + " GiB";
   if (bytes >= 1024 ** 2) return decimal.format(bytes / 1024 ** 2) + " MiB";
   if (bytes >= 1024) return decimal.format(bytes / 1024) + " KiB";
   return decimal.format(bytes) + " B";
+}
+
+export function formatSpeed(bytesPerSecond: number | null | undefined): string {
+  return valid(bytesPerSecond) ? formatBytes(bytesPerSecond) + "/s" : "—";
+}
+
+export function formatEta(seconds: number | null | undefined, speed: number | null | undefined): string {
+  if (!valid(seconds) || !valid(speed) || speed === 0) return "—";
+  const remaining = Math.ceil(seconds);
+  if (remaining < 60) return remaining + " s";
+  const minutes = Math.ceil(remaining / 60);
+  if (minutes < 60) return minutes + " min";
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  return rest ? decimal.format(hours) + " h " + rest + " min" : decimal.format(hours) + " h";
+}
+
+export function progressValue(percentage: number | null | undefined): number | undefined {
+  return valid(percentage) ? Math.min(100, percentage) : undefined;
+}
+
+export function formatProgress(percentage: number | null | undefined): string {
+  const progress = progressValue(percentage);
+  return progress === undefined ? "—" : decimal.format(progress) + "%";
 }
 
 export function formatDate(value: string): string {

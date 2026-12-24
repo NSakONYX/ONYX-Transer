@@ -5,7 +5,7 @@ use tauri::{AppHandle, State};
 use crate::backend::{
     Backend,
     api::ApiError,
-    model::{History, Peer, View},
+    model::{History, Peer, SendReceipt, SendRequest, View},
 };
 
 #[tauri::command]
@@ -56,4 +56,23 @@ pub async fn decide_request(
     accept: bool,
 ) -> Result<(), ApiError> {
     backend.api()?.decide(&id, accept).await
+}
+
+#[tauri::command]
+pub async fn inspect_files(
+    paths: Vec<String>,
+) -> Result<Vec<crate::files::SelectedFile>, ApiError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        paths.into_iter().map(crate::files::inspect).collect()
+    })
+    .await
+    .map_err(|_| ApiError::new("file_inspection", "Could not inspect the selected files."))
+}
+
+#[tauri::command]
+pub async fn send_files(
+    backend: State<'_, Arc<Backend>>,
+    request: SendRequest,
+) -> Result<SendReceipt, ApiError> {
+    backend.api()?.send(request).await
 }

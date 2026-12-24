@@ -1,6 +1,7 @@
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use crate::approval;
+use crate::file_limits::{validate_filename, validate_filesize};
 use crate::tls::{ClientTls, ServerTls};
 use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
@@ -24,7 +25,6 @@ use crate::events::{
 use crate::progress::TransferProgress;
 
 const BUFFER_SIZE: usize = 64 * 1024;
-const MAX_FILE_SIZE: u64 = 1024 * 1024 * 1024 * 1024;
 
 pub fn send_file(
     stream: &mut ClientTls,
@@ -69,17 +69,12 @@ pub fn send_file(
         filesize,
     };
 
-    emit(Event::TransferStarted {
-        transfer: &info,
-    });
-
     let result = (|| -> io::Result<[u8; 32]> {
         send_header(stream, &header)?;
+        emit(Event::TransferAwaitingReceiver { transfer: &info });
 
-        expect_status(
-            stream,
-            TransferStatus::Ready,
-        )?;
+        expect_status(stream, TransferStatus::Ready)?;
+        emit(Event::TransferStarted { transfer: &info });
 
         let hash = copy_with_progress(
             &mut file,
@@ -124,14 +119,7 @@ pub fn receive_file(
     peer_id: &str,
 ) -> io::Result<PathBuf> {
     match receive_file_inner(stream, directory, peer_id) {
-        Ok(path) => {
-            send_status(
-                stream,
-                TransferStatus::Complete,
-            )?;
-
-            Ok(path)
-        }
+        Ok(path) => Ok(path),
 
         Err(error) => {
             let _ = send_status(
@@ -162,48 +150,37 @@ fn receive_file_inner(
 
     let peer = stream.sock.peer_addr()?.to_string();
 
-    let info = TransferInfo::new(
+    let mut info = TransferInfo::new(
         &header.filename,
         header.filesize,
         Direction::Receive,
         &peer,
     );
-
-    fs::create_dir_all(directory)?;
+    info.peer_id = Some(peer_id.to_owned());
 
     let path = directory.join(&header.filename);
-
-    match path.symlink_metadata() {
-        Ok(_) => {
-            return Err(io::Error::new(
+    let result = (|| -> io::Result<[u8; 32]> {
+        fs::create_dir_all(directory)?;
+        match path.symlink_metadata() {
+            Ok(_) => return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 format!("Destination already exists: {}", path.display()),
-            ));
+            )),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
 
-    let mut file = tempfile::Builder::new()
-        .prefix(".onyx-")
-        .suffix(".part")
-        .tempfile_in(directory)?;
+        let mut file = tempfile::Builder::new()
+            .prefix(".onyx-")
+            .suffix(".part")
+            .tempfile_in(directory)?;
 
-    emit(Event::TransferStarted {
-        transfer: &info,
-    });
-
-    let result = (|| -> io::Result<[u8; 32]> {
+        emit(Event::TransferStarted { transfer: &info });
         send_status(stream, TransferStatus::Ready)?;
 
-        let calculated_hash = copy_with_progress(
-            stream,
-            &mut file,
-            &info,
-        )?;
+        let calculated_hash = copy_with_progress(stream, &mut file, &info)?;
 
         let mut received_hash = [0u8; 32];
-
         stream.read_exact(&mut received_hash)?;
 
         if calculated_hash != received_hash {
@@ -216,6 +193,7 @@ fn receive_file_inner(
         file.flush()?;
         file.as_file().sync_all()?;
         file.persist_noclobber(&path).map_err(io::Error::from)?;
+        send_status(stream, TransferStatus::Complete)?;
 
         Ok(calculated_hash)
     })();
@@ -239,54 +217,6 @@ fn receive_file_inner(
             Err(error)
         }
     }
-}
-
-fn validate_filename(filename: &str) -> io::Result<()> {
-    let valid_characters = filename.chars().all(|c| {
-        c.is_ascii_alphanumeric()
-            || matches!(c, '.' | '_' | '-' | ' ')
-    });
-
-    let stem = filename
-        .split('.')
-        .next()
-        .unwrap_or("")
-        .trim_end()
-        .to_ascii_uppercase();
-
-    let reserved_names = [
-        "CON", "PRN", "AUX", "NUL",
-        "COM1", "COM2", "COM3", "COM4", "COM5",
-        "COM6", "COM7", "COM8", "COM9",
-        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5",
-        "LPT6", "LPT7", "LPT8", "LPT9",
-    ];
-
-    if filename.is_empty()
-        || filename.starts_with('.')
-        || filename.ends_with('.')
-        || filename.ends_with(' ')
-        || !valid_characters
-        || reserved_names.contains(&stem.as_str())
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Unsafe filename",
-        ));
-    }
-
-    Ok(())
-}
-
-fn validate_filesize(filesize: u64) -> io::Result<()> {
-    if filesize > MAX_FILE_SIZE {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "File exceeds size limit",
-        ));
-    }
-
-    Ok(())
 }
 
 fn copy_with_progress(

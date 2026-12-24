@@ -9,6 +9,7 @@ class TransferManager:
         event_type = event.get("event")
 
         if event_type not in (
+            "transfer_awaiting_receiver",
             "transfer_started",
             "transfer_progress",
             "transfer_completed",
@@ -28,12 +29,14 @@ class TransferManager:
                 "filename": info["filename"],
                 "direction": info["direction"],
                 "peer": info["peer"],
+                "peer_id": info.get("peer_id"),
                 "total_bytes": info["total_bytes"],
                 "transferred_bytes": 0,
                 "percentage": 0.0,
                 "speed_bps": 0.0,
                 "eta_seconds": None,
                 "status": "active",
+                "awaiting_receiver": event_type == "transfer_awaiting_receiver",
                 "sha256": None,
                 "error": None,
                 "started_at": datetime.now(UTC).isoformat(),
@@ -43,6 +46,9 @@ class TransferManager:
         transfer = self.transfers[transfer_id]
 
         match event_type:
+            case "transfer_started":
+                transfer["awaiting_receiver"] = False
+
             case "transfer_progress":
                 transfer["percentage"] = event["percentage"]
 
@@ -63,6 +69,7 @@ class TransferManager:
                 transfer["finished_at"] = datetime.now(UTC).isoformat()
 
             case "transfer_failed":
+                transfer["awaiting_receiver"] = False
                 transfer["status"] = "failed"
                 transfer["error"] = event["message"]
 
@@ -76,6 +83,7 @@ class TransferManager:
         for transfer in self.transfers.values():
             if transfer["job_id"] == job_id and transfer["status"] == "active":
                 transfer["status"] = "interrupted"
+                transfer["awaiting_receiver"] = False
                 transfer["error"] = message
 
                 transfer["finished_at"] = datetime.now(UTC).isoformat()

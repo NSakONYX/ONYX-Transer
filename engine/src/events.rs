@@ -19,6 +19,8 @@ pub struct TransferInfo {
     pub total_bytes: u64,
     pub direction: Direction,
     pub peer: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_id: Option<String>,
 }
 
 impl TransferInfo {
@@ -37,6 +39,7 @@ impl TransferInfo {
             total_bytes,
             direction,
             peer: peer.to_string(),
+            peer_id: None,
         }
     }
 }
@@ -63,6 +66,10 @@ pub enum Event<'a> {
 
     DiscoveryCompleted {
         device_count: usize,
+    },
+
+    TransferAwaitingReceiver {
+        transfer: &'a TransferInfo,
     },
 
     TransferStarted {
