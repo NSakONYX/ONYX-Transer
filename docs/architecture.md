@@ -1,0 +1,37 @@
+# Desktop architecture
+
+See the [component diagram](../README.md#architecture) for the application boundaries.
+
+## Desktop communication and lifecycle
+
+React uses named Tauri IPC commands. Rust supervises the Python child, verifies its stdout readiness announcement with an authenticated REST request, then subscribes to the existing WebSocket stream. The managed backend binds an OS-assigned port on `127.0.0.1`. Rust supplies a fresh token through `ONYX_API_TOKEN` and uses it for the Bearer header and the WebSocket subprotocol handshake. The token stays outside the WebView. The REST client bypasses proxies and rejects redirects.
+
+The WebSocket client reconnects with bounded backoff. React applies versioned snapshots and clears live data during disconnection. The backend badge and receiver indicator represent separate states.
+
+During normal exit, the backend asks the engine to stop accepting work. If the receiver has a connection or a transfer is in progress, the desktop prompts before interrupting it. Closing the ownership pipe also stops Python if Tauri disappears. The engine already exits when it loses its Python owner's pipe. Tauri waits for cleanup and terminates its own child if the timeout expires.
+
+If startup fails in development, check the selected interpreter, its dependencies, and the profile path. End the other backend normally or select a different profile if the lock is held. Use **Restart backend** after a failed startup or an unexpected exit. A receiver failure can also indicate a missing engine executable or a conflict on TCP 7878 or UDP 7879. The standalone backend remains available with `python -m backend.main` on loopback port 8000.
+
+Development builds can use an absolute `ONYX_BACKEND_EXECUTABLE` for testing the managed backend. The installed desktop locates the packaged backend relative to Tauri's resource directory. The backend resolves the engine beside its own executable.
+
+## History API and live state
+
+The authenticated `GET /api/history` endpoint retains the `items`, `total`, `limit` and `offset` response and the 50-record default. It accepts `limit` from 1 to 200, a nonnegative `offset`, `search` up to 128 characters, `direction=send|receive`, `status=active|completed|failed|interrupted` and `order=desc|asc`. SQLite reads the total and the page in one transaction. The index on `(started_at DESC, id DESC)` preserves a deterministic order for equal timestamps in either direction.
+
+`PUT /api/settings` persists the configuration and reports `server_restart_required`. `POST /api/server/restart` applies pending receiver settings through the same idle check as a normal stop. It returns 202 when the replacement process is accepted. The next state updates report when the receiver is listening.
+
+Live state and the current transfer list retain all active transfers, pending requests and running jobs plus 64 committed terminal transfers and 32 finished jobs. The job limit reserves the most recent finished receiver and discovery entries if present. Terminal database writes retry while the backend is running. During a persistent storage failure, the affected watcher waits for SQLite before consuming further events. Successfully committed terminal records increment `history_revision` in the existing WebSocket state message. SQLite retains the full history across restarts.
+
+## Snapshot measurement
+
+This measurement was recorded during the previous history implementation work.
+
+The table shows UTF-8 bytes for the serialized `state_updated` message, including the envelope, using the same synthetic single-file sessions with one finished job per transfer. The measurement excludes WebSocket framing and compression.
+
+| Finished transfers | Previous bytes | Current bytes |
+| ---: | ---: | ---: |
+| 100 | 88,118 | 45,977 |
+| 1,000 | 882,818 | 46,202 |
+| 6,000 | 5,317,818 | 46,426 |
+
+In a temporary 6,000-record database, the median deep-page query at offset 5,900 went from 15.6 ms to 4.2 ms across 31 reads after replacing the timestamp-only index. SQLite no longer reports a temporary sort for equal timestamps. The combined name and status filter took about 18 ms on the same dataset.
