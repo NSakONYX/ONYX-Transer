@@ -1,5 +1,8 @@
 import { ArrowLeftRight, ChevronDown, File, Send, Upload, X } from "lucide-react";
 import { EmptyState } from "../components/ui/EmptyState";
+import { ReceiverControl } from "../components/ui/ReceiverControl";
+import { useBackend } from "../context/BackendProvider";
+import { formatBytes } from "../services/format";
 import type { useFileSelection } from "../hooks/useFileSelection";
 
 function fileName(path: string) {
@@ -9,13 +12,46 @@ function fileName(path: string) {
 
 export function TransferPage({ selection }: { selection: ReturnType<typeof useFileSelection> }) {
   const { paths, isPicking, error, pickFiles, removeFile, clearFiles } = selection;
+  const { view, peers, busy, decide } = useBackend();
+  const active = view.snapshot?.transfers.filter((transfer) => transfer.status === "active") ?? [];
+  const requests = view.snapshot?.pending_requests ?? [];
 
   return (
     <>
-      <header className="page-header">
-        <h1>Transfer</h1>
-        <p>Prepare files to send over your local network.</p>
+      <header className="page-header page-header-with-controls">
+        <div>
+          <h1>Transfer</h1>
+          <p>Prepare files to send over your local network.</p>
+        </div>
+        <ReceiverControl />
       </header>
+
+      {requests.length > 0 && (
+        <section className="page-section" aria-labelledby="incoming-heading">
+          <div className="section-heading"><h2 id="incoming-heading">Incoming requests</h2></div>
+          <ul className="live-list">
+            {requests.map((request) => (
+              <li className="live-row" key={request.id}>
+                <div className="file-details">
+                  <strong title={request.filename}>{request.filename}</strong>
+                  <span title={request.peer_id}>
+                    {peers?.data?.find((peer) => peer.fingerprint === request.peer_id)?.name ?? request.peer_id.slice(0, 12)}
+                    {" · "}{formatBytes(request.total_bytes)}
+                  </span>
+                </div>
+                {request.status === "responded" ? <span className="field-note">Decision submitted</span> : (
+                  <div className="button-group">
+                    <button className="button" type="button" disabled={busy !== null}
+                      aria-label={`Reject ${request.filename}`} onClick={() => void decide(request.id, false)}>Reject</button>
+                    <button className="button primary-button" type="button" disabled={busy !== null}
+                      aria-label={`Accept ${request.filename}`} onClick={() => void decide(request.id, true)}>Accept</button>
+                  </div>
+                )}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
 
       <section className="page-section" aria-labelledby="files-heading">
         <div className="section-heading">
@@ -58,7 +94,7 @@ export function TransferPage({ selection }: { selection: ReturnType<typeof useFi
         <div className="destination-controls">
           <div className="select-field">
             <select id="transfer-destination" aria-describedby="destination-help" disabled>
-              <option>No devices available</option>
+              <option>Select a destination</option>
             </select>
             <ChevronDown aria-hidden="true" size={16} />
           </div>
@@ -67,14 +103,32 @@ export function TransferPage({ selection }: { selection: ReturnType<typeof useFi
             Send files
           </button>
         </div>
-        <p id="destination-help" className="field-note">Sending is unavailable while the backend is disconnected.</p>
+        <p id="destination-help" className="field-note">Sending from this screen is planned for a later stage.</p>
       </section>
 
       <section className="page-section separated" aria-labelledby="active-transfers-heading">
         <div className="section-heading">
           <h2 id="active-transfers-heading">Active transfers</h2>
         </div>
-        <EmptyState icon={ArrowLeftRight} label="No active transfers" />
+        {active.length ? (
+          <ul className="live-list">
+            {active.map((transfer) => (
+              <li className="live-row transfer-row" key={transfer.id}>
+                <div className="transfer-heading">
+                  <strong title={transfer.filename}>{transfer.filename}</strong>
+                  <span>{formatBytes(transfer.transferred_bytes)} / {formatBytes(transfer.total_bytes)}</span>
+                </div>
+                <progress aria-label={`Progress for ${transfer.filename}`} max={100} value={transfer.percentage} />
+                <span className="field-note">
+                  {transfer.direction === "receive" ? "Receiving from " : "Sending to "}{transfer.peer}
+                  {" · "}{formatBytes(transfer.speed_bps)}/s
+                </span>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <EmptyState icon={ArrowLeftRight} label={view.status === "connected" ? "No active transfers" : "Connect to view active transfers."} />
+        )}
       </section>
     </>
   );

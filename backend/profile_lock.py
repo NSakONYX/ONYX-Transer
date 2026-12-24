@@ -8,6 +8,10 @@ else:
     import fcntl
 
 
+class ProfileInUseError(RuntimeError):
+    pass
+
+
 @contextmanager
 def lock_profile(directory):
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -22,7 +26,7 @@ def lock_profile(directory):
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as error:
             if error.errno in (errno.EACCES, errno.EAGAIN):
-                raise RuntimeError(
+                raise ProfileInUseError(
                     f"Data directory already in use: {directory}"
                 ) from error
             raise

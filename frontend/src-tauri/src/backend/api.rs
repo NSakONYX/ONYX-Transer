@@ -1,0 +1,276 @@
+use std::{sync::Arc, time::Duration};
+
+use reqwest::{Client, Method, StatusCode};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+
+use super::model::{History, Peer, Snapshot};
+
+pub const MAX_RESPONSE: usize = 4 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct ApiError {
+    pub code: &'static str,
+    pub message: &'static str,
+}
+
+impl ApiError {
+    pub const fn new(code: &'static str, message: &'static str) -> Self {
+        Self { code, message }
+    }
+
+    pub const OFFLINE: Self = Self::new("offline", "The local backend is disconnected.");
+    pub const INVALID_RESPONSE: Self = Self::new(
+        "invalid_response",
+        "The local backend returned an invalid response.",
+    );
+
+    fn http(status: StatusCode) -> Self {
+        match status {
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Self::new(
+                "unauthorized",
+                "The local backend rejected the credentials.",
+            ),
+            StatusCode::CONFLICT => Self::new(
+                "conflict",
+                "This action conflicts with a running operation.",
+            ),
+            StatusCode::NOT_FOUND => {
+                Self::new("not_found", "The requested item is no longer available.")
+            }
+            StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => {
+                Self::new("invalid_request", "The backend rejected the request.")
+            }
+            _ => Self::new(
+                "unavailable",
+                "The local backend could not complete the request.",
+            ),
+        }
+    }
+
+    fn network(error: reqwest::Error) -> Self {
+        if error.is_timeout() {
+            Self::new("timeout", "The local backend took too long to respond.")
+        } else {
+            Self::OFFLINE
+        }
+    }
+}
+
+pub fn http_client() -> Result<Client, reqwest::Error> {
+    Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(8))
+        .build()
+}
+
+#[derive(Clone)]
+pub struct BackendApi {
+    client: Client,
+    pub(super) port: u16,
+    pub(super) token: Arc<str>,
+}
+
+#[derive(Deserialize)]
+struct Acknowledgement {
+    status: String,
+}
+
+impl BackendApi {
+    pub fn new(client: Client, port: u16, token: Arc<str>) -> Self {
+        Self {
+            client,
+            port,
+            token,
+        }
+    }
+
+    async fn request<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<T, ApiError> {
+        let url = format!("http://127.0.0.1:{}{}", self.port, path);
+        let mut request = self.client.request(method, url).bearer_auth(&self.token);
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+
+        let mut response = request.send().await.map_err(ApiError::network)?;
+        if !response.status().is_success() {
+            return Err(ApiError::http(response.status()));
+        }
+        if response
+            .content_length()
+            .is_some_and(|size| size > MAX_RESPONSE as u64)
+        {
+            return Err(ApiError::INVALID_RESPONSE);
+        }
+
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(ApiError::network)? {
+            if chunk.len() > MAX_RESPONSE - bytes.len() {
+                return Err(ApiError::INVALID_RESPONSE);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&bytes).map_err(|_| ApiError::INVALID_RESPONSE)
+    }
+
+    async fn post(&self, path: &str, body: Option<Value>, expected: &str) -> Result<(), ApiError> {
+        let result: Acknowledgement = self.request(Method::POST, path, body).await?;
+        if result.status == expected {
+            Ok(())
+        } else {
+            Err(ApiError::INVALID_RESPONSE)
+        }
+    }
+
+    pub async fn state(&self) -> Result<Snapshot, ApiError> {
+        self.request(Method::GET, "/api/state", None).await
+    }
+
+    pub async fn peers(&self) -> Result<Vec<Peer>, ApiError> {
+        self.request(Method::GET, "/api/peers", None).await
+    }
+
+    pub async fn history(&self, offset: u32) -> Result<History, ApiError> {
+        self.request(
+            Method::GET,
+            &format!("/api/history?limit=50&offset={offset}"),
+            None,
+        )
+        .await
+    }
+
+    pub async fn discover(&self) -> Result<(), ApiError> {
+        self.post("/api/devices/discover", None, "accepted").await
+    }
+
+    pub async fn start_receiver(&self) -> Result<(), ApiError> {
+        self.post("/api/server/start", None, "accepted")
+            .await
+            .map_err(|error| {
+                if error.code == "unavailable" {
+                    ApiError::new(
+                        "unavailable",
+                        "The receiver could not start. Check the transfer engine setup.",
+                    )
+                } else {
+                    error
+                }
+            })
+    }
+
+    pub async fn stop_receiver(&self) -> Result<(), ApiError> {
+        self.post("/api/server/stop", None, "stopped")
+            .await
+            .map_err(|error| {
+                if error.code == "conflict" {
+                    ApiError::new(
+                        "conflict",
+                        "The receiver has an active connection or transfer.",
+                    )
+                } else {
+                    error
+                }
+            })
+    }
+
+    pub async fn decide(&self, id: &str, accept: bool) -> Result<(), ApiError> {
+        if !valid_request_id(id) {
+            return Err(ApiError::new(
+                "invalid_request",
+                "Invalid incoming request ID.",
+            ));
+        }
+        self.post(
+            &format!("/api/requests/{id}/decision"),
+            Some(json!({ "accept": accept })),
+            "submitted",
+        )
+        .await
+    }
+
+    pub async fn shutdown(&self, force: bool) -> Result<(), ApiError> {
+        self.post(
+            "/api/desktop/shutdown",
+            Some(json!({ "force": force })),
+            "stopping",
+        )
+        .await
+    }
+}
+
+fn valid_request_id(id: &str) -> bool {
+    id.split_once(':').is_some_and(|(job, request)| {
+        job.len() == 32
+            && job
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            && !request.is_empty()
+            && request.bytes().all(|byte| byte.is_ascii_digit())
+            && request.parse::<u64>().is_ok_and(|number| number > 0)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    #[test]
+    fn path_accepts_only_existing_id_format() {
+        let job = "a".repeat(32);
+        assert!(valid_request_id(&format!("{job}:42")));
+        for suffix in ["2/other", "2?test", "1%2F", "", "+2", "0"] {
+            assert!(!valid_request_id(&format!("{job}:{suffix}")));
+        }
+    }
+
+    #[tokio::test]
+    async fn bearer_is_sent_and_redirects_are_not_followed() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let other_port = other.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await.unwrap());
+            }
+            assert!(String::from_utf8_lossy(&request).contains("authorization: Bearer test-token"));
+            socket.write_all(format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{other_port}/\r\nContent-Length: 0\r\n\r\n"
+            ).as_bytes()).await.unwrap();
+        });
+        let api = BackendApi::new(http_client().unwrap(), port, "test-token".into());
+        assert_eq!(api.state().await.err().unwrap().code, "unavailable");
+        server.await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), other.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn status_errors_are_stable() {
+        assert_eq!(
+            ApiError::http(StatusCode::UNAUTHORIZED).code,
+            "unauthorized"
+        );
+        assert_eq!(ApiError::http(StatusCode::CONFLICT).code, "conflict");
+        assert_eq!(
+            ApiError::http(StatusCode::UNPROCESSABLE_ENTITY).code,
+            "invalid_request"
+        );
+    }
+}

@@ -1,7 +1,56 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-fn main() -> tauri::Result<()> {
-    tauri::Builder::default()
+mod backend;
+mod commands;
+
+use std::sync::Arc;
+use tauri::{Manager, RunEvent, WindowEvent};
+
+use backend::Backend;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let backend = Backend::new()?;
+    let startup = Arc::clone(&backend);
+    let app = tauri::Builder::default()
+        .manage(backend)
         .plugin(tauri_plugin_dialog::init())
-        .run(tauri::generate_context!())
+        .setup(move |app| {
+            let backend = Arc::clone(&startup);
+            let app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = backend.start(app).await;
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::get_backend,
+            commands::restart_backend,
+            commands::get_peers,
+            commands::get_history,
+            commands::discover_devices,
+            commands::start_receiver,
+            commands::stop_receiver,
+            commands::decide_request,
+        ])
+        .build(tauri::generate_context!())?;
+
+    app.run(|app, event| {
+        let backend = app.state::<Arc<Backend>>();
+        match event {
+            RunEvent::WindowEvent {
+                label,
+                event: WindowEvent::CloseRequested { api, .. },
+                ..
+            } if label == "main" && !backend.can_exit() => {
+                api.prevent_close();
+                backend.request_exit(app.clone());
+            }
+            RunEvent::ExitRequested { api, .. } if !backend.can_exit() => {
+                api.prevent_exit();
+                backend.request_exit(app.clone());
+            }
+            _ => {}
+        }
+    });
+    Ok(())
 }

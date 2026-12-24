@@ -379,6 +379,20 @@ class EngineManager:
         for signal in self.subscribers:
             signal.set()
 
+    async def prepare_desktop_shutdown(self, force):
+        async with self.lock:
+            if self.closing:
+                return
+
+            if not force:
+                if any(self.jobs[job_id]["kind"] == "send" for job_id in self.processes):
+                    raise RuntimeError("Transfers are still in progress")
+                # The engine checks its own workers, including the interval before
+                # an incoming request or a transfer is visible in the API snapshot.
+                await self.stop_server()
+
+            self.closing = True
+
     async def close(self):
         async with self.lock:
             self.closing = True

@@ -16,6 +16,7 @@ class EngineBridge:
         if environment:
             process_environment.update(environment)
         process_environment["ONYX_MANAGED_ENGINE"] = "1"
+        process_environment.pop("ONYX_API_TOKEN", None)
 
         return await asyncio.create_subprocess_exec(
             str(ENGINE_PATH),

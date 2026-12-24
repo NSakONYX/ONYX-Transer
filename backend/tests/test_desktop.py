@@ -1,0 +1,241 @@
+import hashlib
+import json
+import os
+import queue
+import secrets
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from contextlib import contextmanager
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import ProxyHandler, Request, build_opener
+
+from websockets.exceptions import InvalidStatus
+from websockets.sync.client import connect
+
+from backend.config import ENGINE_PATH, PROJECT_ROOT
+
+
+@contextmanager
+def desktop(profile, *, port=0):
+    token = secrets.token_hex(32)
+    environment = {
+        **os.environ,
+        "ONYX_API_TOKEN": token,
+        "ONYX_DATA_DIR": str(profile),
+    }
+    command = [sys.executable, "-B", "-m", "backend.desktop"]
+    if port:
+        command = [
+            sys.executable,
+            "-B",
+            "-c",
+            (
+                "import asyncio, sys; from backend.desktop import serve; "
+                "raise SystemExit(asyncio.run(serve(int(sys.argv[1]))))"
+            ),
+            str(port),
+        ]
+    with tempfile.TemporaryFile() as logs, subprocess.Popen(
+        command,
+        cwd=PROJECT_ROOT,
+        env=environment,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=logs,
+        text=True,
+        encoding="utf-8",
+    ) as process:
+        events = queue.Queue()
+
+        def read_stdout():
+            for line in process.stdout:
+                events.put(json.loads(line))
+            events.put(None)
+
+        reader = threading.Thread(target=read_stdout, daemon=True)
+        reader.start()
+        try:
+            yield process, token, events
+        finally:
+            process.stdin.close()
+            try:
+                process.wait(timeout=16)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+            reader.join(timeout=3)
+            logs.seek(0)
+            assert token.encode() not in logs.read(), "Backend logs contained credentials"
+
+
+def request(port, token, path, body=None, *, method=None):
+    opener = build_opener(ProxyHandler({}))
+    headers = {"Authorization": f"Bearer {token}"}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    req = Request(
+        f"http://127.0.0.1:{port}/api/{path}",
+        data=json.dumps(body).encode() if body is not None else None,
+        method=method,
+        headers=headers,
+    )
+    try:
+        with opener.open(req, timeout=8) as response:
+            return response.status, json.load(response)
+    except HTTPError as error:
+        return error.code, json.load(error)
+
+
+def wait_for(check, seconds=8):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        result = check()
+        if result:
+            return result
+        time.sleep(0.025)
+    raise AssertionError("Expected condition was not reached")
+
+
+def read_state(websocket):
+    event = json.loads(websocket.recv(timeout=5))
+    assert event["event"] == "state_updated", event
+    return event["data"]
+
+
+class ManagedBackendTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix="onyx-managed-test-")
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+
+    def test_port_authentication_and_controlled_shutdown(self):
+        with desktop(self.root / "profile") as (process, token, events):
+            ready = events.get(timeout=15)
+            self.assertEqual(ready["event"], "desktop_ready")
+            port = ready["port"]
+            self.assertEqual(request(port, "invalid", "state")[0], 401)
+            self.assertEqual(request(port, token, "state")[0], 200)
+
+            url = f"ws://127.0.0.1:{port}/ws"
+            with (
+                self.assertRaises(InvalidStatus),
+                connect(url, subprotocols=["onyx", "invalid"], proxy=None),
+            ):
+                self.fail("An unauthenticated WebSocket connected")
+            with connect(url, subprotocols=["onyx", token], proxy=None) as websocket:
+                self.assertEqual(websocket.subprotocol, "onyx")
+                first = read_state(websocket)
+                self.assertEqual(first["jobs"], [])
+                settings = first["settings"] | {"device_name": "Realtime-Test"}
+                self.assertEqual(request(port, token, "settings", settings, method="PUT")[0], 200)
+                self.assertEqual(read_state(websocket)["settings"]["device_name"], "Realtime-Test")
+
+            with connect(url, subprotocols=["onyx", token], proxy=None) as websocket:
+                self.assertEqual(read_state(websocket)["settings"]["device_name"], "Realtime-Test")
+
+            self.assertEqual(request(port, "invalid", "desktop/shutdown", {"force": True})[0], 401)
+            self.assertEqual(request(port, token, "desktop/shutdown", {"force": False})[0], 200)
+            self.assertEqual(process.wait(timeout=10), 0)
+
+    def test_parent_eof_releases_profile(self):
+        profile = self.root / "profile"
+        with desktop(profile) as (process, first_token, events):
+            ready = events.get(timeout=15)
+            self.assertEqual(ready["event"], "desktop_ready")
+            process.stdin.close()
+            self.assertEqual(process.wait(timeout=10), 0)
+        with desktop(profile) as (_, second_token, events):
+            self.assertNotEqual(first_token, second_token)
+            self.assertEqual(events.get(timeout=15)["event"], "desktop_ready")
+
+    def test_profile_collision_and_initialization_failure(self):
+        profile = self.root / "profile"
+        with desktop(profile) as (first_process, token, first_events):
+            first = first_events.get(timeout=15)
+            self.assertEqual(first["event"], "desktop_ready")
+            with desktop(profile) as (second_process, _, second_events):
+                self.assertEqual(second_events.get(timeout=15), {
+                    "event": "desktop_error", "code": "profile_in_use",
+                })
+                self.assertNotEqual(second_process.wait(timeout=10), 0)
+            self.assertIsNone(first_process.poll())
+            self.assertEqual(request(first["port"], token, "state")[0], 200)
+
+        broken = self.root / "broken"
+        (broken / "security").mkdir(parents=True)
+        (broken / "security" / "device.key").write_text("incomplete", encoding="utf-8")
+        with desktop(broken) as (process, _, events):
+            self.assertEqual(events.get(timeout=15), {
+                "event": "desktop_error", "code": "initialization_failed",
+            })
+            self.assertNotEqual(process.wait(timeout=10), 0)
+
+    def test_ephemeral_ports_and_bind_conflict(self):
+        with desktop(self.root / "one") as (_, _, first_events):
+            first = first_events.get(timeout=15)
+            with desktop(self.root / "two") as (_, _, second_events):
+                second = second_events.get(timeout=15)
+                self.assertNotEqual(first["port"], second["port"])
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            with desktop(self.root / "conflict", port=listener.getsockname()[1]) as (process, _, events):
+                self.assertEqual(events.get(timeout=15), {
+                    "event": "desktop_error", "code": "bind_failed",
+                })
+                self.assertNotEqual(process.wait(timeout=10), 0)
+
+    @unittest.skipUnless(ENGINE_PATH.is_file(), "Build the Rust transfer engine to test an incoming session")
+    def test_shutdown_guard_preserves_incoming_transfer(self):
+        with socket.socket() as probe:
+            try:
+                probe.bind(("127.0.0.1", 7878))
+            except OSError:
+                self.skipTest("The receiver port is already in use")
+
+        profile = self.root / "receiving-profile"
+        with desktop(profile) as (process, token, events):
+            port = events.get(timeout=15)["port"]
+            destination = self.root / "received"
+            self.assertEqual(request(port, token, "settings", {
+                "device_name": "Closing-Test",
+                "receive_directory": str(destination),
+                "max_outgoing_sessions": 4,
+            }, method="PUT")[0], 200)
+            self.assertEqual(request(port, token, "server/start", method="POST")[0], 202)
+            wait_for(lambda: any(job["ready"] for job in request(port, token, "state")[1]["jobs"]))
+
+            security = profile / "security"
+            context = ssl.create_default_context(cafile=str(security / "ca.pem"))
+            context.load_cert_chain(security / "device.pem", security / "device.key")
+            body = b"keep the active session"
+            filename = b"test.txt"
+            raw = socket.create_connection(("127.0.0.1", 7878), timeout=5)
+            with context.wrap_socket(raw, server_hostname="onyx.invalid") as peer:
+                peer.sendall(b"ONB4" + struct.pack(">H", 1))
+                self.assertEqual(peer.recv(1), b"\x01")
+                # The engine must refuse even before the incoming file is visible.
+                self.assertEqual(request(port, token, "desktop/shutdown", {"force": False})[0], 409)
+                peer.sendall(b"ONX4" + struct.pack(">HQ", len(filename), len(body)) + filename)
+                pending = wait_for(lambda: request(port, token, "requests")[1])[0]
+                self.assertEqual(request(port, token, "desktop/shutdown", {"force": False})[0], 409)
+                self.assertEqual(request(port, token, f"requests/{pending['id']}/decision", {"accept": True})[0], 200)
+                self.assertEqual(peer.recv(1), b"\x01")
+                peer.sendall(body + hashlib.sha256(body).digest())
+                self.assertEqual(peer.recv(1), b"\x02")
+            self.assertEqual((destination / filename.decode()).read_bytes(), body)
+
+            wait_for(lambda: request(port, token, "desktop/shutdown", {"force": False})[0] == 200)
+            self.assertEqual(process.wait(timeout=10), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

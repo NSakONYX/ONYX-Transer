@@ -10,7 +10,7 @@ from .api import router
 from .config import API_HOST, API_PORT, API_TOKEN, CONFIGURED_TOKEN, DATA_DIRECTORY
 from .database import Database
 from .engine_manager import EngineManager
-from .profile_lock import lock_profile
+from .profile_lock import ProfileInUseError, lock_profile
 from .security import DeviceSecurity
 
 
@@ -35,23 +35,33 @@ async def finish_on_cancellation(coroutine):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    with lock_profile(DATA_DIRECTORY):
-        profile = await finish_on_cancellation(asyncio.to_thread(initialize_profile))
-        manager = EngineManager(*profile)
-        app.state.manager = manager
+    app.state.startup_failure = None
+    try:
+        with lock_profile(DATA_DIRECTORY):
+            profile = await finish_on_cancellation(asyncio.to_thread(initialize_profile))
+            manager = EngineManager(*profile)
+            app.state.manager = manager
 
-        if CONFIGURED_TOKEN is None:
-            print(f"Local development API token: {API_TOKEN}", file=sys.stderr)
+            if CONFIGURED_TOKEN is None:
+                print(f"Local development API token: {API_TOKEN}", file=sys.stderr)
 
-        try:
-            yield
-        finally:
-            await finish_on_cancellation(manager.close())
+            try:
+                yield
+            finally:
+                await finish_on_cancellation(manager.close())
+    except ProfileInUseError:
+        app.state.startup_failure = "profile_in_use"
+        raise
 
 
 app = FastAPI(title="ONYX-Transfer API", version="0.1.0", lifespan=lifespan)
 
 app.include_router(router)
+
+
+async def wait_for_disconnect(websocket):
+    while (await websocket.receive())["type"] != "websocket.disconnect":
+        pass
 
 
 @app.websocket("/ws")
@@ -71,15 +81,21 @@ async def websocket_endpoint(websocket: WebSocket):
 
     manager = websocket.app.state.manager
     signal = manager.subscribe()
+    disconnected = asyncio.create_task(wait_for_disconnect(websocket))
 
     try:
-        while True:
+        while not disconnected.done():
+            update = asyncio.create_task(signal.wait())
             try:
-                await asyncio.wait_for(signal.wait(), timeout=15)
+                await asyncio.wait(
+                    (update, disconnected), timeout=15, return_when=asyncio.FIRST_COMPLETED
+                )
+            finally:
+                update.cancel()
+                await asyncio.gather(update, return_exceptions=True)
 
-            except TimeoutError:
-                pass
-
+            if disconnected.done():
+                break
             signal.clear()
 
             await asyncio.wait_for(
@@ -93,6 +109,8 @@ async def websocket_endpoint(websocket: WebSocket):
         pass
 
     finally:
+        disconnected.cancel()
+        await asyncio.gather(disconnected, return_exceptions=True)
         manager.unsubscribe(signal)
 
 

@@ -1,7 +1,14 @@
-import { History } from "lucide-react";
+import { ChevronLeft, ChevronRight, History } from "lucide-react";
 import { EmptyState } from "../components/ui/EmptyState";
+import { useBackend } from "../context/BackendProvider";
+import { formatBytes, formatDate } from "../services/format";
 
 export function HistoryPage() {
+  const { view, history, historyOffset, setHistoryOffset } = useBackend();
+  const page = history?.data;
+  const rows = page?.items ?? [];
+  const online = view.status === "connected";
+
   return (
     <>
       <header className="page-header">
@@ -21,14 +28,39 @@ export function HistoryPage() {
             </tr>
           </thead>
           <tbody>
-            <tr>
-              <td colSpan={6}>
-                <EmptyState icon={History} label="History is unavailable while the backend is disconnected." />
-              </td>
-            </tr>
+            {rows.length ? rows.map((row) => (
+              <tr key={row.id}>
+                <td>{row.filename}</td>
+                <td>{row.peer}</td>
+                <td>{row.direction === "receive" ? "Received" : "Sent"}</td>
+                <td>{formatBytes(row.total_bytes)}</td>
+                <td className="row-status">{row.status}</td>
+                <td>{formatDate(row.finished_at ?? row.started_at)}</td>
+              </tr>
+            )) : (
+              <tr>
+                <td colSpan={6}>
+                  <EmptyState icon={History} label={!online ? "Connect to view transfer history." : history?.error ?? (page ? "No transfer history" : "Loading history…")} />
+                </td>
+              </tr>
+            )}
           </tbody>
         </table>
       </div>
+      {(historyOffset > 0 || (page && page.total > page.limit)) && (
+        <div className="history-pagination">
+          <button className="icon-button" type="button" aria-label="Previous page"
+            disabled={!online || historyOffset === 0} onClick={() => setHistoryOffset(Math.max(0, historyOffset - 50))}>
+            <ChevronLeft size={16} aria-hidden="true" />
+          </button>
+          <span>{`Page ${Math.floor(historyOffset / 50) + 1}`}</span>
+          <button className="icon-button" type="button" aria-label="Next page"
+            disabled={!page || page.offset + page.limit >= page.total}
+            onClick={() => setHistoryOffset(historyOffset + 50)}>
+            <ChevronRight size={16} aria-hidden="true" />
+          </button>
+        </div>
+      )}
     </>
   );
 }

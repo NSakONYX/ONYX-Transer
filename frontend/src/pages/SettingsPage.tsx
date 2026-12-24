@@ -1,5 +1,6 @@
 import { Check } from "lucide-react";
 import { useTheme } from "../context/ThemeProvider";
+import { useBackend } from "../context/BackendProvider";
 import type { Theme } from "../context/ThemeProvider";
 
 const themes: ReadonlyArray<{ id: Theme; label: string }> = [
@@ -10,6 +11,8 @@ const themes: ReadonlyArray<{ id: Theme; label: string }> = [
 
 export function SettingsPage() {
   const { theme, setTheme } = useTheme();
+  const { view } = useBackend();
+  const settings = view.snapshot?.settings;
 
   return (
     <>
@@ -49,18 +52,19 @@ export function SettingsPage() {
         <div className="section-heading"><h2 id="device-settings-heading">Device</h2></div>
         <div className="settings-row">
           <label htmlFor="device-name">Device name</label>
-          <input id="device-name" placeholder="Unavailable offline" disabled />
+          <input id="device-name" value={settings?.device_name ?? ""} placeholder="Unavailable offline" readOnly disabled={!settings} />
         </div>
       </section>
       <section className="page-section separated" aria-labelledby="transfer-settings-heading">
         <div className="section-heading"><h2 id="transfer-settings-heading">Transfers</h2></div>
+        {view.snapshot?.server_restart_required && <p className="field-note">Restart the receiver to apply the backend settings.</p>}
         <div className="settings-row">
           <label htmlFor="receive-directory">Receive folder</label>
-          <input id="receive-directory" placeholder="Unavailable offline" disabled />
+          <input id="receive-directory" value={settings?.receive_directory ?? ""} placeholder="Unavailable offline" readOnly disabled={!settings} />
         </div>
         <div className="settings-row">
           <label htmlFor="outgoing-sessions">Maximum outgoing sessions</label>
-          <input id="outgoing-sessions" type="number" placeholder="Unavailable offline" disabled />
+          <input id="outgoing-sessions" value={settings?.max_outgoing_sessions ?? ""} placeholder="Unavailable offline" readOnly disabled={!settings} />
         </div>
       </section>
     </>

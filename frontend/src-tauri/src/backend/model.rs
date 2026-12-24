@@ -1,0 +1,140 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    #[default]
+    Starting,
+    Connected,
+    Reconnecting,
+    Disconnected,
+    Error,
+}
+
+#[derive(Clone, Default, Serialize)]
+pub struct View {
+    pub revision: u64,
+    pub connection: u64,
+    pub status: Status,
+    pub message: Option<&'static str>,
+    pub snapshot: Option<Snapshot>,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub struct Snapshot {
+    pub jobs: Vec<Job>,
+    pub devices: Vec<Device>,
+    pub transfers: Vec<Transfer>,
+    pub settings: Settings,
+    pub server_restart_required: bool,
+    pub pending_requests: Vec<IncomingRequest>,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub struct Job {
+    pub id: String,
+    pub kind: JobKind,
+    pub status: JobStatus,
+    pub ready: bool,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobKind {
+    Server,
+    Send,
+    Discover,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobStatus {
+    Starting,
+    Running,
+    Stopping,
+    Stopped,
+    Completed,
+    Failed,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub struct Settings {
+    pub device_name: String,
+    pub receive_directory: String,
+    pub max_outgoing_sessions: u8,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub struct Device {
+    pub name: String,
+    pub address: String,
+    pub peer_id: String,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct Peer {
+    pub name: String,
+    pub fingerprint: String,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub struct Transfer {
+    pub id: String,
+    pub filename: String,
+    pub direction: Direction,
+    pub peer: String,
+    pub total_bytes: u64,
+    pub transferred_bytes: u64,
+    pub percentage: f64,
+    pub speed_bps: f64,
+    pub eta_seconds: Option<f64>,
+    pub status: TransferStatus,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Direction {
+    Send,
+    Receive,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferStatus {
+    Active,
+    Completed,
+    Failed,
+    Interrupted,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub struct IncomingRequest {
+    pub id: String,
+    pub peer_id: String,
+    pub filename: String,
+    pub total_bytes: u64,
+    pub status: ApprovalStatus,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalStatus {
+    Pending,
+    Responded,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct History {
+    pub items: Vec<Transfer>,
+    pub total: u64,
+    pub limit: u32,
+    pub offset: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum StateEvent {
+    StateUpdated { data: Snapshot },
+}

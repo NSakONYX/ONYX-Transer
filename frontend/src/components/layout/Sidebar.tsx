@@ -1,5 +1,8 @@
 import { ArrowLeftRight, Hexagon, History, Monitor, Settings } from "lucide-react";
 
+import { useBackend } from "../../context/BackendProvider";
+import { backendStatusLabels } from "../../types/backend";
+
 const pages = [
   { id: "transfer", label: "Transfer", icon: ArrowLeftRight },
   { id: "devices", label: "Devices", icon: Monitor },
@@ -10,6 +13,8 @@ const pages = [
 export type Page = (typeof pages)[number]["id"];
 
 export function Sidebar({ page, onNavigate }: { page: Page; onNavigate: (page: Page) => void }) {
+  const { view } = useBackend();
+
   return (
     <aside className="sidebar">
       <div className="brand">
@@ -30,11 +35,11 @@ export function Sidebar({ page, onNavigate }: { page: Page; onNavigate: (page: P
           </button>
         ))}
       </nav>
-      <div className="backend-status">
+      <div className="backend-status" data-status={view.status} title={backendStatusLabels[view.status]} role="status">
         <span className="status-dot" aria-hidden="true" />
         <div>
-          <strong>Offline</strong>
-          <span>Backend disconnected</span>
+          <strong>{backendStatusLabels[view.status]}</strong>
+          <span>Local backend</span>
         </div>
       </div>
     </aside>

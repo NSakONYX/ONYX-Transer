@@ -1,11 +1,21 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main",
-  "description": "Allow the main desktop window to open the native file chooser.",
+  "description": "Allow the main window to choose files, listen to state, and operate the managed backend.",
   "windows": [
     "main"
   ],
   "permissions": [
-    "dialog:allow-open"
+    "dialog:allow-open",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "allow-get-backend",
+    "allow-restart-backend",
+    "allow-get-peers",
+    "allow-get-history",
+    "allow-discover-devices",
+    "allow-start-receiver",
+    "allow-stop-receiver",
+    "allow-decide-request"
   ]
 }
