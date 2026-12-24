@@ -15,15 +15,20 @@ DEFAULT_ENGINE_PATH = ENGINE_DIRECTORY / "target" / "debug" / ENGINE_NAME
 
 PACKAGED = getattr(sys, "frozen", False)
 if PACKAGED:
-    # The bundles install the onedir executable and engine in runtime/onyx-backend.
+    # The frozen backend and the native engine share an executable directory.
     RUNTIME_DIRECTORY = Path(sys.executable).resolve().parent
     INSTALL_DIRECTORY = RUNTIME_DIRECTORY.parent.parent
     ENGINE_PATH = RUNTIME_DIRECTORY / ENGINE_NAME
-    appdir = Path(os.environ.get("APPDIR", ""))
-    if sys.platform == "linux" and appdir.is_absolute():
-        appdir = appdir.resolve()
-        if appdir != Path("/") and INSTALL_DIRECTORY.parent == appdir / "usr" / "lib":
-            INSTALL_DIRECTORY = appdir
+    if sys.platform == "darwin":
+        helper_path = Path("Contents/Helpers/onyx-backend.app/Contents/MacOS")
+        if RUNTIME_DIRECTORY.parts[-len(helper_path.parts):] == helper_path.parts:
+            INSTALL_DIRECTORY = RUNTIME_DIRECTORY.parents[len(helper_path.parts) - 1]
+    elif sys.platform == "linux":
+        appdir = Path(os.environ.get("APPDIR", ""))
+        if appdir.is_absolute():
+            appdir = appdir.resolve()
+            if appdir != Path("/") and INSTALL_DIRECTORY.parent == appdir / "usr" / "lib":
+                INSTALL_DIRECTORY = appdir
 else:
     INSTALL_DIRECTORY = None
     ENGINE_PATH = (

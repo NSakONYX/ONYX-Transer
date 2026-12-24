@@ -1,1 +1,2 @@
 scripts/build-linux.sh text eol=lf
+scripts/build-macos.sh text eol=lf

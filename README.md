@@ -33,6 +33,8 @@ chmod +x 'ONYX Transfer_0.1.0_amd64.AppImage'
 ./'ONYX Transfer_0.1.0_amd64.AppImage'
 ```
 
+The AppImage uses the host graphics stack. On a minimal Fedora installation with Mesa, install `mesa-libEGL` and `libglvnd-gles` if `libEGL.so.1` or `libGLESv2.so.2` is missing.
+
 If FUSE is unavailable, extract the image in an empty directory and launch its entry point. FUSE 2 packages for systems that use the shared FUSE 2 library include `libfuse2` on Ubuntu 22.04 and Debian 12, `libfuse2t64` on Ubuntu 24.04, and `fuse-libs` on Fedora. See the [AppImage FUSE guide](https://docs.appimage.org/user-guide/troubleshooting/fuse.html).
 
 ```sh
@@ -89,9 +91,40 @@ bash scripts/build-linux.sh all        # AppImage, DEB and RPM
 
 The script downloads and verifies project-local CPython 3.14.11, installs the hash-pinned Linux wheels, builds the release engine and freezes the backend with PyInstaller onedir. Tauri builds the locked frontend and desktop binary, then generates the selected packages. The first build needs internet access to obtain dependencies and AppImage tools. The script prints each artifact path and size under `build/linux/tauri-target/x86_64-unknown-linux-gnu/release/bundle/`. The generated packages are unsigned.
 
+## Install on macOS
+
+The packages target **macOS 15 or later**. Use `ONYX Transfer_0.1.0_aarch64.dmg` on Apple Silicon or `ONYX Transfer_0.1.0_x64.dmg` on Intel. Open the DMG in Finder, drag **ONYX Transfer** to **Applications**, eject the image and launch the installed copy. You can also use `~/Applications` for a per-user installation. The app includes the Python runtime, backend and Rust engine.
+
+The GitHub Actions DMGs contain ad-hoc-signed test apps. Gatekeeper can block downloaded copies because they lack a Developer ID signature and notarization. If macOS offers an app-specific **Open Anyway** option in **System Settings → Privacy & Security**, use it only for a test build you trust. If your Mac's policy disallows that option, use a local build or a Developer ID-signed, notarized package. Public distribution requires Developer ID signing and notarization. [Tauri macOS signing guide](https://v2.tauri.app/distribute/sign/macos/).
+
+Allow **ONYX Transfer** to access the local network when macOS prompts on first use of discovery or transfers. You can change the choice under **System Settings → Privacy & Security → Local Network**. The app uses a managed helper for its existing UDP discovery and TCP transfers. macOS associates the prompt with ONYX Transfer. Ad-hoc signing can make macOS remember that choice inconsistently across builds. [Apple local network privacy guidance](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy).
+
+The profile defaults to `~/.onyx-transfer` and the receive directory to `~/ONYX-Received`. As on the other platforms, `ONYX_DATA_DIR` can select an existing or temporary profile by absolute path outside the installation. Identity, settings, history and partial transfers remain in the profile when you replace the app.
+
+## Build the macOS DMGs
+
+Install Xcode or its Command Line Tools, Node.js 22.12 or newer with npm, and a current stable Rust toolchain. Build each DMG on a Mac with the matching native CPU and macOS 15 or later. Intel builds also require static OpenSSL libraries to compile the pinned `cryptography` source release because it ships macOS wheels only for Apple Silicon. On Intel, install `openssl@3` through Homebrew or point `OPENSSL_DIR` at a compatible installation containing `lib/libcrypto.a` and `lib/libssl.a`. [Cryptography build prerequisites](https://cryptography.io/en/stable/installation/#building-cryptography-on-macos).
+
+```sh
+# Apple Silicon
+rustup target add aarch64-apple-darwin
+bash scripts/build-macos.sh aarch64-apple-darwin
+
+# Intel
+brew install openssl@3
+rustup target add x86_64-apple-darwin
+bash scripts/build-macos.sh x86_64-apple-darwin
+```
+
+Omit the target to build for the current Mac. The script verifies the CPython archive and Python dependency hashes, builds the release engine and creates a PyInstaller onedir helper inside the Tauri app. It verifies the Mach-O architectures and signatures in the mounted DMG. Add `--test` after the target to exercise the packaged backend and receiver with a temporary profile and run the frontend, Rust and selected backend tests. Outputs are under `build/macos/<target>/tauri-target/<target>/release/bundle/dmg/`.
+
+The script defaults to ad-hoc signing. For a build with release credentials, set `APPLE_SIGNING_IDENTITY` to the Developer ID Application identity installed in the local keychain and configure the Tauri notarization credentials. Verify the release's notarization before distribution. [Tauri macOS signing and notarization variables](https://v2.tauri.app/distribute/sign/macos/).
+
+To build without a local Mac, run **Actions → Build macOS DMGs → Run workflow** once the workflow is available in the repository. The `macos-15` and `macos-15-intel` jobs upload one tested DMG per architecture. The workflow performs a loopback smoke test. Verify the Finder launch and local-network prompt on a Mac for LAN use.
+
 ## Run the desktop app in development
 
-Install Node.js 22.12 or newer, npm and a current stable Rust toolchain. On Windows x64, use the MSVC Rust toolchain, Microsoft C++ Build Tools with a Windows SDK, and Microsoft Edge WebView2 Runtime. On Ubuntu and Fedora x64, install the compiler and GTK/WebKitGTK 4.1 development dependencies listed in the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/#linux).
+Install Node.js 22.12 or newer, npm and a current stable Rust toolchain. On Windows x64, use the MSVC Rust toolchain, Microsoft C++ Build Tools with a Windows SDK, and Microsoft Edge WebView2 Runtime. On Ubuntu and Fedora x64, install the compiler and GTK/WebKitGTK 4.1 development dependencies listed in the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/#linux). On macOS, install the Xcode Command Line Tools.
 
 Install Python 3.11 or newer and prepare the backend environment. From the repository root on Windows PowerShell:
 
@@ -104,7 +137,7 @@ npm.cmd ci
 npm.cmd run tauri -- dev
 ```
 
-On Linux, use `python3` to create the environment, `.venv/bin/python` to install dependencies, and `npm` instead of `npm.cmd`.
+On Linux and macOS, use `python3` to create the environment, `.venv/bin/python` to install dependencies, and `npm` instead of `npm.cmd`.
 
 Tauri starts Vite and the Python backend automatically. Start the receiver from **Devices** or **Transfer**. For development, Tauri looks for Python in the project or backend `.venv` before using the executable on `PATH`. `ONYX_PYTHON` can select an absolute interpreter path and `ONYX_PROJECT_DIR` can select an absolute checkout path. `ONYX_ENGINE_PATH` overrides the debug engine path. The default profile is `~/.onyx-transfer`, and `ONYX_DATA_DIR` can select a separate profile.
 

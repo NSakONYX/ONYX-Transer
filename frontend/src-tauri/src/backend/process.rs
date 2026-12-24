@@ -48,6 +48,12 @@ impl Launch {
     }
 
     fn packaged(resources: &Path) -> Result<Self, ApiError> {
+        #[cfg(target_os = "macos")]
+        let directory = resources
+            .parent()
+            .ok_or(PACKAGED_MISSING)?
+            .join("Helpers/onyx-backend.app/Contents/MacOS");
+        #[cfg(not(target_os = "macos"))]
         let directory = resources.join("runtime/onyx-backend");
         let executable = directory.join(format!("onyx-backend{}", env::consts::EXE_SUFFIX));
         let engine = directory.join(format!("engine{}", env::consts::EXE_SUFFIX));
@@ -361,6 +367,38 @@ pub async fn supervise(
 mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn packaged_launch_uses_the_bundled_helper() {
+        let root = env::temp_dir().join(format!("onyx-helper-{}", token().unwrap()));
+        let contents = root.join("ONYX Transfer.app/Contents");
+        let resources = contents.join("Resources");
+        let bundle: serde_json::Value =
+            serde_json::from_str(include_str!("../../tauri.macos-bundle.conf.json")).unwrap();
+        let helper = bundle["bundle"]["macOS"]["files"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .next()
+            .unwrap();
+        let directory = contents.join(helper).join("Contents/MacOS");
+        std::fs::create_dir_all(&resources).unwrap();
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("onyx-backend"), b"").unwrap();
+        let missing_engine = Launch::packaged(&resources).is_err();
+        std::fs::write(directory.join("engine"), b"").unwrap();
+        let launch = Launch::packaged(&resources);
+        std::fs::remove_dir_all(&root).unwrap();
+
+        assert!(missing_engine);
+        let launch = launch.unwrap();
+        assert_eq!(
+            launch.executable,
+            directory.join("onyx-backend").into_os_string()
+        );
+        assert_eq!(launch.directory, directory);
+    }
 
     #[test]
     fn credentials_are_random_and_valid_for_websocket_protocols() {
