@@ -3,6 +3,6 @@
 <plist version="1.0">
 <dict>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>ONYX Transfer uses your local network to discover devices and transfer files between paired devices.</string>
+    <string>ONYX Transfer uses your local network to discover devices, pair them and transfer files.</string>
 </dict>
 </plist>

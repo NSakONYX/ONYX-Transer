@@ -1,5 +1,5 @@
 import asyncio
-import ipaddress
+import json
 import re
 import secrets
 import sqlite3
@@ -8,10 +8,17 @@ from tempfile import TemporaryFile
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from .config import API_TOKEN, validate_data_directory
-from .models import ApprovalDecision, PairRequest, SendRequest, SettingsUpdate
+from .config import API_TOKEN, lan_ipv4, validate_data_directory
+from .models import (
+    ApprovalDecision,
+    PairingStart,
+    PairRequest,
+    SendRequest,
+    SettingsUpdate,
+)
 from .security import AlreadyPairedError
 
 security = HTTPBearer(auto_error=False)
@@ -29,25 +36,13 @@ async def require_token(
 
 router = APIRouter(prefix="/api", dependencies=[Depends(require_token)])
 
-ALLOWED_NETWORKS = tuple(
-    ipaddress.IPv4Network(network)
-    for network in (
-        "10.0.0.0/8",
-        "172.16.0.0/12",
-        "192.168.0.0/16",
-        "169.254.0.0/16",
-        "127.0.0.0/8",
-    )
-)
 MAX_HISTORY_OFFSET = 2**63 - 1
 
 
 def validate_address(address):
     host, port = address.rsplit(":", 1)
-    ip = ipaddress.IPv4Address(host)
+    ip = lan_ipv4(host)
     port = int(port)
-    if not any(ip in network for network in ALLOWED_NETWORKS):
-        raise ValueError("Address outside allowed local networks")
     if not 1 <= port <= 65535:
         raise ValueError("Invalid port")
     return f"{ip}:{port}"
@@ -74,6 +69,55 @@ def validate_send_request(data):
 
     except (ValueError, OSError, RuntimeError) as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
+
+
+@router.post("/pairing", status_code=202)
+async def start_pairing(data: PairingStart, request: Request):
+    try:
+        request.app.state.manager.pairing.start(data.fingerprint, data.address)
+    except (AlreadyPairedError, RuntimeError) as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    except OSError as error:
+        raise HTTPException(status_code=503, detail="Unable to access the local trust store") from error
+    return {"status": "accepted"}
+
+
+@router.post("/pairing/{session_id}/action", status_code=202)
+async def pairing_action(session_id: str, request: Request):
+    # Validation errors for code entry must never echo the request body.
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > 256:
+            raise HTTPException(status_code=400, detail="Invalid pairing action")
+        body.extend(chunk)
+    try:
+        data = json.loads(body)
+    except (ValueError, RecursionError):
+        raise HTTPException(status_code=400, detail="Invalid pairing action") from None
+    action = data.get("action") if isinstance(data, dict) else None
+    code = data.get("code") if isinstance(data, dict) else None
+    if action not in ("accept", "decline", "submit", "confirm", "cancel"):
+        raise HTTPException(status_code=400, detail="Invalid pairing action")
+    if action == "submit" and (not isinstance(code, str) or re.fullmatch(r"[0-9]{8}", code) is None):
+        raise HTTPException(status_code=400, detail="Enter an eight-digit pairing code")
+    try:
+        request.app.state.manager.pairing.act(session_id, action, code)
+    except ValueError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except RuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return {"status": "submitted"}
+
+
+@router.get("/pairing/{session_id}/code")
+async def pairing_code(session_id: str, request: Request):
+    try:
+        code = request.app.state.manager.pairing.get_code(session_id)
+    except ValueError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    return JSONResponse({"code": code}, headers={"Cache-Control": "no-store"})
 
 
 @router.get("/state")
@@ -329,7 +373,10 @@ async def get_peers(request: Request):
         peers = await asyncio.to_thread(manager.security.list_peers)
 
     return [
-        {"name": peer["name"], "fingerprint": peer["fingerprint"]} for peer in peers
+        {
+            key: peer[key] for key in ("name", "fingerprint", "pairing_unconfirmed") if key in peer
+        }
+        for peer in peers
     ]
 
 
@@ -344,6 +391,7 @@ async def pair_device(data: PairRequest, request: Request):
             data.expected_fingerprint,
             data.certificate_pem,
             data.ca_pem,
+            fingerprint=data.expected_fingerprint,
         )
     except (AlreadyPairedError, RuntimeError) as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
@@ -362,7 +410,7 @@ async def remove_peer(fingerprint: str, request: Request):
     manager = request.app.state.manager
 
     try:
-        await manager.change_peer(manager.security.remove_peer, fingerprint)
+        await manager.change_peer(manager.security.remove_peer, fingerprint, fingerprint=fingerprint)
     except RuntimeError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     except ValueError as error:

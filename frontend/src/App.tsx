@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
 import { useBackend } from "./context/BackendProvider";
 import { IncomingTransfers } from "./components/ui/IncomingTransfers";
+import { PairingPanel } from "./components/ui/PairingPanel";
 import { Sidebar } from "./components/layout/Sidebar";
 import type { Destination } from "./types/backend";
 import type { Page } from "./components/layout/Sidebar";
@@ -57,6 +58,7 @@ export function App() {
               </button>
             </div>
           )}
+          <PairingPanel />
           <IncomingTransfers />
           {page === "transfer" && <TransferPage selection={selection} target={target} onTarget={setTarget} />}
           {page === "devices" && <DevicesPage onChoose={chooseDevice} />}

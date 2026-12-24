@@ -24,6 +24,11 @@ class ApprovalDecision(BaseModel):
     accept: bool = Field(strict=True)
 
 
+class PairingStart(BaseModel):
+    fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
+    address: str = Field(min_length=3, max_length=100)
+
+
 class SendRequest(BaseModel):
     address: str = Field(min_length=3, max_length=100)
 
@@ -40,3 +45,4 @@ class SettingsUpdate(BaseModel):
     max_outgoing_sessions: int = Field(ge=1, le=16)
 
     automatic_discovery: bool = Field(default=True, strict=True)
+    incoming_pairing: bool = Field(default=True, strict=True)

@@ -30,6 +30,30 @@ pub async fn get_peers(backend: State<'_, Arc<Backend>>) -> Result<Vec<Peer>, Ap
 }
 
 #[tauri::command]
+pub async fn start_lan_pairing(
+    backend: State<'_, Arc<Backend>>,
+    fingerprint: String,
+    address: String,
+) -> Result<(), ApiError> {
+    backend.api()?.start_lan_pairing(fingerprint, address).await
+}
+
+#[tauri::command]
+pub async fn pairing_action(
+    backend: State<'_, Arc<Backend>>,
+    id: String,
+    action: String,
+    code: Option<String>,
+) -> Result<(), ApiError> {
+    backend.api()?.pairing_action(&id, action, code).await
+}
+
+#[tauri::command]
+pub async fn get_pairing_code(backend: State<'_, Arc<Backend>>, id: String) -> Result<String, ApiError> {
+    backend.api()?.pairing_code(&id).await
+}
+
+#[tauri::command]
 pub async fn get_history(
     backend: State<'_, Arc<Backend>>,
     query: HistoryQuery,

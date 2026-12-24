@@ -78,7 +78,7 @@ impl LanSocket {
     }
 }
 
-pub(super) fn advertise(announcement: &str, own_id: &str) -> io::Result<()> {
+pub(super) fn advertise(announcements: &[&str], own_id: &str) -> io::Result<()> {
     let mut lan = LanSocket::open()?;
     lan.send(QUERY);
     let now = Instant::now();
@@ -104,7 +104,10 @@ pub(super) fn advertise(announcement: &str, own_id: &str) -> io::Result<()> {
             check_interfaces = now + ANNOUNCE_INTERVAL;
         }
         if now >= next_announcement {
-            retry_membership = !lan.send(announcement.as_bytes());
+            retry_membership = false;
+            for announcement in announcements {
+                retry_membership |= !lan.send(announcement.as_bytes());
+            }
             last_announcement = now;
             next_announcement = now + ANNOUNCE_INTERVAL;
         }

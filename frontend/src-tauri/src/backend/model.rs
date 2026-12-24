@@ -25,6 +25,8 @@ pub struct Snapshot {
     pub jobs: Vec<Job>,
     pub devices: Vec<Device>,
     #[serde(default)]
+    pub pairing: PairingState,
+    #[serde(default)]
     pub trust_revision: u64,
     #[serde(default)]
     pub history_revision: u64,
@@ -79,6 +81,12 @@ pub struct Settings {
     pub receive_directory: String,
     pub max_outgoing_sessions: u8,
     pub automatic_discovery: bool,
+    #[serde(default = "incoming_pairing_default")]
+    pub incoming_pairing: bool,
+}
+
+fn incoming_pairing_default() -> bool {
+    true
 }
 
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
@@ -88,12 +96,34 @@ pub struct Device {
     pub peer_id: String,
     pub last_seen: Option<String>,
     pub receiver_available: bool,
+    pub pairing_available: Option<bool>,
+}
+
+#[derive(Clone, Default, Deserialize, PartialEq, Serialize)]
+pub struct PairingState {
+    pub sessions: Vec<PairingSession>,
+    pub results: Vec<PairingSession>,
+    pub listener_error: Option<String>,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub struct PairingSession {
+    pub id: String,
+    pub role: String,
+    pub phase: String,
+    pub name: String,
+    pub fingerprint: String,
+    pub expires_at: String,
+    pub remaining: u8,
+    pub incorrect: bool,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Peer {
     pub name: String,
     pub fingerprint: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pairing_unconfirmed: Option<bool>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]

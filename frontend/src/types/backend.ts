@@ -17,11 +17,13 @@ export interface Device {
   peer_id: string;
   last_seen?: string | null;
   receiver_available: boolean;
+  pairing_available?: boolean | null;
 }
 
 export interface Peer {
   name: string;
   fingerprint: string;
+  pairing_unconfirmed?: boolean;
 }
 
 export interface IdentityPreview extends Peer {
@@ -38,6 +40,29 @@ export interface Settings {
   receive_directory: string;
   max_outgoing_sessions: number;
   automatic_discovery: boolean;
+  incoming_pairing: boolean;
+}
+
+export type PairingAction = "accept" | "decline" | "submit" | "confirm" | "cancel";
+export type PairingPhase = "connecting" | "waiting" | "request" | "code" | "verifying"
+  | "waiting_confirmation" | "confirm" | "finalizing";
+export type PairingOutcome = "success" | "rejected" | "cancelled" | "expired" | "incorrect_code"
+  | "busy" | "connection_failed" | "verification_failed" | "storage_failed" | "unconfirmed";
+
+type PairingPeer = { id: string; name: string; fingerprint: string };
+
+export type PairingSession = PairingPeer & {
+  role: "initiator" | "receiver";
+  phase: PairingPhase;
+  expires_at: string;
+  remaining: number;
+  incorrect: boolean;
+};
+
+export interface PairingState {
+  sessions: PairingSession[];
+  results: (PairingPeer & { phase: PairingOutcome })[];
+  listener_error: string | null;
 }
 
 export interface Transfer {
@@ -124,6 +149,7 @@ export interface SendReceipt {
 export interface Snapshot {
   jobs: Job[];
   devices: Device[];
+  pairing: PairingState;
   trust_revision: number;
   history_revision: number;
   transfers: Transfer[];

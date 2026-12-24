@@ -20,7 +20,7 @@ export function removeFile(files: SelectedFile[], id: string) {
   return files.filter((file) => file.id !== id);
 }
 
-function localAddress(address: string) {
+export function localAddress(address: string) {
   const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3}):(\d{1,5})$/.exec(address);
   if (!match) return false;
   const [a = 0, b = 0, c = 0, d = 0, port = 0] = match.slice(1).map(Number);

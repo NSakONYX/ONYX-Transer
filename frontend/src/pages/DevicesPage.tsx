@@ -7,7 +7,7 @@ import { ReceiverControl } from "../components/ui/ReceiverControl";
 import { useBackend } from "../context/BackendProvider";
 import { backendApi, describeError } from "../services/backend";
 import { formatDate } from "../services/format";
-import { authenticatedPeers, groupDiscovered, localCandidates } from "../services/transfers";
+import { authenticatedPeers, groupDiscovered, localAddress, localCandidates } from "../services/transfers";
 import type { Destination, Peer } from "../types/backend";
 
 export function DevicesPage({ onChoose }: { onChoose: (destination: Destination) => void }) {
@@ -18,6 +18,8 @@ export function DevicesPage({ onChoose }: { onChoose: (destination: Destination)
   const fileOperation = useRef(false);
   const [notice, setNotice] = useState("");
   const [fileError, setFileError] = useState("");
+  const [startingPairing, setStartingPairing] = useState(false);
+  const outgoingPairing = view.snapshot?.pairing.sessions.some((session) => session.role === "initiator");
   const online = view.status === "connected";
   const connection = online ? view.connection : 0;
   const local = identity?.connection === connection ? identity : null;
@@ -75,6 +77,19 @@ export function DevicesPage({ onChoose }: { onChoose: (destination: Destination)
     setDialog(next);
   }
 
+  async function startPairing(fingerprint: string, address: string) {
+    setStartingPairing(true);
+    setFileError("");
+    setNotice("");
+    try {
+      await backendApi.startLanPairing(fingerprint, address);
+    } catch (error) {
+      setFileError(describeError(error));
+    } finally {
+      setStartingPairing(false);
+    }
+  }
+
   return (
     <>
       <header className="page-header"><h1>Devices</h1></header>
@@ -121,6 +136,7 @@ export function DevicesPage({ onChoose }: { onChoose: (destination: Destination)
                   <div className="file-details">
                     <strong>{peer.name}</strong>
                     <span title={peer.fingerprint}>{peer.fingerprint.slice(0, 12)} · Trusted · {reachable ? "Online" : "Offline"}</span>
+                    {peer.pairing_unconfirmed && <span>Mutual pairing unconfirmed</span>}
                     {reports.length > 0 && <span>{reports.map((report) => report.address).join(", ")} · Unverified</span>}
                     {reports.length > 0 && !destination && <span>Receiver unavailable</span>}
                     {authenticated.has(peer.fingerprint) && <span>TLS verified for current activity</span>}
@@ -154,6 +170,7 @@ export function DevicesPage({ onChoose }: { onChoose: (destination: Destination)
             {unpaired.map(([fingerprint, reports]) => {
               const latest = reports[0];
               if (!latest) return null;
+              const pairable = reports.find((report) => report.pairing_available && localAddress(report.address));
               return (
                 <li className="live-row" key={fingerprint}>
                   <Radio aria-hidden="true" size={16} />
@@ -164,6 +181,11 @@ export function DevicesPage({ onChoose }: { onChoose: (destination: Destination)
                       {reports.map((report) => <li key={report.address}>{report.address}{report.last_seen ? ` · ${formatDate(report.last_seen)}` : ""}</li>)}
                     </ul>
                   </div>
+                  {pairable && <button className="button primary-button" type="button"
+                    disabled={!online || startingPairing || outgoingPairing}
+                    onClick={() => void startPairing(fingerprint, pairable.address)}>
+                    <Link2 size={15} aria-hidden="true" /> Pair device
+                  </button>}
                 </li>
               );
             })}

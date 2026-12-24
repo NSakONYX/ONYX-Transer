@@ -17,6 +17,7 @@
   --inactive-primary: #302541;
   --inactive-primary-text: #c4b5d8;
   --error: #f2a3ae;
+  --pairing-success: #72d6a1;
 }
 
 :root[data-theme="dark"],
@@ -59,4 +60,5 @@
   --inactive-primary: #e8e7ef;
   --inactive-primary-text: #53536d;
   --error: #9c2946;
+  --pairing-success: #206847;
 }

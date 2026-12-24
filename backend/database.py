@@ -82,7 +82,9 @@ class Database:
                     max_outgoing_sessions INTEGER NOT NULL
                         CHECK(max_outgoing_sessions BETWEEN 1 AND 16),
                     automatic_discovery INTEGER NOT NULL DEFAULT 1
-                        CHECK(automatic_discovery IN (0, 1))
+                        CHECK(automatic_discovery IN (0, 1)),
+                    incoming_pairing INTEGER NOT NULL DEFAULT 1
+                        CHECK(incoming_pairing IN (0, 1))
                 );
             """)
 
@@ -103,6 +105,11 @@ class Database:
                 connection.execute("""
                     ALTER TABLE settings ADD COLUMN automatic_discovery
                     INTEGER NOT NULL DEFAULT 1 CHECK(automatic_discovery IN (0, 1))
+                """)
+            if "incoming_pairing" not in settings_columns:
+                connection.execute("""
+                    ALTER TABLE settings ADD COLUMN incoming_pairing
+                    INTEGER NOT NULL DEFAULT 1 CHECK(incoming_pairing IN (0, 1))
                 """)
 
             connection.execute(
@@ -251,12 +258,16 @@ class Database:
                     device_name,
                     receive_directory,
                     max_outgoing_sessions,
-                    automatic_discovery
+                    automatic_discovery,
+                    incoming_pairing
                 FROM settings
                 WHERE id = 1
             """).fetchone()
 
-            return dict(row) | {"automatic_discovery": bool(row["automatic_discovery"])}
+            return dict(row) | {
+                "automatic_discovery": bool(row["automatic_discovery"]),
+                "incoming_pairing": bool(row["incoming_pairing"]),
+            }
 
     def update_settings(self, settings):
         with closing(self.connect()) as connection, connection:
@@ -266,7 +277,8 @@ class Database:
                 SET device_name = ?,
                     receive_directory = ?,
                     max_outgoing_sessions = ?,
-                    automatic_discovery = ?
+                    automatic_discovery = ?,
+                    incoming_pairing = ?
                 WHERE id = 1
             """,
                 (
@@ -274,5 +286,6 @@ class Database:
                     settings["receive_directory"],
                     settings["max_outgoing_sessions"],
                     settings["automatic_discovery"],
+                    settings["incoming_pairing"],
                 ),
             )

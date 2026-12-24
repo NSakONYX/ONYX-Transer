@@ -19,6 +19,7 @@ const MAX_PACKETS_PER_POLL: usize = 64;
 const DISCOVERY_REQUEST: &[u8] = b"ONX4_DISCOVER";
 const RESPONSE_PREFIX: &str = "ONX4_DEVICE";
 const ANNOUNCEMENT_PREFIX: &str = "ONX5_DEVICE";
+const PAIRING_ANNOUNCEMENT_PREFIX: &str = "ONX6_DEVICE";
 
 #[derive(Debug)]
 pub struct DiscoveredDevice {
@@ -26,6 +27,7 @@ pub struct DiscoveredDevice {
     pub address: SocketAddr,
     pub peer_id: String,
     pub receiver_available: bool,
+    pub pairing_available: Option<bool>,
 }
 
 impl DiscoveredDevice {
@@ -35,6 +37,7 @@ impl DiscoveredDevice {
             address: &self.address.to_string(),
             peer_id: &self.peer_id,
             receiver_available: self.receiver_available,
+            pairing_available: self.pairing_available,
         });
     }
 }
@@ -127,11 +130,11 @@ fn ipv4_interfaces() -> io::Result<Vec<(Option<u32>, if_addrs::Ifv4Addr)>> {
 pub fn advertise(tcp_port: u16, receiver_available: bool) -> io::Result<()> {
     let peer_id = local_identity()?;
     let name = get_device_name();
-    let announcement = format!(
-        "{ANNOUNCEMENT_PREFIX}|{name}|{tcp_port}|{peer_id}|{}",
-        u8::from(receiver_available)
-    );
-    multicast::advertise(&announcement, &peer_id)
+    let fields = format!("{name}|{tcp_port}|{peer_id}|{}", u8::from(receiver_available));
+    let legacy = format!("{ANNOUNCEMENT_PREFIX}|{fields}");
+    let pairing = u8::from(env::var("ONYX_PAIRING_AVAILABLE").is_ok_and(|value| value == "1"));
+    let current = format!("{PAIRING_ANNOUNCEMENT_PREFIX}|{fields}|{pairing}");
+    multicast::advertise(&[&legacy, &current], &peer_id)
 }
 
 pub fn discover_devices() -> io::Result<Vec<DiscoveredDevice>> {
@@ -156,7 +159,7 @@ pub fn discover_devices() -> io::Result<Vec<DiscoveredDevice>> {
 
     let own_id = local_identity().ok();
     let deadline = Instant::now() + DISCOVERY_TIMEOUT;
-    let mut devices = HashMap::new();
+    let mut devices: HashMap<_, DiscoveredDevice> = HashMap::new();
     let mut buffer = [0; 65535];
     while Instant::now() < deadline {
         for (incoming, modern) in [
@@ -181,7 +184,8 @@ pub fn discover_devices() -> io::Result<Vec<DiscoveredDevice>> {
                 use std::collections::hash_map::Entry;
                 let has_room = devices.len() < MAX_DEVICES;
                 match devices.entry(key) {
-                    Entry::Occupied(mut entry) if modern => {
+                    Entry::Occupied(mut entry) if modern
+                        && (device.pairing_available.is_some() || entry.get().pairing_available.is_none()) => {
                         entry.insert(device);
                     }
                     Entry::Vacant(entry) if has_room => {
@@ -211,14 +215,11 @@ fn parse_response(data: &[u8], mut address: SocketAddr, modern: bool) -> Option<
     let response = std::str::from_utf8(data).ok()?;
 
     let mut parts = response.split('|');
-    let prefix = if modern {
-        ANNOUNCEMENT_PREFIX
-    } else {
-        RESPONSE_PREFIX
+    let extended = match (modern, parts.next()?) {
+        (true, PAIRING_ANNOUNCEMENT_PREFIX) => true,
+        (true, ANNOUNCEMENT_PREFIX) | (false, RESPONSE_PREFIX) => false,
+        _ => return None,
     };
-    if parts.next()? != prefix {
-        return None;
-    }
 
     let name = parts.next()?;
 
@@ -247,6 +248,15 @@ fn parse_response(data: &[u8], mut address: SocketAddr, modern: bool) -> Option<
     } else {
         true
     };
+    let pairing_available = if extended {
+        match parts.next()? {
+            "0" => Some(false),
+            "1" => Some(true),
+            _ => return None,
+        }
+    } else {
+        None
+    };
     if parts.next().is_some() || !valid_peer_id(peer_id) {
         return None;
     }
@@ -258,6 +268,7 @@ fn parse_response(data: &[u8], mut address: SocketAddr, modern: bool) -> Option<
         address,
         peer_id: peer_id.to_string(),
         receiver_available,
+        pairing_available,
     })
 }
 
@@ -319,5 +330,21 @@ mod tests {
             let announcement = format!("ONX5_DEVICE|Test|7878|{id}|{flag}");
             assert!(parse_response(announcement.as_bytes(), address, true).is_none());
         }
+    }
+
+    #[test]
+    fn pairing_capability_is_independent_of_the_receiver() {
+        let address = "192.168.1.15:7880".parse().unwrap();
+        let id = "a".repeat(64);
+        for (flag, expected) in [("0", false), ("1", true)] {
+            let announcement = format!("ONX6_DEVICE|Test|7878|{id}|0|{flag}");
+            let device = parse_response(announcement.as_bytes(), address, true).unwrap();
+            assert!(!device.receiver_available);
+            assert_eq!(device.pairing_available, Some(expected));
+        }
+        let legacy = format!("ONX5_DEVICE|Test|7878|{id}|0");
+        assert_eq!(parse_response(legacy.as_bytes(), address, true).unwrap().pairing_available, None);
+        let invalid = format!("ONX6_DEVICE|Test|7878|{id}|0|2");
+        assert!(parse_response(invalid.as_bytes(), address, true).is_none());
     }
 }

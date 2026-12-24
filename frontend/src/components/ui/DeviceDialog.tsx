@@ -110,6 +110,9 @@ export function DeviceDialog({ state, candidates, authenticated, onChoose, onClo
         {state.kind === "remove" && <p>Remove this device from the local trust list? Future transfers require pairing again.</p>}
         {state.kind === "details" && (
           <>
+            {identity.pairing_unconfirmed && <p className="field-note">
+              This device saved trust. Check pairing on the other device before retrying.
+            </p>}
             <p>Trusted on this device. {authenticated ? "TLS verified for current activity." : "Discovered addresses are unverified until a transfer authenticates over TLS."}</p>
             {candidates.length ? (
               <ul className="live-list">

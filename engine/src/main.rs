@@ -11,6 +11,7 @@ mod file_limits;
 mod session;
 mod resume_store;
 mod resume_transfer;
+mod pairing;
 
 use std::env;
 use std::io;
@@ -45,6 +46,12 @@ fn run() -> io::Result<()> {
     }
 
     let command = args[1].as_str();
+    if command == "pair-pake"
+        && args.len() == 3
+        && matches!(args[2].as_str(), "client" | "server")
+    {
+        return pairing::run(&args[2]);
+    }
     let managed = env::var("ONYX_MANAGED_ENGINE").is_ok_and(|value| value == "1");
     let (stop_sender, stop_requests) = mpsc::channel();
     if managed || command == "server" {

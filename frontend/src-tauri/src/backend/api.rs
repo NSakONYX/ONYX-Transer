@@ -219,6 +219,41 @@ impl BackendApi {
         self.request(Method::GET, "/api/peers", None).await
     }
 
+    pub async fn start_lan_pairing(&self, fingerprint: String, address: String) -> Result<(), ApiError> {
+        self.post(
+            "/api/pairing",
+            Some(json!({ "fingerprint": fingerprint, "address": address })),
+            "accepted",
+        )
+        .await
+    }
+
+    pub async fn pairing_action(&self, id: &str, action: String, code: Option<String>) -> Result<(), ApiError> {
+        validate_pairing_id(id)?;
+        self.post(
+            &format!("/api/pairing/{id}/action"),
+            Some(json!({ "action": action, "code": code })),
+            "submitted",
+        )
+        .await
+    }
+
+    pub async fn pairing_code(&self, id: &str) -> Result<String, ApiError> {
+        #[derive(Deserialize)]
+        struct PairingCode {
+            code: String,
+        }
+
+        validate_pairing_id(id)?;
+        let response: PairingCode = self
+            .request(Method::GET, &format!("/api/pairing/{id}/code"), None)
+            .await?;
+        if response.code.len() != 8 || !response.code.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(ApiError::INVALID_RESPONSE);
+        }
+        Ok(response.code)
+    }
+
     pub async fn history(&self, query: HistoryQuery) -> Result<History, ApiError> {
         self.send_request(self.route(Method::GET, "/api/history").query(&query))
             .await
@@ -349,6 +384,14 @@ fn validate_send_receipt(receipt: SendReceipt) -> Result<SendReceipt, ApiError> 
 
 fn valid_hex_id(value: &str, length: usize) -> bool {
     value.len() == length && value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn validate_pairing_id(id: &str) -> Result<(), ApiError> {
+    if valid_hex_id(id, 32) {
+        Ok(())
+    } else {
+        Err(ApiError::new("invalid_request", "Invalid pairing session ID."))
+    }
 }
 
 fn validate_partial_id(id: &str) -> Result<(), ApiError> {

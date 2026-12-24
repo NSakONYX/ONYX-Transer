@@ -159,6 +159,7 @@ pub async fn get_identity(backend: State<'_, Arc<Backend>>) -> Result<Peer, ApiE
     Ok(Peer {
         name: identity.name,
         fingerprint: identity.fingerprint,
+        pairing_unconfirmed: None,
     })
 }
 

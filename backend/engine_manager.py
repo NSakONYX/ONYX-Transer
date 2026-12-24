@@ -10,6 +10,7 @@ from uuid import uuid4
 from .config import DATA_DIRECTORY
 from .discovery import Discovery
 from .engine_bridge import EngineBridge
+from .pairing import Pairing
 from .transfer_manager import TransferManager
 
 logger = logging.getLogger(__name__)
@@ -36,6 +37,7 @@ class EngineManager:
 
         self.jobs = {}
         self.discovery = Discovery(self.bridge, self.security, self.notify)
+        self.pairing = Pairing(self)
         self.trust_revision = 0
         self.history_revision = 0
 
@@ -203,12 +205,14 @@ class EngineManager:
                     del self.sessions[key]
 
             self.processes.pop(job_id, None)
-            self.tasks.pop(job_id, None)
             self.prune_jobs()
 
             self.notify()
-            if job["kind"] in ("send", "server") and not self.closing:
-                await self.refresh_resume_entries()
+            try:
+                if job["kind"] in ("send", "server") and not self.closing:
+                    await self.refresh_resume_entries()
+            finally:
+                self.tasks.pop(job_id, None)
 
     async def handle_event(self, job_id, event):
         event_type = event.get("event")
@@ -402,6 +406,7 @@ class EngineManager:
                 merged = self.settings | settings
                 await asyncio.to_thread(self.database.update_settings, merged)
                 self.settings = merged
+                await self.pairing.configure()
                 self.notify()
                 return {
                     "settings": deepcopy(self.settings),
@@ -442,7 +447,7 @@ class EngineManager:
                 raise RuntimeError("The receiver has no pending settings to apply.")
 
             async def restart():
-                await self.stop_server()
+                await self._stop_server()
                 return await self._start_job("server", ["server"])
 
             return await self._finish_operation(restart())
@@ -457,7 +462,7 @@ class EngineManager:
             self.jobs[job_id]["kind"] == "server" and self.jobs[job_id]["ready"]
             for job_id in self.processes
         )
-        return self.settings["device_name"], receiver_available
+        return self.settings["device_name"], receiver_available, self.pairing.available
 
     async def send_files(self, address, files, peer_id):
         return await self.start_job(
@@ -574,6 +579,10 @@ class EngineManager:
             await asyncio.shield(task)
 
     async def stop_server(self):
+        async with self.lock:
+            await self._finish_operation(self._stop_server())
+
+    async def _stop_server(self):
         async with self.server_stop_lock:
             server_id = next(
                 (
@@ -607,8 +616,10 @@ class EngineManager:
             finally:
                 del self.server_stop_responses[request_id]
 
-    async def change_peer(self, operation, *args):
+    async def change_peer(self, operation, *args, fingerprint):
         async with self.lock:
+            if self.pairing.committing(fingerprint.lower()):
+                raise RuntimeError("Wait for the LAN pairing confirmation to finish.")
             if self.closing or any(
                 self.jobs[job_id]["kind"] in ("server", "send") for job_id in self.processes
             ):
@@ -632,6 +643,7 @@ class EngineManager:
         return {
             "jobs": deepcopy(list(self.jobs.values())),
             "devices": self.get_devices(),
+            "pairing": self.pairing.snapshot(),
             "trust_revision": self.trust_revision,
             "history_revision": self.history_revision,
             "transfers": self.transfer_manager.get_transfers(),
@@ -685,7 +697,7 @@ class EngineManager:
                     raise RuntimeError("Transfers are still in progress")
                 # The engine checks its own workers, including the interval before
                 # an incoming request or a transfer is visible in the API snapshot.
-                await self.stop_server()
+                await self._stop_server()
 
             self.closing = True
 
@@ -693,9 +705,15 @@ class EngineManager:
         async with self.lock:
             self.closing = True
             job_ids = list(self.processes)
+            finishing = [
+                task for job_id, task in self.tasks.items() if job_id not in self.processes
+            ]
 
         await asyncio.gather(
-            self.discovery.close(), *(self.stop_job(job_id) for job_id in job_ids)
+            self.discovery.close(),
+            self.pairing.close(),
+            *finishing,
+            *(self.stop_job(job_id) for job_id in job_ids),
         )
 
     async def cancel_session(self, session_key):

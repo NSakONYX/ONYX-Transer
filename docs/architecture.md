@@ -16,9 +16,13 @@ Development builds can use an absolute `ONYX_BACKEND_EXECUTABLE` for testing the
 
 ## LAN discovery
 
-The backend owns a separate Rust discovery process while automatic discovery is enabled. It announces the device name, public identity fingerprint and receiver availability on IPv4 multicast group `239.255.79.88:7880` every five seconds. Multicast traffic uses a one-hop TTL. The worker rechecks active IPv4 interfaces every five seconds and listens for immediate refresh queries. Manual refresh also probes the legacy UDP port 7879, which older applications listen on while their receiver is running.
+The backend owns a separate Rust discovery process while automatic discovery is enabled. It announces the device name, public identity fingerprint, file receiver availability and incoming pairing availability on IPv4 multicast group `239.255.79.88:7880` every five seconds. It sends both the capability-bearing `ONX6_DEVICE` format and the compatible `ONX5_DEVICE` format. Multicast traffic uses a one-hop TTL. The worker rechecks active IPv4 interfaces every five seconds and listens for immediate refresh queries. Manual refresh also probes the legacy UDP port 7879, which older applications listen on while their receiver is running.
 
-The backend publishes observations through the existing WebSocket snapshot. It retains up to 256 fingerprint and address combinations and expires each address 16 seconds after its most recent announcement. The source IP comes from the datagram and receiver availability is a claim in the announcement. The saved trust list and mutual TLS determine whether a transfer can proceed. Disabling automatic discovery or closing the backend closes its worker's ownership pipe.
+The backend publishes observations through the existing WebSocket snapshot. It retains up to 256 fingerprint and address combinations and expires each address 16 seconds after its most recent announcement. The source IP comes from the datagram and the advertised capabilities are claims. Disabling automatic discovery or closing the backend closes its worker's ownership pipe.
+
+## Interactive pairing
+
+The Python backend runs a dedicated pairing listener on TCP 7881 when incoming pairing is enabled. It is independent of the Rust file receiver on TCP 7878 and the loopback administrative API. The desktop uses its authenticated local IPC path for pairing actions and the incoming code. The receiver builds its trust configuration from the saved peer records for each new TLS connection. Existing TLS connections retain their established trust for the duration of the session. See the [LAN pairing protocol](pairing.md) for wire and storage details.
 
 ## History API and live state
 

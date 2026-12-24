@@ -30,7 +30,6 @@ class DeviceSecurity:
         self.ca_path = directory / "ca.pem"
 
         self.peers_directory = directory / "peers"
-        self.trust_path = directory / "trusted-ca.pem"
 
     @staticmethod
     def write_file(path, data):
@@ -39,6 +38,8 @@ class DeviceSecurity:
             with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as file:
                 temporary_path = file.name
                 file.write(data)
+                file.flush()
+                os.fsync(file.fileno())
 
             os.replace(temporary_path, path)
         finally:
@@ -56,6 +57,8 @@ class DeviceSecurity:
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
 
         self.peers_directory.mkdir(exist_ok=True, mode=0o700)
+        for path in self.peers_directory.glob("*.pairing"):
+            path.unlink()
 
         paths = (self.key_path, self.cert_path, self.ca_path)
 
@@ -175,7 +178,7 @@ class DeviceSecurity:
 
         return peers
 
-    def add_peer(self, name, expected_fingerprint, certificate_pem, ca_pem):
+    def validate_peer(self, name, expected_fingerprint, certificate_pem, ca_pem):
         try:
             certificate = self.load_certificate(certificate_pem)
 
@@ -269,7 +272,7 @@ class DeviceSecurity:
         if fingerprint == self.identity()["fingerprint"]:
             raise ValueError("Device is already the local identity")
 
-        peer = {
+        return {
             "name": name,
             "fingerprint": fingerprint,
             "certificate_pem": certificate.public_bytes(
@@ -278,6 +281,7 @@ class DeviceSecurity:
             "ca_pem": ca.public_bytes(serialization.Encoding.PEM).decode(),
         }
 
+    def new_peer_path(self, fingerprint):
         path = self.peers_directory / f"{fingerprint}.json"
 
         if path.exists():
@@ -285,9 +289,29 @@ class DeviceSecurity:
                 "Device is already paired. Remove trust before pairing again."
             )
 
-        self.write_file(path, json.dumps(peer, indent=2).encode())
+        return path
 
+    def add_peer(self, name, expected_fingerprint, certificate_pem, ca_pem):
+        peer = self.validate_peer(name, expected_fingerprint, certificate_pem, ca_pem)
+        path = self.new_peer_path(peer["fingerprint"])
+        self.write_file(path, json.dumps(peer, indent=2).encode())
         return peer
+
+    def stage_peer(self, peer, session_id):
+        self.new_peer_path(peer["fingerprint"])
+        path = self.peers_directory / f"{session_id}.pairing"
+        record = peer | {"pairing_unconfirmed": True}
+        self.write_file(path, json.dumps(record, indent=2).encode())
+        return path
+
+    def activate_peer(self, staged_path, fingerprint):
+        os.replace(staged_path, self.new_peer_path(fingerprint))
+
+    def confirm_peer(self, fingerprint):
+        peer = self.get_peer(fingerprint)
+        peer.pop("pairing_unconfirmed", None)
+        path = self.peers_directory / f"{fingerprint}.json"
+        self.write_file(path, json.dumps(peer, indent=2).encode())
 
     def get_peer(self, fingerprint):
         if not re.fullmatch(r"[a-f0-9]{64}", fingerprint):
@@ -322,15 +346,10 @@ class DeviceSecurity:
         }
 
     def server_environment(self):
-        identities = [self.identity(), *self.list_peers()]
-
-        certificate_bundle = "\n".join(identity["ca_pem"] for identity in identities)
-
-        fingerprints = ",".join(identity["fingerprint"] for identity in identities)
-
-        self.write_file(self.trust_path, certificate_bundle.encode())
-
-        return {"ONYX_TLS_CA": str(self.trust_path), "ONYX_ALLOWED_PEERS": fingerprints}
+        return {
+            "ONYX_TRUST_DIRECTORY": str(self.peers_directory),
+            "ONYX_LOCAL_CA": str(self.ca_path),
+        }
 
     def client_environment(self, fingerprint):
         peer = self.get_peer(fingerprint)

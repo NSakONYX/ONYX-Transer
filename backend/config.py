@@ -1,3 +1,4 @@
+import ipaddress
 import os
 import re
 import secrets
@@ -51,6 +52,18 @@ DEFAULT_DEVICE_NAME = (
 )
 
 MAX_OUTGOING_SESSIONS = 4
+
+LAN_NETWORKS = tuple(
+    ipaddress.IPv4Network(network)
+    for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "127.0.0.0/8")
+)
+
+
+def lan_ipv4(host):
+    ip = ipaddress.IPv4Address(host)
+    if not any(ip in network for network in LAN_NETWORKS):
+        raise ValueError("Address outside allowed local networks")
+    return str(ip)
 
 
 API_HOST = "127.0.0.1"

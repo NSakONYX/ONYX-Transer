@@ -470,3 +470,57 @@ td .empty-state { min-width: 320px; }
 }
 .device-dialog .field-note, .device-dialog .error-text { margin-top: 0; }
 .destination-address { margin-top: 6px; }
+
+.pairing-panel {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: grid;
+  gap: 8px;
+  max-height: 48vh;
+  overflow: auto;
+  margin-bottom: 16px;
+}
+.pairing-panel + .incoming-notices { position: static; }
+.pairing-card, .pairing-result {
+  min-width: 0;
+  padding: 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.pairing-card, .pairing-entry { display: grid; justify-items: start; gap: 8px; }
+.pairing-heading, .pairing-result {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.pairing-heading > svg, .pairing-result > svg { flex: 0 0 auto; color: var(--accent); }
+.pairing-heading h2 { font-size: 15px; }
+.pairing-countdown { margin-left: auto; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.pairing-card p { margin: 0; overflow-wrap: anywhere; }
+.pairing-entry, .pairing-code { width: min(100%, 340px); }
+.pairing-entry input, .pairing-code {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid var(--border-hover);
+  border-radius: var(--radius);
+}
+.pairing-entry input {
+  width: 100%;
+  padding: 8px 12px;
+  font: 600 21px/1.3 monospace;
+  text-align: center;
+}
+.pairing-code {
+  display: grid;
+  justify-items: center;
+  gap: 4px;
+  padding: 8px 12px;
+}
+.pairing-code span { color: var(--muted); }
+.pairing-code strong { font: 600 23px/1.3 monospace; }
+.pairing-result { font-size: 13px; overflow-wrap: anywhere; }
+.pairing-result .icon-button { margin-left: auto; }
+.pairing-result[data-success="true"] > svg { color: var(--pairing-success); }

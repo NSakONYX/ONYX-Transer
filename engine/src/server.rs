@@ -18,14 +18,14 @@ use crate::protocol::{
 use crate::session::{Session, Transport};
 use crate::resume_store::Store;
 use crate::resume_transfer::{self, NEGOTIATION_TIMEOUT};
-use crate::tls::ServerSecurity;
+use crate::tls::ReceiverSecurity;
 use crate::transfer::receive_file;
 
 const MAX_CONNECTIONS: usize = 4;
 pub const TCP_PORT: u16 = 7878;
 
 pub fn start_server(stop_requests: Receiver<String>) -> io::Result<()> {
-    let security = Arc::new(ServerSecurity::new()?);
+    let security = Arc::new(ReceiverSecurity::new()?);
 
     let listener = TcpListener::bind(
         ("0.0.0.0", TCP_PORT),
@@ -142,7 +142,7 @@ fn cleanup_workers(workers: &mut Vec<JoinHandle<()>>) {
 
 fn handle_client(
     socket: TcpStream,
-    security: &ServerSecurity,
+    security: &ReceiverSecurity,
 ) -> io::Result<()> {
     let timeout = Duration::from_secs(30);
     let socket = Transport::new(socket, timeout, timeout)?;

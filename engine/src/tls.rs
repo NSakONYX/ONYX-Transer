@@ -1,7 +1,8 @@
 use std::collections::HashSet;
 use std::env;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, BufReader};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use rustls::crypto::CryptoProvider;
@@ -82,6 +83,81 @@ fn load_roots() -> io::Result<RootCertStore> {
     Ok(roots)
 }
 
+#[derive(serde::Deserialize)]
+struct TrustedPeer {
+    fingerprint: String,
+    ca_pem: String,
+}
+
+pub enum ReceiverSecurity {
+    Static(ServerSecurity),
+    Live {
+        directory: PathBuf,
+        local_roots: RootCertStore,
+        local_id: String,
+    },
+}
+
+impl ReceiverSecurity {
+    pub fn new() -> io::Result<Self> {
+        let Some(directory) = env::var_os("ONYX_TRUST_DIRECTORY") else {
+            return Ok(Self::Static(ServerSecurity::new()?));
+        };
+        let mut local_roots = RootCertStore::empty();
+        for certificate in load_certificates("ONYX_LOCAL_CA")? {
+            local_roots.add(certificate).map_err(tls_error)?;
+        }
+        let security = Self::Live {
+            directory: PathBuf::from(directory),
+            local_roots,
+            local_id: config_value("ONYX_IDENTITY_ID")?,
+        };
+        // Validate the initial snapshot before accepting any connection.
+        security.live_snapshot()?;
+        Ok(security)
+    }
+
+    fn live_snapshot(&self) -> io::Result<ServerSecurity> {
+        let Self::Live {
+            directory,
+            local_roots,
+            local_id,
+        } = self else {
+            return Err(io::Error::other("Live trust store unavailable"));
+        };
+        let mut roots = local_roots.clone();
+        let mut allowed_peers = HashSet::from([local_id.clone()]);
+        for entry in fs::read_dir(directory)? {
+            let path = entry?.path();
+            if path.extension().is_none_or(|extension| extension != "json") {
+                continue;
+            }
+            let file = match File::open(&path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            let peer: TrustedPeer =
+                serde_json::from_reader(BufReader::new(file)).map_err(tls_error)?;
+            if path.file_stem().and_then(|stem| stem.to_str()) != Some(peer.fingerprint.as_str()) {
+                return Err(io::Error::other("Invalid trusted peer record"));
+            }
+            for certificate in rustls_pemfile::certs(&mut peer.ca_pem.as_bytes()) {
+                roots.add(certificate?).map_err(tls_error)?;
+            }
+            allowed_peers.insert(peer.fingerprint);
+        }
+        ServerSecurity::with_trust(roots, allowed_peers)
+    }
+
+    pub fn accept(&self, socket: Transport) -> io::Result<(ServerTls, String)> {
+        match self {
+            Self::Static(security) => security.accept(socket),
+            Self::Live { .. } => self.live_snapshot()?.accept(socket),
+        }
+    }
+}
+
 fn peer_fingerprint(
     certificates: Option<&[CertificateDer<'_>]>,
 ) -> io::Result<String> {
@@ -106,8 +182,14 @@ pub struct ServerSecurity {
 
 impl ServerSecurity {
     pub fn new() -> io::Result<Self> {
-        let roots = load_roots()?;
+        let allowed_peers = config_value("ONYX_ALLOWED_PEERS")?
+            .split(',')
+            .map(String::from)
+            .collect();
+        Self::with_trust(load_roots()?, allowed_peers)
+    }
 
+    fn with_trust(roots: RootCertStore, allowed_peers: HashSet<String>) -> io::Result<Self> {
         let provider = tls_provider();
         let verifier = WebPkiClientVerifier::builder_with_provider(
             Arc::new(roots),
@@ -126,11 +208,6 @@ impl ServerSecurity {
             )
             .map_err(tls_error)?;
         config.alpn_protocols = vec![RECEIPT_ALPN.to_vec()];
-
-        let allowed_peers = config_value("ONYX_ALLOWED_PEERS")?
-            .split(',')
-            .map(String::from)
-            .collect();
 
         Ok(Self {
             config: Arc::new(config),

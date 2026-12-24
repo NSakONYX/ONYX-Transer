@@ -22,6 +22,13 @@ class Discovery:
 
     def observe(self, event):
         key = (event["peer_id"], event["address"])
+        pairing = event.get("pairing_available")
+        previous = self.addresses.get(key)
+        if (
+            pairing is None and previous is not None and previous[0] > time.monotonic()
+            and previous[1]["pairing_available"] is not None
+        ):
+            return
         self.addresses.pop(key, None)
         self.addresses[key] = (
             time.monotonic() + DEVICE_EXPIRATION,
@@ -30,6 +37,7 @@ class Discovery:
                 "address": event["address"],
                 "peer_id": event["peer_id"],
                 "receiver_available": event.get("receiver_available", True),
+                "pairing_available": pairing,
                 "last_seen": datetime.now(UTC).isoformat(),
             },
         )
@@ -84,14 +92,17 @@ class Discovery:
                     retry_at = now + RETRY_INTERVAL
 
                 if desired is not None and worker is None and now >= retry_at:
-                    name, receiver_available = desired
+                    name, receiver_available, pairing_available = desired
                     try:
                         if peer_id is None:
                             identity = await asyncio.to_thread(self.security.identity)
                             peer_id = identity["fingerprint"]
                         worker = await self.bridge.start(
                             ["advertise", "1" if receiver_available else "0"],
-                            {"ONYX_DEVICE_NAME": name, "ONYX_IDENTITY_ID": peer_id},
+                            {
+                                "ONYX_DEVICE_NAME": name, "ONYX_IDENTITY_ID": peer_id,
+                                "ONYX_PAIRING_AVAILABLE": "1" if pairing_available else "0",
+                            },
                         )
                     except (OSError, ValueError) as error:
                         logger.warning("Unable to start automatic discovery: %s", error)

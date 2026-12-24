@@ -31,7 +31,7 @@ ONYX Transfer is in development. [GitHub Releases](https://github.com/NSakONYX/O
 
 ## Features
 
-- Discover devices on the LAN and pair them by comparing certificate fingerprints.
+- Discover devices on the LAN and pair them with a one-time eight-digit code.
 - Send one or more files through the native file picker or drag and drop. The receiver approves incoming requests.
 - Run multiple outgoing sessions, cancel transfers, and resume eligible partial transfers after an interruption.
 - Search and filter local history by direction and status. Inspect timestamps, errors, and SHA-256 checksums where available.
@@ -114,7 +114,7 @@ Tauri supervises the backend process. FastAPI coordinates transfers and manages 
 
 ## Security
 
-- **Peer identity and TLS.** Both sides pair using an exported public identity and a SHA-256 certificate fingerprint checked through a separate trusted channel. The transfer engine uses TLS and validates the paired peer's certificate.
+- **Peer identity and TLS.** Interactive pairing verifies a one-time code and both device certificates with OPAQUE. Manual pairing uses exchanged public identities and independently verified SHA-256 fingerprints. The transfer engine uses mutual TLS with the saved certificates. [LAN pairing protocol](docs/pairing.md).
 - **Transfer integrity.** SHA-256 checksums verify received file contents. Resume also checks the retained data before continuing a partial transfer.
 - **Discovery and local API.** UDP discovery announcements report addresses and require separate identity verification. The desktop backend listens on loopback, and Tauri supplies a per-session token for local REST and WebSocket requests.
 

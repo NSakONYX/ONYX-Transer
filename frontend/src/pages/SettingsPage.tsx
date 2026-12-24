@@ -23,7 +23,8 @@ function toDraft(settings: Settings): Draft {
 
 function settingsKey(settings: Settings | undefined): string {
   return settings ? JSON.stringify([
-    settings.device_name, settings.receive_directory, settings.max_outgoing_sessions, settings.automatic_discovery,
+    settings.device_name, settings.receive_directory, settings.max_outgoing_sessions,
+    settings.automatic_discovery, settings.incoming_pairing,
   ]) : "";
 }
 
@@ -51,7 +52,8 @@ export function SettingsPage() {
     values.device_name !== baseline.device_name ||
     values.receive_directory !== baseline.receive_directory ||
     values.max_outgoing_sessions !== baseline.max_outgoing_sessions ||
-    values.automatic_discovery !== baseline.automatic_discovery
+    values.automatic_discovery !== baseline.automatic_discovery ||
+    values.incoming_pairing !== baseline.incoming_pairing
   );
   const online = view.status === "connected" && !!settings;
 
@@ -138,6 +140,13 @@ export function SettingsPage() {
               checked={values?.automatic_discovery ?? false} disabled={!online || pending !== null}
               onChange={(event) => edit({ automatic_discovery: event.currentTarget.checked })} />
           </div>
+          <div className="settings-row">
+            <label htmlFor="incoming-pairing">Allow incoming LAN pairing requests</label>
+            <input id="incoming-pairing" className="settings-checkbox" type="checkbox"
+              checked={values?.incoming_pairing ?? false} disabled={!online || pending !== null}
+              onChange={(event) => edit({ incoming_pairing: event.currentTarget.checked })} />
+          </div>
+          {snapshot?.pairing.listener_error && <p className="error-text" role="status">{snapshot.pairing.listener_error}</p>}
         </section>
         <section className="page-section separated" aria-labelledby="transfer-settings-heading">
           <div className="section-heading"><h2 id="transfer-settings-heading">Transfers</h2></div>

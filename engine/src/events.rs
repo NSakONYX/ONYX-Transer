@@ -75,6 +75,8 @@ pub enum Event<'a> {
         address: &'a str,
         peer_id: &'a str,
         receiver_available: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pairing_available: Option<bool>,
     },
 
     DiscoveryCompleted {
