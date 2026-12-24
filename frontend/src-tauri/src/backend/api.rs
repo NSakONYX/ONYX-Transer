@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use super::model::{
-    History, HistoryQuery, Peer, PublicIdentity, SendReceipt, SendRequest, Settings,
+    CancelReceipt, History, HistoryQuery, Peer, PublicIdentity, SendReceipt, SendRequest, Settings,
     SettingsResult, Snapshot,
 };
 
@@ -298,7 +298,7 @@ impl BackendApi {
     }
 
     pub async fn decide(&self, id: &str, accept: bool) -> Result<(), ApiError> {
-        if !valid_request_id(id) {
+        if !valid_scoped_id(id) {
             return Err(ApiError::new(
                 "invalid_request",
                 "Invalid incoming request ID.",
@@ -310,6 +310,14 @@ impl BackendApi {
             "submitted",
         )
         .await
+    }
+
+    pub async fn cancel_session(&self, id: &str) -> Result<CancelReceipt, ApiError> {
+        if !valid_scoped_id(id) {
+            return Err(ApiError::new("invalid_request", "Invalid transfer session ID."));
+        }
+        self.request(Method::POST, &format!("/api/sessions/{id}/cancel"), None)
+            .await
     }
 
     pub async fn shutdown(&self, force: bool) -> Result<(), ApiError> {
@@ -329,7 +337,7 @@ pub fn valid_fingerprint(value: &str) -> bool {
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn valid_request_id(id: &str) -> bool {
+fn valid_scoped_id(id: &str) -> bool {
     id.split_once(':').is_some_and(|(job, request)| {
         job.len() == 32
             && job
@@ -352,9 +360,9 @@ mod tests {
     #[test]
     fn path_accepts_only_existing_id_format() {
         let job = "a".repeat(32);
-        assert!(valid_request_id(&format!("{job}:42")));
+        assert!(valid_scoped_id(&format!("{job}:42")));
         for suffix in ["2/other", "2?test", "1%2F", "", "+2", "0"] {
-            assert!(!valid_request_id(&format!("{job}:{suffix}")));
+            assert!(!valid_scoped_id(&format!("{job}:{suffix}")));
         }
     }
 

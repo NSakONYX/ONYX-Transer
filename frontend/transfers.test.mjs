@@ -58,6 +58,7 @@ test("100 percent remains active until the terminal backend event", () => {
   assert.equal(transferStatus({ ...transfer, status: "completed" }), "Completed");
   assert.equal(transferStatus({ ...transfer, status: "failed", error: "Transfer rejected by receiver" }), "Rejected by receiver");
   assert.equal(transferStatus({ ...transfer, status: "interrupted" }), "Interrupted");
+  assert.equal(transferStatus({ ...transfer, status: "cancelled" }), "Cancelled");
 });
 
 

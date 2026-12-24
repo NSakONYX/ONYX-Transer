@@ -29,6 +29,8 @@ pub struct Snapshot {
     #[serde(default)]
     pub history_revision: u64,
     pub transfers: Vec<Transfer>,
+    #[serde(default)]
+    pub sessions: Vec<TransferSession>,
     pub settings: Settings,
     pub server_restart_required: bool,
     pub pending_requests: Vec<IncomingRequest>,
@@ -65,6 +67,7 @@ pub enum JobStatus {
     Stopped,
     Completed,
     Failed,
+    Cancelled,
 }
 
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
@@ -99,6 +102,7 @@ pub struct PublicIdentity {
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
 pub struct Transfer {
     pub id: String,
+    pub session_id: Option<String>,
     pub filename: String,
     pub direction: Direction,
     pub peer: String,
@@ -130,11 +134,35 @@ pub enum TransferStatus {
     Completed,
     Failed,
     Interrupted,
+    Cancelled,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub struct TransferSession {
+    pub id: String,
+    pub job_id: String,
+    pub direction: Direction,
+    pub file_count: u16,
+    pub peer: String,
+    pub cancel_requested: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct CancelReceipt {
+    pub status: CancelStatus,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CancelStatus {
+    Submitted,
+    Cancelled,
 }
 
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
 pub struct IncomingRequest {
     pub id: String,
+    pub session_id: Option<String>,
     pub peer_id: String,
     pub filename: String,
     pub total_bytes: u64,
@@ -155,6 +183,7 @@ pub enum RequestOutcome {
     Rejected,
     Expired,
     Interrupted,
+    Cancelled,
 }
 
 #[derive(Deserialize, Serialize)]

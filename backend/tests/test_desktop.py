@@ -442,7 +442,7 @@ class ManagedBackendTests(unittest.TestCase):
                     )
                 wait_for(
                     lambda: any(
-                        item["filename"] == "part.bin" and item["status"] == "failed"
+                        item["filename"] == "part.bin" and item["status"] == "interrupted"
                         for item in receiver("transfers")[1]
                     )
                 )

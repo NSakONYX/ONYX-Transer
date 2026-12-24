@@ -4,6 +4,7 @@ import { useBackend } from "../../context/BackendProvider";
 import { backendApi, describeError } from "../../services/backend";
 import { formatBytes } from "../../services/format";
 import type { IncomingRequest, RequestResult } from "../../types/backend";
+import { SessionCancel } from "./SessionCancel";
 
 type Decision = { state: "sending" | "submitted" | "closed" | "failed"; error?: string };
 const emptyRequests: IncomingRequest[] = [];
@@ -11,12 +12,14 @@ const outcomes: Record<RequestResult["decision"], string> = {
   rejected: "declined",
   expired: "expired",
   interrupted: "interrupted",
+  cancelled: "cancelled",
 };
 
 export function IncomingTransfers() {
   const { view, peers } = useBackend();
   const requests = view.snapshot?.pending_requests ?? emptyRequests;
   const results = view.snapshot?.request_results ?? [];
+  const sessions = new Map(view.snapshot?.sessions.map((session) => [session.id, session]));
   const [decisions, setDecisions] = useState<Record<string, Decision>>({});
   const [dismissed, setDismissed] = useState<string[]>([]);
   const locked = useRef(new Set<string>());
@@ -64,6 +67,9 @@ export function IncomingTransfers() {
           const sender = peers?.data?.find((peer) => peer.fingerprint === request.peer_id);
           const submitted = request.status === "responded" || decision?.state === "submitted";
           const identity = request.peer_id.slice(0, 12);
+          const session = request.session_id ? sessions.get(request.session_id) : undefined;
+          const unavailable = view.status !== "connected" || session?.cancel_requested
+            || decision?.state === "sending" || decision?.state === "closed";
           return (
             <li className="live-row" key={request.id}>
               <div className="file-details">
@@ -72,16 +78,17 @@ export function IncomingTransfers() {
                 {request.receive_directory && <span title={request.receive_directory}>Save to {request.receive_directory}</span>}
                 {decision?.error && <span className="error-text" role="alert">{decision.error}</span>}
               </div>
-              {submitted ? <span className="field-note">Decision submitted</span> : (
-                <div className="button-group">
+              <div className="button-group">
+                {submitted ? <span className="field-note">Decision submitted</span> : <>
                   <button className="button" type="button" aria-label={`Decline ${request.filename}`}
-                    disabled={view.status !== "connected" || decision?.state === "sending" || decision?.state === "closed"}
+                    disabled={unavailable}
                     onClick={() => void decide(request.id, false)}>Decline</button>
                   <button className="button primary-button" type="button" aria-label={`Accept ${request.filename}`}
-                    disabled={view.status !== "connected" || decision?.state === "sending" || decision?.state === "closed"}
+                    disabled={unavailable}
                     onClick={() => void decide(request.id, true)}>Accept</button>
-                </div>
-              )}
+                </>}
+                {session && <SessionCancel session={session} online={view.status === "connected"} />}
+              </div>
             </li>
           );
         })}

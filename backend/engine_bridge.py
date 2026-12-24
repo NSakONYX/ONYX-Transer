@@ -61,6 +61,12 @@ class EngineBridge:
         )
 
     @staticmethod
+    async def cancel_session(process, session_id):
+        await EngineBridge.send_command(
+            process, {"command": "cancel_session", "session_id": session_id}
+        )
+
+    @staticmethod
     async def send_command(process, command):
         if process.stdin is None or process.stdin.is_closing():
             raise OSError("Engine stdin unavailable")

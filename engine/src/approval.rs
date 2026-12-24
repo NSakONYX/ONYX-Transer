@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io::{self, BufRead};
+use std::io::{self, BufRead, Read};
 use std::sync::{
     Mutex,
     OnceLock,
@@ -7,11 +7,13 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
 use crate::events::{Event, emit};
+use crate::session::{self, Session};
+use crate::tls::ServerTls;
 
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -32,14 +34,15 @@ struct ApprovalCommand {
 
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
-enum ServerCommand {
+enum ControlCommand {
     Stop { request_id: String },
+    CancelSession { session_id: u64 },
 }
 
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Command {
-    Server(ServerCommand),
+    Control(ControlCommand),
     Approval(ApprovalCommand),
 }
 
@@ -51,8 +54,11 @@ pub fn start_reader(stop_sender: Sender<String>, managed: bool) -> io::Result<()
 
             for line in stdin.lock().lines().map_while(Result::ok) {
                 match serde_json::from_str::<Command>(&line) {
-                    Ok(Command::Server(ServerCommand::Stop { request_id })) => {
+                    Ok(Command::Control(ControlCommand::Stop { request_id })) => {
                         let _ = stop_sender.send(request_id);
+                    }
+                    Ok(Command::Control(ControlCommand::CancelSession { session_id })) => {
+                        session::cancel(session_id);
                     }
                     Ok(Command::Approval(command)) => {
                         let Ok(requests) = pending().lock() else {
@@ -75,10 +81,13 @@ pub fn start_reader(stop_sender: Sender<String>, managed: bool) -> io::Result<()
 }
 
 pub fn request(
+    session: &Session,
+    stream: &mut ServerTls,
     peer_id: &str,
     filename: &str,
     filesize: u64,
 ) -> io::Result<()> {
+    session.check()?;
     let request_id = NEXT_REQUEST_ID.fetch_add(
         1,
         Ordering::Relaxed,
@@ -93,23 +102,58 @@ pub fn request(
 
     emit(Event::IncomingRequest {
         request_id,
+        session_id: session.id,
         peer_id,
         filename,
         total_bytes: filesize,
     });
 
-    let decision = receiver.recv_timeout(
-        Duration::from_secs(60),
-    );
+    let read_timeout = stream.sock.replace_read_timeout(Duration::from_millis(100));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let decision = (|| -> io::Result<Option<bool>> {
+        while Instant::now() < deadline {
+            session.check()?;
+            if let Ok(accepted) = receiver.try_recv() {
+                return Ok(Some(accepted));
+            }
+            // The sender waits for Ready and cannot send file data yet. A TLS
+            // read detects EOF, close_notify and reset without consuming valid
+            // transfer data or changing the wire protocol.
+            match stream.read(&mut [0_u8; 1]) {
+                Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Data received before transfer approval",
+                    ));
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(None)
+    })();
 
     if let Ok(mut requests) = pending().lock() {
         requests.remove(&request_id);
     }
 
-    let status = match decision {
-        Ok(true) => "accepted",
-        Ok(false) => "rejected",
-        Err(_) => "expired",
+    stream.sock.replace_read_timeout(read_timeout);
+    let decision = decision.and_then(|choice| {
+        session.check()?;
+        Ok(choice)
+    });
+    let cancelled = !matches!(decision, Ok(Some(true))) && session.finish();
+    let status = match &decision {
+        _ if cancelled => "cancelled",
+        Ok(Some(true)) => "accepted",
+        Ok(Some(false)) => "rejected",
+        Ok(None) => "expired",
+        Err(_) => "interrupted",
     };
 
     emit(Event::RequestClosed {
@@ -117,7 +161,7 @@ pub fn request(
         decision: status,
     });
 
-    if !matches!(decision, Ok(true)) {
+    if decision? != Some(true) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "Incoming transfer not approved",

@@ -198,6 +198,38 @@ class StateRetentionTests(unittest.IsolatedAsyncioTestCase):
         }
         self.manager.processes[job_id] = process or object()
 
+    async def test_cancel_submits_once_and_waits_for_session_completion(self):
+        manager = self.manager
+        self.track("send")
+        manager.bridge.cancel_session = AsyncMock()
+        await manager.handle_event("send", {
+            "event": "session_started", "session_id": 1, "direction": "send",
+            "file_count": 1, "peer": "127.0.0.1:7878",
+        })
+        started = event("transfer_awaiting_receiver", 2)
+        started["transfer"]["session_id"] = 1
+        await manager.handle_event("send", started)
+
+        self.assertEqual(await asyncio.gather(
+            manager.cancel_session("send:1"), manager.cancel_session("send:1"),
+        ), ["submitted", "submitted"])
+        manager.bridge.cancel_session.assert_awaited_once_with(manager.processes["send"], 1)
+        self.assertTrue(manager.snapshot()["sessions"][0]["cancel_requested"])
+
+        await manager.handle_event("send", {
+            "event": "transfer_cancelled", "transfer": started["transfer"],
+        })
+        self.assertEqual(manager.snapshot()["transfers"][0]["status"], "active")
+        self.assertEqual(self.database.get_history(status="cancelled")["total"], 0)
+
+        await manager.handle_event("send", {
+            "event": "session_finished", "session_id": 1, "cancelled": True,
+        })
+        self.assertEqual(await manager.cancel_session("send:1"), "cancelled")
+        self.assertEqual(manager.snapshot()["transfers"][0]["status"], "cancelled")
+        self.assertEqual(manager.snapshot()["history_revision"], 1)
+        self.assertEqual(self.database.get_history(status="cancelled")["total"], 1)
+
     async def test_pruning_preserves_active_requests_and_durable_history(self):
         manager = self.manager
         self.track("active")

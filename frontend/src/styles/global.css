@@ -335,6 +335,9 @@ td .empty-state { min-height: 120px; background: transparent; border: 0; }
 .button-group { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
 .transfer-row { align-items: stretch; flex-direction: column; gap: 5px; }
 .transfer-row .field-note { margin: 0; }
+.session-cancel { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; }
+.incoming-notices .session-cancel { flex-basis: 100%; }
+.session-cancel .error-text { flex-basis: 100%; text-align: right; }
 .transfer-heading { display: flex; justify-content: space-between; gap: 8px; }
 .transfer-heading strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .transfer-heading span { flex-shrink: 0; color: var(--muted); font-size: 12px; }

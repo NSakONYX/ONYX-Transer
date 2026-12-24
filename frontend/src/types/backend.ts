@@ -3,7 +3,7 @@ export type BackendStatus = "starting" | "connected" | "reconnecting" | "disconn
 export interface Job {
   id: string;
   kind: "server" | "send" | "discover";
-  status: "starting" | "running" | "stopping" | "stopped" | "completed" | "failed";
+  status: "starting" | "running" | "stopping" | "stopped" | "completed" | "failed" | "cancelled";
   ready: boolean;
   filename: string | null;
   address: string | null;
@@ -40,6 +40,7 @@ export interface Settings {
 
 export interface Transfer {
   id: string;
+  session_id: string | null;
   filename: string;
   direction: "send" | "receive";
   peer: string;
@@ -49,15 +50,29 @@ export interface Transfer {
   percentage: number;
   speed_bps: number;
   eta_seconds: number | null;
-  status: "active" | "completed" | "failed" | "interrupted";
+  status: "active" | "completed" | "failed" | "interrupted" | "cancelled";
   started_at: string;
   finished_at: string | null;
   error: string | null;
   awaiting_receiver: boolean;
 }
 
+export interface TransferSession {
+  id: string;
+  job_id: string;
+  direction: Transfer["direction"];
+  file_count: number;
+  peer: string;
+  cancel_requested: boolean;
+}
+
+export interface CancelReceipt {
+  status: "submitted" | "cancelled";
+}
+
 export interface IncomingRequest {
   id: string;
+  session_id: string | null;
   peer_id: string;
   filename: string;
   total_bytes: number;
@@ -68,7 +83,7 @@ export interface IncomingRequest {
 export interface RequestResult {
   id: string;
   filename: string;
-  decision: "rejected" | "expired" | "interrupted";
+  decision: "rejected" | "expired" | "interrupted" | "cancelled";
 }
 
 export interface SelectedFile {
@@ -96,6 +111,7 @@ export interface Snapshot {
   trust_revision: number;
   history_revision: number;
   transfers: Transfer[];
+  sessions: TransferSession[];
   settings: Settings;
   server_restart_required: boolean;
   pending_requests: IncomingRequest[];

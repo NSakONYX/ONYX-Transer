@@ -6,7 +6,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::discovery::start_discovery_responder;
-use crate::events::{Event, emit};
+use crate::events::{Direction, Event, emit};
 
 use crate::protocol::{
     TransferStatus,
@@ -14,6 +14,7 @@ use crate::protocol::{
     send_status,
 };
 
+use crate::session::{Session, Transport};
 use crate::tls::ServerSecurity;
 use crate::transfer::receive_file;
 
@@ -139,15 +140,8 @@ fn handle_client(
     socket: TcpStream,
     security: &ServerSecurity,
 ) -> io::Result<()> {
-    socket.set_nonblocking(false)?;
-    socket.set_read_timeout(
-        Some(Duration::from_secs(30)),
-    )?;
-
-    socket.set_write_timeout(
-        Some(Duration::from_secs(30)),
-    )?;
-
+    let timeout = Duration::from_secs(30);
+    let socket = Transport::new(socket, timeout, timeout)?;
     let (mut stream, peer_id) =
         security.accept(socket)?;
 
@@ -174,26 +168,24 @@ fn handle_client(
         }
     };
 
-    send_status(
-        &mut stream,
-        TransferStatus::Ready,
-    )?;
+    let peer = stream.sock.peer_addr()?.to_string();
+    let session = Session::register(&mut stream.sock)?;
+    session.execute(Direction::Receive, file_count, &peer, move |session| {
+        send_status(&mut stream, TransferStatus::Ready)?;
 
-    for index in 0..file_count {
-        eprintln!(
-            "Receiving file {}/{}",
-            index + 1,
-            file_count
-        );
+        for index in 0..file_count {
+            eprintln!("Receiving file {}/{}", index + 1, file_count);
 
-        let path = receive_file(
-            &mut stream,
-            &receive_directory,
-            &peer_id,
-        )?;
+            let path = receive_file(
+                &mut stream,
+                &receive_directory,
+                &peer_id,
+                session,
+                index + 1 == file_count,
+            )?;
+            eprintln!("Saved to: {}", path.display());
+        }
 
-        eprintln!("Saved to: {}", path.display());
-    }
-
-    Ok(())
+        Ok(())
+    })
 }

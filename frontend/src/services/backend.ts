@@ -1,10 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { BackendView, History, HistoryQuery, IdentityPreview, Peer, SelectedFile, SendReceipt, SendRequest, Settings, SettingsResult } from "../types/backend";
+import type { BackendView, CancelReceipt, History, HistoryQuery, IdentityPreview, Peer, SelectedFile, SendReceipt, SendRequest, Settings, SettingsResult } from "../types/backend";
 
 export const backendApi = {
   inspectFiles: (paths: string[]) => invoke<SelectedFile[]>("inspect_files", { paths }),
   send: (request: SendRequest) => invoke<SendReceipt>("send_files", { request }),
+  cancelSession: (id: string) => invoke<CancelReceipt>("cancel_session", { id }),
   getView: () => invoke<BackendView>("get_backend"),
   listen: (onView: (view: BackendView) => void) =>
     listen<BackendView>("backend-state", ({ payload }) => onView(payload)),

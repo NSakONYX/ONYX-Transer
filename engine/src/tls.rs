@@ -2,7 +2,6 @@ use std::collections::HashSet;
 use std::env;
 use std::fs::File;
 use std::io::{self, BufReader};
-use std::net::TcpStream;
 use std::sync::Arc;
 
 use rustls::crypto::CryptoProvider;
@@ -25,8 +24,10 @@ use rustls::{
 
 use sha2::{Digest, Sha256};
 
-pub type ClientTls = StreamOwned<ClientConnection, TcpStream>;
-pub type ServerTls = StreamOwned<ServerConnection, TcpStream>;
+use crate::session::Transport;
+
+pub type ClientTls = StreamOwned<ClientConnection, Transport>;
+pub type ServerTls = StreamOwned<ServerConnection, Transport>;
 
 const TLS_NAME: &str = "onyx.invalid";
 
@@ -136,7 +137,7 @@ impl ServerSecurity {
 
     pub fn accept(
         &self,
-        socket: TcpStream,
+        socket: Transport,
     ) -> io::Result<(ServerTls, String)> {
         let connection = ServerConnection::new(
             Arc::clone(&self.config),
@@ -167,7 +168,7 @@ impl ServerSecurity {
     }
 }
 
-pub fn connect(socket: TcpStream) -> io::Result<ClientTls> {
+pub fn connect(socket: Transport) -> io::Result<ClientTls> {
     let config = ClientConfig::builder_with_provider(tls_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(tls_error)?

@@ -6,7 +6,8 @@ use crate::backend::{
     Backend,
     api::ApiError,
     model::{
-        History, HistoryQuery, Peer, SendReceipt, SendRequest, Settings, SettingsResult, View,
+        CancelReceipt, History, HistoryQuery, Peer, SendReceipt, SendRequest, Settings,
+        SettingsResult, View,
     },
 };
 
@@ -90,4 +91,12 @@ pub async fn send_files(
     request: SendRequest,
 ) -> Result<SendReceipt, ApiError> {
     backend.api()?.send(request).await
+}
+
+#[tauri::command]
+pub async fn cancel_session(
+    backend: State<'_, Arc<Backend>>,
+    id: String,
+) -> Result<CancelReceipt, ApiError> {
+    backend.api()?.cancel_session(&id).await
 }

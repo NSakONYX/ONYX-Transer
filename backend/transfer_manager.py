@@ -18,6 +18,8 @@ class TransferManager:
             "transfer_progress",
             "transfer_completed",
             "transfer_failed",
+            "transfer_interrupted",
+            "transfer_cancelled",
         ):
             return None
 
@@ -30,6 +32,9 @@ class TransferManager:
                 "id": transfer_id,
                 "job_id": job_id,
                 "engine_id": info["id"],
+                "session_id": (
+                    f"{job_id}:{info['session_id']}" if "session_id" in info else None
+                ),
                 "filename": info["filename"],
                 "direction": info["direction"],
                 "peer": info["peer"],
@@ -76,10 +81,10 @@ class TransferManager:
 
                 transfer["finished_at"] = datetime.now(UTC).isoformat()
 
-            case "transfer_failed":
+            case "transfer_failed" | "transfer_interrupted" | "transfer_cancelled":
                 transfer["awaiting_receiver"] = False
-                transfer["status"] = "failed"
-                transfer["error"] = event["message"]
+                transfer["status"] = event_type.removeprefix("transfer_")
+                transfer["error"] = event.get("message")
 
                 transfer["finished_at"] = datetime.now(UTC).isoformat()
 

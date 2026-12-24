@@ -75,6 +75,7 @@ export function transferStatus(transfer: Transfer) {
     case "active": return transfer.awaiting_receiver ? "Waiting for receiver" : "Transferring";
     case "completed": return "Completed";
     case "interrupted": return "Interrupted";
+    case "cancelled": return "Cancelled";
     case "failed": return transfer.error === "Transfer rejected by receiver" ? "Rejected by receiver" : "Failed";
   }
 }

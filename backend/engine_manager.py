@@ -23,6 +23,8 @@ class EngineManager:
 
         self.pending_requests = {}
         self.request_results = deque(maxlen=8)
+        self.sessions = {}
+        self.cancelled_sessions = deque(maxlen=64)
 
         self.bridge = EngineBridge()
         self.transfer_manager = TransferManager()
@@ -153,6 +155,9 @@ class EngineManager:
             if job["stop_requested"]:
                 job["status"] = "stopped"
 
+            elif job.get("cancelled"):
+                job["status"] = "cancelled"
+
             elif exit_code != 0 or job["error"]:
                 job["status"] = "failed"
 
@@ -179,6 +184,10 @@ class EngineManager:
 
             for key in expired_requests:
                 self.close_request(key, "interrupted")
+
+            for key, session in list(self.sessions.items()):
+                if session["job_id"] == job_id:
+                    del self.sessions[key]
 
             self.processes.pop(job_id, None)
             self.tasks.pop(job_id, None)
@@ -223,6 +232,51 @@ class EngineManager:
                 if len(self.devices) > MAX_DISCOVERY_ADDRESSES:
                     self.devices.pop(next(iter(self.devices)))
 
+            case "session_started":
+                engine_id = event["session_id"]
+                session_key = f"{job_id}:{engine_id}"
+                self.sessions[session_key] = {
+                    "id": session_key,
+                    "job_id": job_id,
+                    "engine_id": engine_id,
+                    "direction": event["direction"],
+                    "file_count": event["file_count"],
+                    "peer": event["peer"],
+                    "cancel_requested": False,
+                }
+
+            case "transfer_cancelled":
+                session_key = f"{job_id}:{event['transfer']['session_id']}"
+                session = self.sessions.get(session_key)
+                if session is not None:
+                    session["cancelled_transfer"] = event["transfer"]
+                return
+
+            case "session_finished":
+                engine_id = event["session_id"]
+                session_key = f"{job_id}:{engine_id}"
+                session = self.sessions.pop(session_key, None)
+                if session is not None and event["cancelled"]:
+                    self.cancelled_sessions.append(session_key)
+                    if job["kind"] == "send":
+                        job["cancelled"] = True
+                    info = session.get("cancelled_transfer")
+                    if info is None:
+                        # The session ended outside a file, for example between
+                        # two verified files. Give it its own history entry.
+                        direction = session["direction"]
+                        info = {
+                            "id": engine_id,
+                            "session_id": engine_id,
+                            "filename": job.get("filename") or (
+                                "Outgoing session" if direction == "send" else "Incoming session"
+                            ),
+                            "direction": direction,
+                            "peer": session["peer"],
+                            "total_bytes": 0,
+                        }
+                    event = {"event": "transfer_cancelled", "transfer": info}
+
             case "incoming_request":
                 request_key = f"{job_id}:{event['request_id']}"
 
@@ -230,6 +284,7 @@ class EngineManager:
                     "id": request_key,
                     "job_id": job_id,
                     "request_id": event["request_id"],
+                    "session_id": f"{job_id}:{event['session_id']}",
                     "peer_id": event["peer_id"],
                     "filename": event["filename"],
                     "total_bytes": event["total_bytes"],
@@ -259,7 +314,9 @@ class EngineManager:
 
     def close_request(self, request_key, decision):
         request = self.pending_requests.pop(request_key, None)
-        if request is not None and decision in ("rejected", "expired", "interrupted"):
+        if request is not None and decision in (
+            "rejected", "expired", "interrupted", "cancelled"
+        ):
             self.request_results.append(
                 {
                     "id": request_key,
@@ -477,6 +534,10 @@ class EngineManager:
             "trust_revision": self.trust_revision,
             "history_revision": self.history_revision,
             "transfers": self.transfer_manager.get_transfers(),
+            "sessions": [
+                {key: value for key, value in session.items() if key != "cancelled_transfer"}
+                for session in self.sessions.values()
+            ],
             "settings": deepcopy(self.settings),
             "server_restart_required": (self.server_restart_required()),
             "pending_requests": deepcopy(list(self.pending_requests.values())),
@@ -522,6 +583,35 @@ class EngineManager:
 
         await asyncio.gather(*[self.stop_job(job_id) for job_id in job_ids])
 
+    async def cancel_session(self, session_key):
+        async with self.lock:
+            if session_key in self.cancelled_sessions:
+                return "cancelled"
+            session = self.sessions.get(session_key)
+            if session is None:
+                raise ValueError("Transfer session is no longer active")
+            if session["cancel_requested"]:
+                return "submitted"
+            process = self.processes.get(session["job_id"])
+            if self.closing or process is None:
+                raise RuntimeError("The session engine is unavailable")
+
+            async def submit():
+                session["cancel_requested"] = True
+                self.notify()
+                try:
+                    async with asyncio.timeout(5):
+                        await self.bridge.cancel_session(process, session["engine_id"])
+                except OSError:
+                    session["cancel_requested"] = False
+                    self.notify()
+                    if session_key not in self.cancelled_sessions:
+                        raise
+                    return "cancelled"
+                return "submitted"
+
+            return await self._finish_operation(submit())
+
     async def approve_request(self, request_key, accept):
         async with self.lock:
             request = self.pending_requests.get(request_key)
@@ -531,6 +621,10 @@ class EngineManager:
 
             if request["status"] != "pending":
                 raise RuntimeError("Request already answered")
+
+            session = self.sessions.get(request.get("session_id"))
+            if session is not None and session["cancel_requested"]:
+                raise RuntimeError("Session cancellation is in progress")
 
             process = self.processes.get(request["job_id"])
 

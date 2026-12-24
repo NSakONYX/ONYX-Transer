@@ -21,7 +21,7 @@ const INITIAL_DELAY: Duration = Duration::from_millis(250);
 const MAX_DELAY: Duration = Duration::from_secs(5);
 
 pub enum Update {
-    Snapshot(Snapshot),
+    Snapshot(Box<Snapshot>),
     Reconnecting,
 }
 
@@ -30,7 +30,7 @@ pub async fn watch(api: &BackendApi, mut update: impl FnMut(Update)) {
     loop {
         let _ = connect(api, |snapshot| {
             delay = INITIAL_DELAY;
-            update(Update::Snapshot(snapshot));
+            update(Update::Snapshot(Box::new(snapshot)));
         })
         .await;
         update(Update::Reconnecting);

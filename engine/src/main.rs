@@ -8,6 +8,7 @@ mod events;
 mod tls;
 mod approval;
 mod file_limits;
+mod session;
 
 use std::env;
 use std::io;

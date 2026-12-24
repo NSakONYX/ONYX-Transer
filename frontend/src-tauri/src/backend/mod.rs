@@ -127,7 +127,7 @@ impl Backend {
                 |api| backend.current().endpoint = Some(api),
                 |update| match update {
                     Update::Snapshot(snapshot) => {
-                        backend.publish(&app, Status::Connected, None, Some(snapshot))
+                        backend.publish(&app, Status::Connected, None, Some(*snapshot))
                     }
                     Update::Reconnecting => backend.publish(&app, Status::Reconnecting, None, None),
                 },

@@ -191,6 +191,21 @@ async def send_files(data: SendRequest, request: Request):
         raise HTTPException(status_code=400, detail=str(error)) from error
 
 
+@router.post("/sessions/{session_id}/cancel", status_code=202)
+async def cancel_session(session_id: str, request: Request):
+    manager = request.app.state.manager
+    try:
+        return {"status": await manager.cancel_session(session_id)}
+    except ValueError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except RuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except OSError as error:
+        raise HTTPException(
+            status_code=503, detail="Unable to confirm submission to the engine"
+        ) from error
+
+
 @router.get("/history")
 async def get_history(
     request: Request,
@@ -198,7 +213,7 @@ async def get_history(
     offset: int = Query(default=0, ge=0, le=MAX_HISTORY_OFFSET),
     search: str = Query(default="", max_length=128),
     direction: Literal["send", "receive"] | None = None,
-    status: Literal["active", "completed", "failed", "interrupted"] | None = None,
+    status: Literal["active", "completed", "failed", "interrupted", "cancelled"] | None = None,
     order: Literal["asc", "desc"] = "desc",
 ):
     manager = request.app.state.manager

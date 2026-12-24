@@ -2,6 +2,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use crate::approval;
 use crate::file_limits::{validate_filename, validate_filesize};
+use crate::session::Session;
 use crate::tls::{ClientTls, ServerTls};
 use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
@@ -29,7 +30,10 @@ const BUFFER_SIZE: usize = 64 * 1024;
 pub fn send_file(
     stream: &mut ClientTls,
     path: &Path,
+    session: &Session,
+    last: bool,
 ) -> io::Result<()> {
+    session.check()?;
     let mut file = File::open(path)?;
 
     let filename = path
@@ -58,6 +62,7 @@ pub fn send_file(
     let peer = stream.sock.peer_addr()?.to_string();
 
     let info = TransferInfo::new(
+        session.id,
         &filename,
         filesize,
         Direction::Send,
@@ -80,6 +85,7 @@ pub fn send_file(
             &mut file,
             stream,
             &info,
+            || session.check(),
         )?;
 
         stream.write_all(&hash)?;
@@ -89,6 +95,7 @@ pub fn send_file(
             TransferStatus::Complete,
         )?;
 
+        session.commit(last, || Ok(()))?;
         Ok(hash)
     })();
 
@@ -103,11 +110,7 @@ pub fn send_file(
         }
 
         Err(error) => {
-            emit(Event::TransferFailed {
-                transfer: &info,
-                message: &error.to_string(),
-            });
-
+            emit_failure(&info, &error, session.finish());
             Err(error)
         }
     }
@@ -117,40 +120,26 @@ pub fn receive_file(
     stream: &mut ServerTls,
     directory: &Path,
     peer_id: &str,
+    session: &Session,
+    last: bool,
 ) -> io::Result<PathBuf> {
-    match receive_file_inner(stream, directory, peer_id) {
-        Ok(path) => Ok(path),
-
-        Err(error) => {
-            let _ = send_status(
-                stream,
-                TransferStatus::Rejected,
-            );
-
-            Err(error)
-        }
-    }
-}
-
-fn receive_file_inner(
-    stream: &mut ServerTls,
-    directory: &Path,
-    peer_id: &str,
-) -> io::Result<PathBuf> {
-    let header = receive_header(stream)?;
-
-    validate_filename(&header.filename)?;
-    validate_filesize(header.filesize)?;
-
-    approval::request(
-        peer_id,
-        &header.filename,
-        header.filesize,
-    )?;
+    session.check()?;
+    let header = receive_header(stream)
+        .and_then(|header| {
+            validate_filename(&header.filename)?;
+            validate_filesize(header.filesize)?;
+            Ok(header)
+        })
+        .inspect_err(|error| {
+            if !session.finish() && !is_interruption(error) {
+                let _ = send_status(stream, TransferStatus::Rejected);
+            }
+        })?;
 
     let peer = stream.sock.peer_addr()?.to_string();
 
     let mut info = TransferInfo::new(
+        session.id,
         &header.filename,
         header.filesize,
         Direction::Receive,
@@ -159,7 +148,12 @@ fn receive_file_inner(
     info.peer_id = Some(peer_id.to_owned());
 
     let path = directory.join(&header.filename);
+    let mut approved = false;
     let result = (|| -> io::Result<[u8; 32]> {
+        approval::request(session, stream, peer_id, &header.filename, header.filesize)?;
+        approved = true;
+        session.check()?;
+
         fs::create_dir_all(directory)?;
         match path.symlink_metadata() {
             Ok(_) => return Err(io::Error::new(
@@ -178,7 +172,7 @@ fn receive_file_inner(
         emit(Event::TransferStarted { transfer: &info });
         send_status(stream, TransferStatus::Ready)?;
 
-        let calculated_hash = copy_with_progress(stream, &mut file, &info)?;
+        let calculated_hash = copy_with_progress(stream, &mut file, &info, || session.check())?;
 
         let mut received_hash = [0u8; 32];
         stream.read_exact(&mut received_hash)?;
@@ -192,30 +186,65 @@ fn receive_file_inner(
 
         file.flush()?;
         file.as_file().sync_all()?;
-        file.persist_noclobber(&path).map_err(io::Error::from)?;
-        send_status(stream, TransferStatus::Complete)?;
+        session.commit(last, || {
+            file.persist_noclobber(&path).map_err(io::Error::from)?;
+            Ok(())
+        })?;
 
         Ok(calculated_hash)
     })();
 
     match result {
         Ok(hash) => {
+            let acknowledgement = send_status(stream, TransferStatus::Complete);
             emit(Event::TransferCompleted {
                 transfer: &info,
                 sha256: &hash_to_hex(&hash),
             });
-
+            acknowledgement?;
             Ok(path)
         }
 
         Err(error) => {
-            emit(Event::TransferFailed {
-                transfer: &info,
-                message: &error.to_string(),
-            });
-
+            // The temporary file has been dropped before publishing the outcome.
+            let cancelled = session.finish();
+            if approved || cancelled {
+                emit_failure(&info, &error, cancelled);
+            }
+            if !cancelled && !is_interruption(&error) {
+                let _ = send_status(stream, TransferStatus::Rejected);
+            }
             Err(error)
         }
+    }
+}
+
+fn is_interruption(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::NotConnected
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::WouldBlock
+    )
+}
+
+fn emit_failure(info: &TransferInfo, error: &io::Error, cancelled: bool) {
+    if cancelled {
+        emit(Event::TransferCancelled { transfer: info });
+    } else if is_interruption(error) {
+        emit(Event::TransferInterrupted {
+            transfer: info,
+            message: &error.to_string(),
+        });
+    } else {
+        emit(Event::TransferFailed {
+            transfer: info,
+            message: &error.to_string(),
+        });
     }
 }
 
@@ -223,6 +252,7 @@ fn copy_with_progress(
     reader: &mut impl Read,
     writer: &mut impl Write,
     info: &TransferInfo,
+    check: impl Fn() -> io::Result<()>,
 ) -> io::Result<[u8; 32]> {
     let filesize = info.total_bytes;
 
@@ -233,6 +263,7 @@ fn copy_with_progress(
     let mut hasher = Sha256::new();
 
     while transferred < filesize {
+        check()?;
         let remaining = filesize - transferred;
 
         let bytes_to_read =
@@ -245,7 +276,10 @@ fn copy_with_progress(
 
         if bytes_read == 0 {
             return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
+                match info.direction {
+                    Direction::Send => io::ErrorKind::InvalidData,
+                    Direction::Receive => io::ErrorKind::UnexpectedEof,
+                },
                 "Incomplete file transfer",
             ));
         }
@@ -286,6 +320,7 @@ mod tests {
         let mut destination = Vec::new();
 
         let info = TransferInfo::new(
+            1,
             "test.txt",
             3,
             Direction::Send,
@@ -296,6 +331,7 @@ mod tests {
             &mut source,
             &mut destination,
             &info,
+            || Ok(()),
         )
         .unwrap();
 
@@ -329,9 +365,9 @@ mod tests {
             interrupted: false,
         };
         let mut destination = Vec::new();
-        let info = TransferInfo::new("test.txt", 3, Direction::Send, "test");
+        let info = TransferInfo::new(1, "test.txt", 3, Direction::Send, "test");
 
-        copy_with_progress(&mut source, &mut destination, &info).unwrap();
+        copy_with_progress(&mut source, &mut destination, &info, || Ok(())).unwrap();
 
         assert_eq!(destination, b"abc");
         assert_eq!(source.source, b"following-data");
@@ -343,6 +379,7 @@ mod tests {
         let mut destination = Vec::new();
 
         let info = TransferInfo::new(
+            1,
             "test.txt",
             10,
             Direction::Send,
@@ -353,6 +390,7 @@ mod tests {
             &mut source,
             &mut destination,
             &info,
+            || Ok(()),
         );
 
         assert!(result.is_err());

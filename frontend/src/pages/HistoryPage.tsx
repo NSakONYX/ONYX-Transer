@@ -13,7 +13,7 @@ const initialQuery: HistoryQuery = {
 const resultCount = new Intl.NumberFormat("en");
 
 const statuses: Record<HistoryItem["status"], string> = {
-  active: "Active", completed: "Completed", failed: "Failed", interrupted: "Interrupted",
+  active: "Active", completed: "Completed", failed: "Failed", interrupted: "Interrupted", cancelled: "Cancelled",
 };
 
 function directionLabel(item: HistoryItem) {

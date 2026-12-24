@@ -1,5 +1,6 @@
 import { ArrowDownLeft, ArrowLeftRight, ArrowUpRight } from "lucide-react";
 import { EmptyState } from "./EmptyState";
+import { SessionCancel } from "./SessionCancel";
 import { formatBytes, formatEta, formatProgress, formatSpeed, progressValue } from "../../services/format";
 import { transferStatus } from "../../services/transfers";
 import type { BackendView, Peer } from "../../types/backend";
@@ -7,6 +8,8 @@ import type { BackendView, Peer } from "../../types/backend";
 export function TransferFeed({ view, peers }: { view: BackendView; peers: Peer[] }) {
   const transfers = view.snapshot?.transfers ?? [];
   const jobs = view.snapshot?.jobs ?? [];
+  const online = view.status === "connected";
+  const sessions = new Map(view.snapshot?.sessions.map((session) => [session.id, session]));
   const active = transfers.filter((transfer) => transfer.status === "active");
   const recent = transfers.filter((transfer) => transfer.status !== "active").slice(-12).reverse();
   const names = new Map(peers.map((peer) => [peer.fingerprint, peer.name]));
@@ -21,15 +24,22 @@ export function TransferFeed({ view, peers }: { view: BackendView; peers: Peer[]
     errors.add(transfer.error);
     jobErrors.set(jobId, errors);
   }
+  const sessionsWithFiles = new Set([
+    ...active.map((transfer) => transfer.session_id),
+    ...(view.snapshot?.pending_requests ?? []).map((request) => request.session_id),
+  ]);
+  const jobsWithSessions = new Set([...sessions.values()].map((session) => session.job_id));
+  const idleSessions = [...sessions.values()].filter((session) => !sessionsWithFiles.has(session.id));
   const preparing = [...sends.values()].filter((job) =>
-    (job.status === "starting" || job.status === "running") && !jobsWithTransfers.has(job.id));
+    (job.status === "starting" || job.status === "running") && !jobsWithTransfers.has(job.id)
+    && !jobsWithSessions.has(job.id));
   const failures = jobs.filter((job) =>
     job.status === "failed" && job.error && !jobErrors.get(job.id)?.has(job.error)).slice(-6).reverse();
 
   return (
     <section className="page-section separated" aria-labelledby="transfers-heading">
       <div className="section-heading"><h2 id="transfers-heading">Transfers</h2></div>
-      {active.length || recent.length || preparing.length || failures.length ? (
+      {active.length || recent.length || preparing.length || idleSessions.length || failures.length ? (
         <ul className="live-list">
           {preparing.map((job) => (
             <li className="live-row" key={job.id}>
@@ -41,6 +51,20 @@ export function TransferFeed({ view, peers }: { view: BackendView; peers: Peer[]
               <span className="field-note">Connecting</span>
             </li>
           ))}
+          {idleSessions.map((session) => (
+            <li className="live-row transfer-row" key={session.id}>
+              <div className="transfer-heading">
+                <strong>{sends.get(session.job_id)?.filename ??
+                  (session.direction === "send" ? "Outgoing session" : "Incoming session")}</strong>
+                <span>{session.peer}</span>
+              </div>
+              <span className="field-note">
+                {session.direction === "receive" || jobsWithTransfers.has(session.job_id)
+                  ? "Waiting for file" : "Connecting"}
+              </span>
+              <SessionCancel session={session} online={online} />
+            </li>
+          ))}
           {[...active, ...recent].map((transfer) => {
             const receiving = transfer.direction === "receive";
             const job = sends.get(transfer.id.split(":", 1)[0] ?? transfer.id);
@@ -48,6 +72,8 @@ export function TransferFeed({ view, peers }: { view: BackendView; peers: Peer[]
             const name = fingerprint && names.get(fingerprint);
             const progress = progressValue(transfer.percentage);
             const moving = transfer.status === "active" && !transfer.awaiting_receiver;
+            const session = transfer.status === "active" && transfer.session_id
+              ? sessions.get(transfer.session_id) : undefined;
             const Icon = receiving ? ArrowDownLeft : ArrowUpRight;
             return (
               <li className="live-row transfer-row" key={transfer.id}>
@@ -66,6 +92,7 @@ export function TransferFeed({ view, peers }: { view: BackendView; peers: Peer[]
                 </div>
                 {moving && <span className="field-note">{formatSpeed(transfer.speed_bps)} · ETA {formatEta(transfer.eta_seconds, transfer.speed_bps)}</span>}
                 {transfer.error && <p className="error-text">{transfer.error}</p>}
+                {session && <SessionCancel session={session} online={online} />}
               </li>
             );
           })}

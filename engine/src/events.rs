@@ -3,7 +3,11 @@ use serde::Serialize;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-static NEXT_TRANSFER_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+pub fn next_id() -> u64 {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -15,6 +19,7 @@ pub enum Direction {
 #[derive(Debug, Serialize)]
 pub struct TransferInfo {
     pub id: u64,
+    pub session_id: u64,
     pub filename: String,
     pub total_bytes: u64,
     pub direction: Direction,
@@ -25,16 +30,15 @@ pub struct TransferInfo {
 
 impl TransferInfo {
     pub fn new(
+        session_id: u64,
         filename: &str,
         total_bytes: u64,
         direction: Direction,
         peer: &str,
     ) -> Self {
         Self {
-            id: NEXT_TRANSFER_ID.fetch_add(
-                1,
-                Ordering::Relaxed,
-            ),
+            id: next_id(),
+            session_id,
             filename: filename.to_string(),
             total_bytes,
             direction,
@@ -68,6 +72,18 @@ pub enum Event<'a> {
         device_count: usize,
     },
 
+    SessionStarted {
+        session_id: u64,
+        direction: Direction,
+        file_count: usize,
+        peer: &'a str,
+    },
+
+    SessionFinished {
+        session_id: u64,
+        cancelled: bool,
+    },
+
     TransferAwaitingReceiver {
         transfer: &'a TransferInfo,
     },
@@ -94,6 +110,15 @@ pub enum Event<'a> {
         message: &'a str,
     },
 
+    TransferInterrupted {
+        transfer: &'a TransferInfo,
+        message: &'a str,
+    },
+
+    TransferCancelled {
+        transfer: &'a TransferInfo,
+    },
+
     Error {
         context: &'a str,
         message: &'a str,
@@ -101,6 +126,7 @@ pub enum Event<'a> {
 
     IncomingRequest {
         request_id: u64,
+        session_id: u64,
         peer_id: &'a str,
         filename: &'a str,
         total_bytes: u64,
