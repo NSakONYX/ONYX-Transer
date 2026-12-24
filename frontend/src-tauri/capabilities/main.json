@@ -25,6 +25,9 @@
     "allow-stop-receiver",
     "allow-decide-request",
     "allow-inspect-files",
-    "allow-send-files"
+    "allow-send-files",
+    "allow-cancel-session",
+    "allow-resume-transfer",
+    "allow-discard-transfer"
   ]
 }

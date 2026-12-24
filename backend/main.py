@@ -2,12 +2,22 @@ import asyncio
 import secrets
 import sys
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import uvicorn
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 
 from .api import router
-from .config import API_HOST, API_PORT, API_TOKEN, CONFIGURED_TOKEN, DATA_DIRECTORY
+from .config import (
+    API_HOST,
+    API_PORT,
+    API_TOKEN,
+    CONFIGURED_DATA_DIRECTORY,
+    CONFIGURED_TOKEN,
+    DATA_DIRECTORY,
+    InvalidDataDirectoryError,
+    validate_data_directory,
+)
 from .database import Database
 from .engine_manager import EngineManager
 from .profile_lock import ProfileInUseError, lock_profile
@@ -17,11 +27,13 @@ from .security import DeviceSecurity
 def initialize_profile():
     database = Database()
     database.initialize()
+    settings = database.get_settings()
+    validate_data_directory(Path(settings["receive_directory"]).expanduser())
 
     security = DeviceSecurity(DATA_DIRECTORY / "security")
     security.initialize()
 
-    return database, database.get_settings(), security
+    return database, settings, security
 
 
 async def finish_on_cancellation(coroutine):
@@ -43,6 +55,7 @@ async def maintain_resume_store(manager):
 async def lifespan(app: FastAPI):
     app.state.startup_failure = None
     try:
+        validate_data_directory(CONFIGURED_DATA_DIRECTORY)
         with lock_profile(DATA_DIRECTORY):
             profile = await finish_on_cancellation(asyncio.to_thread(initialize_profile))
             manager = EngineManager(*profile)
@@ -61,6 +74,9 @@ async def lifespan(app: FastAPI):
                 await finish_on_cancellation(manager.close())
     except ProfileInUseError:
         app.state.startup_failure = "profile_in_use"
+        raise
+    except InvalidDataDirectoryError:
+        app.state.startup_failure = "invalid_data_directory"
         raise
 
 

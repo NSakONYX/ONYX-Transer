@@ -122,6 +122,7 @@ impl Backend {
         let backend = Arc::clone(self);
         let task = tokio::spawn(async move {
             let result = process::supervise(
+                &app,
                 backend.http.clone(),
                 stop_signal,
                 |api| backend.current().endpoint = Some(api),

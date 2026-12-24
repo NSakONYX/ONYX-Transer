@@ -17,6 +17,9 @@ fn main() {
         "decide_request",
         "inspect_files",
         "send_files",
+        "cancel_session",
+        "resume_transfer",
+        "discard_transfer",
     ];
     tauri_build::try_build(
         tauri_build::Attributes::new()

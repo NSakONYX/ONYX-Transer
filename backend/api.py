@@ -10,7 +10,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from .config import API_TOKEN
+from .config import API_TOKEN, validate_data_directory
 from .models import ApprovalDecision, PairRequest, SendRequest, SettingsUpdate
 from .security import AlreadyPairedError
 
@@ -281,6 +281,7 @@ def prepare_receive_directory(value):
         raise ValueError("Absolute directory path required")
 
     directory = directory.resolve()
+    validate_data_directory(directory)
     directory.mkdir(parents=True, exist_ok=True)
     with TemporaryFile(dir=directory):
         pass

@@ -2,6 +2,7 @@ import os
 import re
 import secrets
 import socket
+import sys
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -12,16 +13,23 @@ ENGINE_NAME = "engine.exe" if os.name == "nt" else "engine"
 
 DEFAULT_ENGINE_PATH = ENGINE_DIRECTORY / "target" / "debug" / ENGINE_NAME
 
-ENGINE_PATH = (
-    Path(os.getenv("ONYX_ENGINE_PATH", str(DEFAULT_ENGINE_PATH))).expanduser().resolve()
-)
+PACKAGED = getattr(sys, "frozen", False)
+if PACKAGED:
+    # NSIS installs the onedir executable and engine in runtime/onyx-backend.
+    RUNTIME_DIRECTORY = Path(sys.executable).resolve().parent
+    INSTALL_DIRECTORY = RUNTIME_DIRECTORY.parent.parent
+    ENGINE_PATH = RUNTIME_DIRECTORY / ENGINE_NAME
+else:
+    INSTALL_DIRECTORY = None
+    ENGINE_PATH = (
+        Path(os.getenv("ONYX_ENGINE_PATH", str(DEFAULT_ENGINE_PATH))).expanduser().resolve()
+    )
 
 
-DATA_DIRECTORY = (
-    Path(os.getenv("ONYX_DATA_DIR", str(Path.home() / ".onyx-transfer")))
-    .expanduser()
-    .resolve()
-)
+CONFIGURED_DATA_DIRECTORY = Path(
+    os.getenv("ONYX_DATA_DIR", str(Path.home() / ".onyx-transfer"))
+).expanduser()
+DATA_DIRECTORY = CONFIGURED_DATA_DIRECTORY.resolve()
 
 DATABASE_PATH = DATA_DIRECTORY / "onyx.db"
 
@@ -41,3 +49,16 @@ API_PORT = 8000
 CONFIGURED_TOKEN = os.getenv("ONYX_API_TOKEN")
 
 API_TOKEN = CONFIGURED_TOKEN or secrets.token_urlsafe(32)
+
+
+class InvalidDataDirectoryError(ValueError):
+    pass
+
+
+def validate_data_directory(path):
+    if INSTALL_DIRECTORY is not None and (
+        not path.is_absolute() or path.resolve().is_relative_to(INSTALL_DIRECTORY)
+    ):
+        raise InvalidDataDirectoryError(
+            "The profile and receive directory must be absolute paths outside the installation folder."
+        )

@@ -2,6 +2,26 @@
 
 ONYX Transfer is a desktop application for transferring files over a local network. The desktop interface lives in `frontend/`, the FastAPI backend in `backend/`, and the Rust transfer engine in `engine/`.
 
+## Install on Windows
+
+Run the `ONYX Transfer_<version>_x64-setup.exe` installer on Windows 10 or Windows 11 x64. It installs for the current Windows user and adds **ONYX Transfer** to the Start menu. Remove it through **Settings → Apps → Installed apps**.
+
+The application includes its Python runtime, backend and transfer engine. It requires Microsoft Edge WebView2 Runtime. If WebView2 is missing, the installer runs the embedded Microsoft bootstrapper, which needs internet access to download the runtime. Local builds are unsigned, so Windows may display a SmartScreen prompt.
+
+The installed app uses the same profile as development, `%USERPROFILE%\.onyx-transfer` by default, and generates the device identity there on first launch. `ONYX_DATA_DIR` can select an existing profile or an isolated profile by absolute path. Close any other ONYX backend using that profile before launch. The profile and receive directory live outside the installation folder and survive application updates and standard uninstall.
+
+## Build the Windows installer
+
+On Windows x64, install Node.js 22.12 or newer, a current stable Rust MSVC toolchain and Microsoft C++ Build Tools with a Windows SDK. Run the following in 64-bit PowerShell from the checkout:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-windows.ps1
+```
+
+The script downloads and verifies a project-local CPython 3.14.11 build, installs the hash-pinned Python build dependencies, builds the engine in release mode, freezes the backend with PyInstaller onedir and runs Tauri's NSIS build. It uses the npm lockfile and Rust lockfiles. The first build requires internet access for the build dependencies and Windows installer tools.
+
+The script prints the finished installer path and size. The output is under `frontend/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/`. The staging area and build toolchain are ignored by Git.
+
 ## Run the desktop app in development
 
 Install Node.js 22.12 or newer, npm and a current stable Rust toolchain. On Windows x64, use the MSVC Rust toolchain, Microsoft C++ Build Tools with a Windows SDK, and Microsoft Edge WebView2 Runtime. On Ubuntu and Fedora x64, install the compiler and GTK/WebKitGTK 4.1 development dependencies listed in the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/#linux).
@@ -29,9 +49,9 @@ The WebSocket client reconnects with bounded backoff. React applies versioned sn
 
 During normal exit, the backend asks the engine to stop accepting work. If the receiver has a connection or a transfer is in progress, the desktop prompts before interrupting it. Closing the ownership pipe also stops Python if Tauri disappears. The engine already exits when it loses its Python owner's pipe. Tauri waits for cleanup and terminates its own child if the timeout expires.
 
-If startup fails, check the selected interpreter, its dependencies, and the profile path. End the other backend normally or select a different profile if the lock is held. Use **Restart backend** after a failed startup or an unexpected exit. A receiver failure can also indicate a missing engine executable or a conflict on TCP 7878 or UDP 7879. The standalone backend remains available with `python -m backend.main` on loopback port 8000.
+If startup fails in development, check the selected interpreter, its dependencies, and the profile path. End the other backend normally or select a different profile if the lock is held. Use **Restart backend** after a failed startup or an unexpected exit. A receiver failure can also indicate a missing engine executable or a conflict on TCP 7878 or UDP 7879. The standalone backend remains available with `python -m backend.main` on loopback port 8000.
 
-A future packaged executable can use the same readiness and owner-pipe contract through an absolute `ONYX_BACKEND_EXECUTABLE` path. The current build expects a development checkout unless that executable is supplied.
+Development builds can use an absolute `ONYX_BACKEND_EXECUTABLE` for testing the managed backend. The installed application resolves its backend from Tauri's resource directory, then the backend resolves the engine beside its own executable.
 
 ## Pair two devices
 
@@ -81,9 +101,6 @@ From `frontend/`:
 npm run typecheck
 npm run build
 cargo check --locked --manifest-path src-tauri/Cargo.toml
-npm run tauri -- build --no-bundle
 ```
-
-The last command builds the desktop executable. Packaging the Python runtime, the transfer engine, and the installer is a separate stage.
 
 Run the managed backend tests from the repository root with `python -m unittest discover -s backend/tests` using the prepared virtual environment. The tests use isolated temporary profiles. The receiver test uses the built engine and is skipped if its executable is missing or the receiver port is already busy.

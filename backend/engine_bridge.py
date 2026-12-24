@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import subprocess
 
 from .config import ENGINE_PATH
 
@@ -26,6 +27,7 @@ class EngineBridge:
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             limit=262144,
+            **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}),
         )
 
     @staticmethod

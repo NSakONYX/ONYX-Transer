@@ -9,6 +9,7 @@ use std::{
 
 use reqwest::Client;
 use serde::Deserialize;
+use tauri::{AppHandle, Manager};
 use tokio::{
     io::{self, AsyncBufReadExt, BufReader},
     process::{Child, Command},
@@ -33,10 +34,34 @@ struct Launch {
     executable: OsString,
     args: Vec<OsString>,
     directory: PathBuf,
+    packaged: bool,
 }
 
 impl Launch {
-    fn resolve() -> Result<Self, ApiError> {
+    fn resolve(app: &AppHandle) -> Result<Self, ApiError> {
+        if tauri::is_dev() {
+            Self::development()
+        } else {
+            let resources = app.path().resource_dir().map_err(|_| PACKAGED_MISSING)?;
+            Self::packaged(&resources)
+        }
+    }
+
+    fn packaged(resources: &Path) -> Result<Self, ApiError> {
+        let directory = resources.join("runtime/onyx-backend");
+        let executable = directory.join("onyx-backend.exe");
+        if !directory.is_absolute() || !executable.is_file() || !directory.join("engine.exe").is_file() {
+            return Err(PACKAGED_MISSING);
+        }
+        Ok(Self {
+            executable: executable.into_os_string(),
+            args: Vec::new(),
+            directory,
+            packaged: true,
+        })
+    }
+
+    fn development() -> Result<Self, ApiError> {
         if let Some(executable) = env::var_os("ONYX_BACKEND_EXECUTABLE") {
             let path = PathBuf::from(executable);
             if let Some(parent) = path
@@ -47,6 +72,7 @@ impl Launch {
                     executable: path.clone().into_os_string(),
                     args: Vec::new(),
                     directory: parent.to_owned(),
+                    packaged: false,
                 });
             }
             return Err(ApiError::new(
@@ -93,6 +119,7 @@ impl Launch {
                 .map(OsString::from)
                 .collect(),
             directory,
+            packaged: false,
         })
     }
 
@@ -106,11 +133,24 @@ impl Launch {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        if self.packaged {
+            command
+                .env_remove("ONYX_ENGINE_PATH")
+                .env_remove("PYTHONHOME")
+                .env_remove("PYTHONPATH")
+                .env_remove("PYTHONINSPECT")
+                .env("PYINSTALLER_RESET_ENVIRONMENT", "1");
+        }
         #[cfg(windows)]
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         command
     }
 }
+
+const PACKAGED_MISSING: ApiError = ApiError::new(
+    "launch_failed",
+    "The installed backend or transfer engine is missing. Reinstall ONYX Transfer.",
+);
 
 fn development_python(root: &Path) -> OsString {
     let relative = if cfg!(windows) {
@@ -166,6 +206,10 @@ impl Announcement {
                 "bind_failed",
                 "The backend could not bind a local port.",
             )),
+            Self::DesktopError { code } if code == "invalid_data_directory" => Err(ApiError::new(
+                "invalid_data_directory",
+                "The profile and receive directory must be outside the installation folder.",
+            )),
             _ => Err(STARTUP_FAILED),
         }
     }
@@ -173,7 +217,7 @@ impl Announcement {
 
 const STARTUP_FAILED: ApiError = ApiError::new(
     "startup_failed",
-    "The backend could not initialize. Check Python dependencies and the data profile.",
+    "The backend could not initialize. Check the data profile and restart the backend.",
 );
 
 async fn read_stdout(reader: impl io::AsyncRead + Unpin, ready: oneshot::Sender<Announcement>) {
@@ -252,17 +296,22 @@ async fn run_session(
 }
 
 pub async fn supervise(
+    app: &AppHandle,
     client: Client,
     mut stop: oneshot::Receiver<()>,
     on_ready: impl FnMut(BackendApi),
     on_update: impl FnMut(Update),
 ) -> Result<(), ApiError> {
-    let launch = Launch::resolve()?;
+    let launch = Launch::resolve(app)?;
     let token = token()?;
     let mut child = launch.command(&token).spawn().map_err(|_| {
         ApiError::new(
             "launch_failed",
-            "Could not start Python. Check the virtual environment or ONYX_PYTHON.",
+            if launch.packaged {
+                "Could not start the installed backend. Reinstall ONYX Transfer."
+            } else {
+                "Could not start Python. Check the virtual environment or ONYX_PYTHON."
+            },
         )
     })?;
     let stdin = child.stdin.take();
@@ -323,6 +372,7 @@ mod tests {
             executable: "python".into(),
             args: vec!["-m".into(), "backend.desktop".into()],
             directory: ".".into(),
+            packaged: false,
         };
         let command = launch.command(&a);
         assert!(
