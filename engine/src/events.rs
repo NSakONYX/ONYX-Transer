@@ -19,6 +19,7 @@ pub enum Direction {
 #[derive(Debug, Serialize)]
 pub struct TransferInfo {
     pub id: u64,
+    #[serde(skip_serializing_if = "no_session")]
     pub session_id: u64,
     pub filename: String,
     pub total_bytes: u64,
@@ -28,6 +29,10 @@ pub struct TransferInfo {
     pub peer_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resume_key: Option<String>,
+}
+
+fn no_session(id: &u64) -> bool {
+    *id == 0
 }
 
 impl TransferInfo {

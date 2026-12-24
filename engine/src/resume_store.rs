@@ -11,6 +11,8 @@ use crate::file_limits::{validate_filename, validate_filesize};
 const RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const MAX_INCOMING: usize = 64;
 const MAX_OUTGOING: usize = 128;
+const MAX_ACKNOWLEDGED: usize = 4096;
+const MAX_RECEIPTS: usize = 512;
 const MAX_RESERVED: u64 = 1024_u64.pow(4);
 const SCHEMA: u8 = 1;
 
@@ -29,6 +31,14 @@ pub struct Metadata {
     pub prefix_sha256: [u8; 32],
     #[serde(default)]
     pub discarded: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub verified: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub awaiting_receipt: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 impl Metadata {
@@ -53,6 +63,8 @@ impl Metadata {
             offset: 0,
             prefix_sha256: Sha256::digest([]).into(),
             discarded: false,
+            verified: false,
+            awaiting_receipt: false,
         }
     }
 
@@ -69,6 +81,11 @@ impl Metadata {
             || !is_hex(&self.peer_id, 64)
             || !self.location.is_absolute()
             || self.offset > self.total_bytes
+            || (self.verified
+                && (self.address.is_some()
+                    || self.offset != self.total_bytes
+                    || self.prefix_sha256 != self.sha256))
+            || (self.awaiting_receipt && self.address.is_none())
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -137,21 +154,29 @@ impl Store {
             .open(self.root.join(name))
     }
 
-    fn metadata_keys(&self) -> impl Iterator<Item = (String, fs::DirEntry)> {
+    fn keys_with_suffix(&self, suffix: &str) -> impl Iterator<Item = (String, fs::DirEntry)> {
         fs::read_dir(&self.root)
             .into_iter()
             .flatten()
-            .filter_map(|entry| {
+            .filter_map(move |entry| {
                 let entry = entry.ok()?;
                 let name = entry.file_name().into_string().ok()?;
-                let key = name.strip_suffix(".json")?;
+                let key = name.strip_suffix(suffix)?;
                 valid_key(key).then(|| (key.to_owned(), entry))
             })
     }
 
     pub fn list(&self) -> Vec<Metadata> {
         self.expire_checkpoints();
-        self.metadata_keys()
+        for (key, item) in self.keys_with_suffix(".receipt") {
+            if let Ok(entry) = self.entry(&key)
+                && let Err(error) = entry.maintain_receipt(&item.path())
+            {
+                eprintln!("Failed to maintain receipt: {error}");
+            }
+        }
+        self.keys_with_suffix(".json")
+            .chain(self.keys_with_suffix(".acknowledged"))
             .filter_map(|(key, item)| {
                 let entry = self.entry(&key).ok()?;
                 let metadata = entry.load().ok()?;
@@ -205,6 +230,125 @@ impl Entry<'_> {
         self.store.root.join(format!("{}.json", self.key))
     }
 
+    fn receipt_path(&self) -> PathBuf {
+        self.store.root.join(format!("{}.receipt", self.key))
+    }
+
+    fn acknowledged_path(&self) -> PathBuf {
+        self.store.root.join(format!("{}.acknowledged", self.key))
+    }
+
+    pub fn acknowledged(&self) -> io::Result<bool> {
+        self.acknowledged_path().try_exists()
+    }
+
+    pub fn record_acknowledgement(&self) -> io::Result<()> {
+        if self.acknowledged()? {
+            return Ok(());
+        }
+        let quota = self.store.lock_file("quota.lock")?;
+        quota.lock()?;
+        if self.store.keys_with_suffix(".acknowledged").count() >= MAX_ACKNOWLEDGED {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "Acknowledgement backlog is full",
+            ));
+        }
+        // A confirmed send no longer consumes the quota for unfinished sends.
+        fs::rename(self.path(), self.acknowledged_path())?;
+        sync_directory(&self.store.root)
+    }
+
+    pub fn receipt(&self) -> io::Result<Metadata> {
+        let path = self.receipt_path();
+        let metadata = self.read_verified(&path)?;
+        if receipt_expired(&path)? {
+            self.remove_receipt(&metadata)?;
+            return Err(io::Error::new(io::ErrorKind::NotFound, "Receipt expired"));
+        }
+        Ok(metadata)
+    }
+
+    pub fn record_receipt(&self) -> io::Result<()> {
+        self.read_verified(&self.path())?;
+        let quota = self.store.lock_file("quota.lock")?;
+        quota.lock()?;
+        let mut receipts: Vec<_> = self.store.keys_with_suffix(".receipt").collect();
+        if receipts.len() >= MAX_RECEIPTS {
+            receipts.sort_by_cached_key(|(_, item)| {
+                item.metadata().and_then(|item| item.modified()).ok()
+            });
+            let mut freed = false;
+            for (key, _) in receipts {
+                // Other transfers take their key lock before taking the quota lock.
+                let Ok(entry) = self.store.entry(&key) else {
+                    continue;
+                };
+                match entry
+                    .read_verified(&entry.receipt_path())
+                    .and_then(|metadata| entry.remove_receipt(&metadata))
+                {
+                    Ok(()) => {
+                        freed = true;
+                        break;
+                    }
+                    Err(error) => eprintln!("Failed to evict receipt: {error}"),
+                }
+            }
+            if !freed {
+                return Err(io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    "Receipt store is busy",
+                ));
+            }
+        }
+        // The verified manifest becomes the receipt only after publication is durable.
+        fs::rename(self.path(), self.receipt_path())?;
+        self.sync_receipts()
+    }
+
+    pub fn sync_receipts(&self) -> io::Result<()> {
+        // Keep the witness until the receipt's directory entry is durable.
+        sync_directory(&self.store.root)
+    }
+
+    pub fn cleanup_published_part(&self, metadata: &Metadata) -> io::Result<()> {
+        match fs::remove_file(self.part_path(metadata)) {
+            Ok(()) => sync_directory(&metadata.location),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn remove_receipt(&self, metadata: &Metadata) -> io::Result<()> {
+        self.sync_receipts()?;
+        self.cleanup_published_part(metadata)?;
+        remove_file(&self.receipt_path())?;
+        sync_directory(&self.store.root)
+    }
+
+    fn maintain_receipt(&self, path: &Path) -> io::Result<()> {
+        let metadata = self.read_verified(path)?;
+        if receipt_expired(path)? {
+            self.remove_receipt(&metadata)?;
+        } else if self.part_path(&metadata).try_exists()? {
+            self.sync_receipts()?;
+            self.cleanup_published_part(&metadata)?;
+        }
+        Ok(())
+    }
+
+    fn read_verified(&self, path: &Path) -> io::Result<Metadata> {
+        let metadata = read_metadata(path, &self.key)?;
+        if !metadata.verified || metadata.discarded {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid verified transfer",
+            ));
+        }
+        Ok(metadata)
+    }
+
     pub fn part_path(&self, metadata: &Metadata) -> PathBuf {
         metadata
             .location
@@ -212,12 +356,23 @@ impl Entry<'_> {
     }
 
     pub fn load(&self) -> io::Result<Metadata> {
-        read_metadata(&self.path(), &self.key)
+        match read_metadata(&self.path(), &self.key) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound && self.key.starts_with("s-") => {
+                read_metadata(&self.acknowledged_path(), &self.key)
+            }
+            result => result,
+        }
     }
 
     pub fn create(&self, metadata: &Metadata) -> io::Result<()> {
         let quota = self.store.lock_file("quota.lock")?;
         quota.lock()?;
+        if metadata.address.is_some() && self.acknowledged()? {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Transfer ID already exists",
+            ));
+        }
         match self.path().symlink_metadata() {
             Ok(_) => {
                 return Err(io::Error::new(
@@ -230,7 +385,7 @@ impl Entry<'_> {
         }
         let mut count = 0;
         let mut reserved = metadata.total_bytes;
-        for (key, item) in self.store.metadata_keys() {
+        for (key, item) in self.store.keys_with_suffix(".json") {
             if key.as_bytes()[0] != self.key.as_bytes()[0] {
                 continue;
             }
@@ -266,22 +421,24 @@ impl Entry<'_> {
 
     pub fn remove(&self, metadata: &Metadata) -> io::Result<()> {
         metadata.validate(&self.key)?;
+        if metadata.address.is_some() {
+            remove_file(&self.acknowledged_path())?;
+            return self.forget();
+        }
         match self.path().symlink_metadata() {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error),
             Ok(_) => {}
         }
-        if metadata.address.is_none() {
-            if !metadata.discarded {
-                let mut discarded = metadata.clone();
-                discarded.discarded = true;
-                self.save(&discarded)?;
-            }
-            remove_file(&self.part_path(metadata))?;
-            match sync_directory(&metadata.location) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                result => result?,
-            }
+        if !metadata.discarded {
+            let mut discarded = metadata.clone();
+            discarded.discarded = true;
+            self.save(&discarded)?;
+        }
+        remove_file(&self.part_path(metadata))?;
+        match sync_directory(&metadata.location) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            result => result?,
         }
         self.forget()
     }
@@ -290,6 +447,14 @@ impl Entry<'_> {
         remove_file(&self.path())?;
         sync_directory(&self.store.root)
     }
+}
+
+fn receipt_expired(path: &Path) -> io::Result<bool> {
+    Ok(path
+        .metadata()?
+        .modified()?
+        .elapsed()
+        .is_ok_and(|age| age >= RETENTION))
 }
 
 fn read_metadata(path: &Path, key: &str) -> io::Result<Metadata> {
@@ -394,5 +559,103 @@ mod tests {
         drop(entry);
         assert!(store.list().is_empty());
         assert!(!part.exists() && !manifest.exists());
+    }
+
+    #[test]
+    fn receipts_have_a_capacity_and_retention_limit() {
+        let temporary = tempfile::tempdir().unwrap();
+        let store = Store {
+            root: temporary.path().to_owned(),
+            namespace: "test".to_owned(),
+        };
+        let peer = "a".repeat(64);
+        let hash = Sha256::digest([]).into();
+        let verified_metadata = |id| {
+            let mut metadata = Metadata::new(
+                format!("r-{peer}-{id:032x}"),
+                "file.bin".to_owned(),
+                peer.clone(),
+                0,
+                hash,
+                temporary.path().to_owned(),
+                None,
+            );
+            metadata.verified = true;
+            metadata
+        };
+        let set_age = |file: File, age| {
+            file.set_times(FileTimes::new().set_modified(SystemTime::now() - age))
+                .unwrap();
+        };
+        for id in 0..MAX_RECEIPTS {
+            let metadata = verified_metadata(id);
+            let file = File::create(store.root.join(format!("{}.receipt", metadata.key))).unwrap();
+            serde_json::to_writer(&file, &metadata).unwrap();
+            if id == 0 {
+                set_age(file, Duration::from_secs(60));
+            }
+        }
+
+        let metadata = verified_metadata(MAX_RECEIPTS);
+        let entry = store.entry(&metadata.key).unwrap();
+        let destination = metadata.location.join(&metadata.filename);
+        let part = entry.part_path(&metadata);
+        File::create(&part).unwrap();
+        fs::hard_link(&part, &destination).unwrap();
+        entry.create(&metadata).unwrap();
+        entry.record_receipt().unwrap();
+        assert_eq!(store.keys_with_suffix(".receipt").count(), MAX_RECEIPTS);
+        assert!(
+            !store
+                .root
+                .join(format!("r-{peer}-{:032x}.receipt", 0))
+                .exists()
+        );
+        assert!(entry.receipt().is_ok());
+
+        set_age(
+            File::options()
+                .write(true)
+                .open(entry.receipt_path())
+                .unwrap(),
+            RETENTION + Duration::from_secs(60),
+        );
+        assert_eq!(
+            entry.receipt().err().unwrap().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(!entry.receipt_path().exists() && !part.exists());
+        assert!(destination.exists());
+    }
+
+    #[test]
+    fn acknowledged_sends_remain_recoverable_outside_the_partial_quota() {
+        let temporary = tempfile::tempdir().unwrap();
+        let store = Store {
+            root: temporary.path().to_owned(),
+            namespace: "test".to_owned(),
+        };
+        let key = format!("s-{}", "b".repeat(32));
+        let metadata = Metadata::new(
+            key.clone(),
+            "file.bin".to_owned(),
+            "a".repeat(64),
+            1,
+            Sha256::digest(b"x").into(),
+            temporary.path().join("file.bin"),
+            Some("127.0.0.1:7878".to_owned()),
+        );
+        {
+            let entry = store.entry(&key).unwrap();
+            entry.create(&metadata).unwrap();
+            entry.record_acknowledgement().unwrap();
+        }
+        assert_eq!(store.keys_with_suffix(".json").count(), 0);
+        assert_eq!(store.list().len(), 1);
+        let entry = store.entry(&key).unwrap();
+        assert!(entry.acknowledged().unwrap());
+        assert_eq!(entry.load().unwrap().sha256, metadata.sha256);
+        entry.remove(&metadata).unwrap();
+        assert!(!entry.acknowledged().unwrap());
     }
 }

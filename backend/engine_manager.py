@@ -466,15 +466,31 @@ class EngineManager:
         async with self.resume_scan_lock:
             try:
                 events = await self.bridge.storage(["resume-list"], self.resume_directory)
-            except (OSError, RuntimeError) as error:
-                self.resume_error = str(error)
-            else:
-                self.resume_entries = {
+                entries = {
                     event["metadata"]["key"]: {
                         **event["metadata"], "source_available": event["source_available"]
                     }
                     for event in events if event["event"] == "resume_entry"
                 }
+                outgoing = [key for key, entry in entries.items() if entry["address"] is not None]
+                if outgoing:
+                    completed = sorted(await asyncio.to_thread(
+                        self.database.completed_outgoing_keys, outgoing
+                    ))
+                    for key in completed:
+                        entries.pop(key)
+                    # Keep each storage command below the Windows command-line limit.
+                    for start in range(0, len(completed), 128):
+                        try:
+                            await self.bridge.storage(
+                                ["resume-discard", *completed[start:start + 128]], self.resume_directory
+                            )
+                        except (OSError, RuntimeError):
+                            logger.warning("Could not clean up completed transfers", exc_info=True)
+            except (OSError, RuntimeError, sqlite3.Error) as error:
+                self.resume_error = str(error)
+            else:
+                self.resume_entries = entries
                 self.resume_error = None
             self.notify()
 
@@ -491,7 +507,9 @@ class EngineManager:
             entry = self.resume_entries.get(key)
             if entry is None or entry["address"] is None:
                 raise LookupError("No outgoing partial transfer is available")
-            if not await asyncio.to_thread(Path(entry["location"]).is_file):
+            if not entry.get("awaiting_receipt") and not await asyncio.to_thread(
+                Path(entry["location"]).is_file
+            ):
                 raise ValueError("Source file is missing or unavailable")
             peer_id = entry["peer_id"]
             address = validate_address(entry["address"])
@@ -624,6 +642,7 @@ class EngineManager:
                     "total_bytes": item["total_bytes"], "offset": item["offset"],
                     "busy": self.resume_busy(item["key"]),
                     "source_available": item["source_available"],
+                    "awaiting_receipt": item.get("awaiting_receipt", False),
                 }
                 for item in self.resume_entries.values()
             ],

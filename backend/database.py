@@ -89,6 +89,10 @@ class Database:
                 connection.execute("ALTER TABLE transfers ADD COLUMN peer_name TEXT")
             if "resume_key" not in columns:
                 connection.execute("ALTER TABLE transfers ADD COLUMN resume_key TEXT")
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_transfers_resume_key
+                ON transfers(resume_key) WHERE resume_key IS NOT NULL
+            """)
 
             connection.execute(
                 """
@@ -133,20 +137,47 @@ class Database:
             transfer.get(column) if column in ("peer_name", "resume_key") else transfer[column]
             for column in TRANSFER_COLUMNS
         )
+        key = transfer.get("resume_key")
+        transfer_id = transfer["id"]
+        direction = transfer["direction"]
+        size = transfer["total_bytes"]
 
         with closing(self.connect()) as connection, connection:
             cursor = connection.execute(
                 f"""
                 INSERT INTO transfers ({columns})
-                VALUES ({placeholders})
+                SELECT {placeholders}
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM transfers
+                    WHERE resume_key = ? AND direction = ? AND total_bytes = ?
+                        AND status = 'completed' AND id <> ?
+                )
                 ON CONFLICT(id) DO UPDATE SET
                     {updates}
                 WHERE transfers.status = 'active'
                 """,
-                values,
+                (*values, key, direction, size, transfer_id),
             )
-
+            if key and cursor.rowcount == 1 and transfer["status"] == "completed":
+                connection.execute("""
+                    DELETE FROM transfers
+                    WHERE resume_key = ? AND direction = ? AND total_bytes = ?
+                        AND status = 'interrupted'
+                """, (key, direction, size))
+            elif key and cursor.rowcount == 0:
+                connection.execute("""
+                    DELETE FROM transfers WHERE id = ? AND status = 'active'
+                """, (transfer_id,))
             return cursor.rowcount == 1
+
+    def completed_outgoing_keys(self, keys):
+        placeholders = ", ".join("?" for _ in keys)
+        with closing(self.connect()) as connection:
+            return {row["resume_key"] for row in connection.execute(f"""
+                SELECT resume_key FROM transfers
+                WHERE direction = 'send' AND status = 'completed'
+                    AND resume_key IN ({placeholders})
+            """, keys)}
 
     def get_history(
         self,

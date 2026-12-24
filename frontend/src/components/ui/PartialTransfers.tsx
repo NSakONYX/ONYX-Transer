@@ -36,7 +36,9 @@ function PartialTransfer({ item, peer, online }: { item: ResumeEntry; peer: stri
       <span className="field-note">
         {item.direction === "receive"
           ? `${formatBytes(item.offset)} / ${formatBytes(item.total_bytes)} saved. The sender can request to resume.`
-          : item.source_available ? formatBytes(item.total_bytes) : "Source file is missing or unavailable."}
+          : item.source_available ? formatBytes(item.total_bytes)
+            : item.awaiting_receipt ? "The receiver may already have the file."
+              : "Source file is missing or unavailable."}
       </span>
       {confirming && <span className="field-note">Discard the saved transfer data on this device?</span>}
       <div className="button-group">
@@ -44,7 +46,7 @@ function PartialTransfer({ item, peer, online }: { item: ResumeEntry; peer: stri
           <button type="button" className="button" disabled={disabled}
             onClick={() => setConfirming(false)}>Keep</button>
         )}
-        {item.direction === "send" && item.source_available && !confirming && (
+        {item.direction === "send" && (item.source_available || item.awaiting_receipt) && !confirming && (
           <button type="button" className="button" disabled={disabled}
             onClick={() => void act("resume")}>
             {item.busy || working === "resume" ? "Resuming…" : "Resume transfer"}

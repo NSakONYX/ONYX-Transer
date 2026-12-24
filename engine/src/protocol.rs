@@ -190,6 +190,18 @@ pub fn expect_status(
     stream: &mut impl Read,
     expected: TransferStatus,
 ) -> io::Result<()> {
+    read_status(stream, expected, false).map(|_| ())
+}
+
+pub fn resume_confirmed(stream: &mut impl Read, allow_receipt: bool) -> io::Result<bool> {
+    read_status(stream, TransferStatus::Ready, allow_receipt)
+}
+
+fn read_status(
+    stream: &mut impl Read,
+    expected: TransferStatus,
+    allow_receipt: bool,
+) -> io::Result<bool> {
     let mut buffer = [0u8; 1];
 
     stream.read_exact(&mut buffer)?;
@@ -201,7 +213,7 @@ pub fn expect_status(
         return Err(io::Error::new(io::ErrorKind::Unsupported, "Incompatible transfer protocol version"));
     }
     if buffer[0] == TransferStatus::ResumeUnavailable as u8 {
-        return Err(io::Error::new(io::ErrorKind::NotFound, "Receiver has no matching partial transfer"));
+        return Err(io::Error::new(io::ErrorKind::NotFound, "Receiver has no matching resumable transfer"));
     }
     if buffer[0] == TransferStatus::InvalidPartial as u8 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "Receiver rejected partial transfer integrity"));
@@ -210,6 +222,9 @@ pub fn expect_status(
         return Err(io::Error::new(io::ErrorKind::StorageFull, "Receiver partial transfer storage limit reached"));
     }
 
+    if allow_receipt && buffer[0] == TransferStatus::Complete as u8 {
+        return Ok(true);
+    }
     if buffer[0] != expected as u8 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -217,7 +232,7 @@ pub fn expect_status(
         ));
     }
 
-    Ok(())
+    Ok(false)
 }
 
 pub fn send_session_header(
@@ -278,6 +293,13 @@ pub fn receive_session_header(
 #[cfg(test)]
 mod session_tests {
     use super::*;
+
+    #[test]
+    fn an_early_complete_requires_receipt_negotiation() {
+        let status = [TransferStatus::Complete as u8];
+        assert!(resume_confirmed(&mut &status[..], true).unwrap());
+        assert!(resume_confirmed(&mut &status[..], false).is_err());
+    }
 
     #[test]
     fn session_header_roundtrip() {

@@ -41,6 +41,10 @@ pub fn resume(address: &str, key: &str) -> std::io::Result<()> {
             "Resume peer does not match stored transfer",
         ));
     }
+    if entry.acknowledged()? {
+        resume_transfer::report_acknowledged_send(&entry, &metadata, address);
+        return Ok(());
+    }
     in_session(
         address,
         1,

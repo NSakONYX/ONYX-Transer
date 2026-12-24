@@ -82,11 +82,14 @@ fn run() -> io::Result<()> {
             Ok(())
         }
 
-        "resume-discard" if args.len() == 3 => {
+        "resume-discard" if args.len() >= 3 => {
             let store = resume_store::Store::open()?;
-            let entry = store.entry(&args[2])?;
-            let metadata = entry.load()?;
-            entry.remove(&metadata)
+            for key in &args[2..] {
+                let entry = store.entry(key)?;
+                let metadata = entry.load()?;
+                entry.remove(&metadata)?;
+            }
+            Ok(())
         }
 
         "discover" => {

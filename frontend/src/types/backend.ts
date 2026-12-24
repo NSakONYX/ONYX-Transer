@@ -76,6 +76,7 @@ export interface ResumeEntry {
   offset: number;
   busy: boolean;
   source_available: boolean;
+  awaiting_receipt: boolean;
 }
 
 export interface CancelReceipt {

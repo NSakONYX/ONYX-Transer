@@ -22,11 +22,12 @@ BODY = bytes(range(251)) * 3000
 HASH = hashlib.sha256(BODY).digest()
 EMPTY_HASH = hashlib.sha256(b"").digest()
 RECEIVER_PORT = 7878
+RECEIPT_PROTOCOL = "onyx-receipts/1"
 
 
 @contextmanager
-def sever_after(listener, budget):
-    """Forward TLS unchanged and close the connection after a fixed upload budget."""
+def sever_after(listener, budget, *, drop_replies=False):
+    """After a fixed TLS upload budget, close the relay or suppress further replies."""
     stopped = threading.Event()
     errors = []
 
@@ -43,10 +44,13 @@ def sever_after(listener, budget):
                             if not data:
                                 return
                             if source is sender:
-                                data = data[:budget - sent]
+                                if not drop_replies:
+                                    data = data[:budget - sent]
                                 sent += len(data)
+                            elif drop_replies and sent >= budget:
+                                continue
                             pipes[source].sendall(data)
-                            if sent == budget:
+                            if not drop_replies and sent == budget:
                                 return
         except OSError as error:
             if not stopped.is_set():
@@ -121,18 +125,23 @@ class ResumeTests(unittest.TestCase):
         self.fail("Expected WebSocket state was not received")
 
     @contextmanager
-    def wire_session(self, *, context=None):
+    def wire_session(self, *, context=None, receipts=False):
         context = context or tls_context(self.profile)
+        if receipts:
+            context.set_alpn_protocols([RECEIPT_PROTOCOL])
         with socket.create_connection(("127.0.0.1", RECEIVER_PORT), timeout=5) as raw:
             with context.wrap_socket(raw, server_hostname="onyx.invalid") as peer:
+                self.assertEqual(peer.selected_alpn_protocol(), RECEIPT_PROTOCOL if receipts else None)
                 peer.sendall(b"ONB5\0\x01")
                 self.assertEqual(read_exact(peer, 1), b"\x01")
                 yield peer
+                if receipts:
+                    self.assertEqual(peer.recv(1), b"")
 
     @staticmethod
-    def offer(peer, filename, transfer_id, resume=False):
-        send_header(peer, filename, len(BODY))
-        peer.sendall(transfer_id + HASH + bytes([resume]))
+    def offer(peer, filename, transfer_id, resume=False, *, digest=HASH, size=len(BODY)):
+        send_header(peer, filename, size)
+        peer.sendall(transfer_id + digest + bytes([resume]))
 
     def negotiate(self, peer):
         self.assertEqual(read_exact(peer, 1), b"\x01")
@@ -152,6 +161,147 @@ class ResumeTests(unittest.TestCase):
         ), None))
         self.assertEqual(entry["offset"], 110000)
         return entry
+
+    def test_receipt_recovers_lost_ack_after_both_apps_restart(self):
+        source = self.root / "lost-ack.bin"
+        source.write_bytes(BODY)
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.settimeout(6)
+            address = f"127.0.0.1:{listener.getsockname()[1]}"
+            with self.managed() as (api, _, __):
+                self.start_receiver(api)
+                identity = api("identity")[1]
+                with sever_after(listener, len(BODY) // 2, drop_replies=True):
+                    code, response = api("transfers/send", {
+                        "address": address, "peer_id": identity["fingerprint"],
+                        "files": [str(source)],
+                    })
+                    self.assertEqual(code, 202, response)
+                    self.accept(api, self.approval(api, source.name))
+                    wait_for(lambda: api("history?direction=receive&status=completed")[1]["total"] == 1)
+                    self.assertEqual(api("history?direction=send&status=completed")[1]["total"], 0)
+                interrupted = wait_for(lambda: next(iter(
+                    api("history?direction=send&status=interrupted")[1]["items"]
+                ), None))
+                key = interrupted["resume_key"]
+                wait_for(lambda: any(entry["id"] == key for entry in self.entries(api)))
+
+        source.unlink()
+        with self.managed() as (api, _, __):
+            self.start_receiver(api)
+            self.assertEqual(api("devices/discover", method="POST")[0], 202)
+            wait_for(lambda: any(
+                item["peer_id"] == identity["fingerprint"] and item["address"].endswith(":7878")
+                for item in api("devices")[1]
+            ))
+            entry, = self.entries(api)
+            self.assertTrue(entry["awaiting_receipt"])
+            self.assertFalse(entry["source_available"])
+            self.assertEqual(api(f"partials/{key}/resume", method="POST")[0], 202)
+            wait_for(lambda: api("history?direction=send&status=completed")[1]["total"] == 1)
+            wait_for(lambda: not self.entries(api))
+            self.assertFalse(api("requests")[1])
+            self.assertEqual(api("history?status=interrupted")[1]["total"], 0)
+            transfer_id = bytes.fromhex(key[2:])
+
+            def replay():
+                with self.wire_session(receipts=True) as peer:
+                    self.offer(peer, source.name, transfer_id, resume=True)
+                    status = read_exact(peer, 1)
+                    if status == b"\x00":  # The previous session may still hold the entry lock.
+                        return False
+                    self.assertEqual(status, b"\x02")
+                    return True
+
+            for _ in range(2):
+                wait_for(replay)
+            with self.wire_session() as legacy:
+                self.offer(legacy, source.name, transfer_id, resume=True)
+                self.assertEqual(read_exact(legacy, 1), b"\x04")
+            history = api("history")[1]
+            self.assertEqual(history["total"], 2)
+            self.assertTrue(all(row["sha256"] == HASH.hex() for row in history["items"]))
+        self.assertEqual({item.name for item in self.destination.iterdir()}, {source.name})
+        self.assertEqual((self.destination / source.name).read_bytes(), BODY)
+
+    def test_recovers_publication_only_from_the_verified_file(self):
+        other = DeviceSecurity(self.root / "other-security")
+        other.initialize()
+        name, transfer_id = "published.bin", bytes([8]) * 16
+        pending_name, pending_id = "verified.bin", bytes([10]) * 16
+        with self.managed() as (api, _, __):
+            identity = other.identity()
+            code, response = api("peers", {
+                "name": "Other sender",
+                "expected_fingerprint": identity["fingerprint"],
+                "certificate_pem": identity["certificate_pem"],
+                "ca_pem": identity["ca_pem"],
+            })
+            self.assertEqual(code, 200, response)
+            self.start_receiver(api)
+            saved = self.make_partial(api, name, transfer_id)
+            pending = self.make_partial(api, pending_name, pending_id)
+
+        # Recreate the verified manifests before and after the publication step.
+        for item in (saved, pending):
+            part = next(self.destination.glob(f".onyx-*-{item['id']}.part"))
+            part.write_bytes(BODY)
+            manifest = self.profile / "resume" / f"{item['id']}.json"
+            metadata = json.loads(manifest.read_text(encoding="utf-8"))
+            metadata.update(verified=True, offset=len(BODY), prefix_sha256=list(HASH))
+            manifest.write_text(json.dumps(metadata), encoding="utf-8")
+        part = next(self.destination.glob(f".onyx-*-{saved['id']}.part"))
+        destination = self.destination / name
+        destination.write_bytes(BODY)
+        with self.managed() as (api, _, __):
+            self.start_receiver(api)
+            with self.wire_session(receipts=True) as peer:
+                self.offer(peer, name, transfer_id, resume=True)
+                self.assertEqual(read_exact(peer, 1), b"\x00")
+            self.assertEqual(api("history?status=completed")[1]["total"], 0)
+
+            destination.unlink()
+            destination.hardlink_to(part)
+            alternate = ssl.create_default_context(cafile=str(self.profile / "security" / "ca.pem"))
+            alternate.load_cert_chain(other.cert_path, other.key_path)
+            with self.wire_session(context=alternate, receipts=True) as peer:
+                self.offer(peer, name, transfer_id, resume=True)
+                self.assertEqual(read_exact(peer, 1), b"\x04")
+            with self.wire_session(receipts=True) as peer:
+                self.offer(peer, name, bytes([9]) * 16, resume=True)
+                self.assertEqual(read_exact(peer, 1), b"\x04")
+            for mismatch in ({"digest": EMPTY_HASH}, {"size": len(BODY) - 1}):
+                with self.wire_session(receipts=True) as peer:
+                    self.offer(peer, name, transfer_id, resume=True, **mismatch)
+                    self.assertEqual(read_exact(peer, 1), b"\x05")
+
+            with self.wire_session(receipts=True) as first, self.wire_session(receipts=True) as second:
+                self.offer(first, name, transfer_id, resume=True)
+                self.offer(second, name, transfer_id, resume=True)
+                statuses = {read_exact(first, 1), read_exact(second, 1)}
+                self.assertIn(b"\x02", statuses)
+                self.assertLessEqual(statuses, {b"\x00", b"\x02"})
+            with self.wire_session(context=alternate, receipts=True) as peer:
+                self.offer(peer, name, transfer_id, resume=True)
+                self.assertEqual(read_exact(peer, 1), b"\x04")
+            with self.wire_session(receipts=True) as peer:
+                self.offer(peer, name, transfer_id, resume=True, digest=EMPTY_HASH)
+                self.assertEqual(read_exact(peer, 1), b"\x05")
+            self.assertFalse(api("requests")[1])
+            self.assertEqual(api("history?status=completed")[1]["total"], 1)
+
+            with self.wire_session(receipts=True) as peer:
+                self.offer(peer, pending_name, pending_id, resume=True)
+                self.accept(api, self.approval(api, pending_name))
+                self.assertEqual(self.negotiate(peer), len(BODY))
+                peer.sendall(HASH)
+                self.assertEqual(read_exact(peer, 1), b"\x02")
+            wait_for(lambda: api("history?status=completed")[1]["total"] == 2)
+            self.assertEqual(api("history?status=interrupted")[1]["total"], 0)
+        self.assertEqual({item.name for item in self.destination.iterdir()}, {name, pending_name})
+        self.assertEqual(destination.read_bytes(), BODY)
 
     def test_real_transfer_resumes_after_restart_and_rejects_changed_source(self):
         source = self.root / "sample.bin"

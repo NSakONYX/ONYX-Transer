@@ -111,6 +111,18 @@ class TransferManager:
         return updated_transfers
 
     def mark_persisted(self, transfer_id):
+        transfer = self.transfers[transfer_id]
+        if transfer["status"] == "completed" and transfer["resume_key"]:
+            for previous_id in list(self.completed):
+                previous = self.transfers[previous_id]
+                if (
+                    previous["status"] == "interrupted"
+                    and previous["resume_key"] == transfer["resume_key"]
+                    and previous["direction"] == transfer["direction"]
+                    and previous["total_bytes"] == transfer["total_bytes"]
+                ):
+                    self.completed.remove(previous_id)
+                    del self.transfers[previous_id]
         # Keep visible terminal transfers in completion order for the live feed.
         self.transfers[transfer_id] = self.transfers.pop(transfer_id)
         self.completed.append(transfer_id)

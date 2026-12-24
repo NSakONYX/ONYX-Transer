@@ -30,6 +30,8 @@ pub type ClientTls = StreamOwned<ClientConnection, Transport>;
 pub type ServerTls = StreamOwned<ServerConnection, Transport>;
 
 const TLS_NAME: &str = "onyx.invalid";
+// Optional ONB5 support for Complete in response to a resume offer.
+pub const RECEIPT_ALPN: &[u8] = b"onyx-receipts/1";
 
 pub fn tls_provider() -> Arc<CryptoProvider> {
     // The engine enables only the ring provider in Cargo.toml.
@@ -114,7 +116,7 @@ impl ServerSecurity {
         .build()
         .map_err(tls_error)?;
 
-        let config = ServerConfig::builder_with_provider(provider)
+        let mut config = ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(tls_error)?
             .with_client_cert_verifier(verifier)
@@ -123,6 +125,7 @@ impl ServerSecurity {
                 load_private_key()?,
             )
             .map_err(tls_error)?;
+        config.alpn_protocols = vec![RECEIPT_ALPN.to_vec()];
 
         let allowed_peers = config_value("ONYX_ALLOWED_PEERS")?
             .split(',')
@@ -169,7 +172,7 @@ impl ServerSecurity {
 }
 
 pub fn connect(socket: Transport) -> io::Result<ClientTls> {
-    let config = ClientConfig::builder_with_provider(tls_provider())
+    let mut config = ClientConfig::builder_with_provider(tls_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(tls_error)?
         .with_root_certificates(load_roots()?)
@@ -178,6 +181,7 @@ pub fn connect(socket: Transport) -> io::Result<ClientTls> {
             load_private_key()?,
         )
         .map_err(tls_error)?;
+    config.alpn_protocols = vec![RECEIPT_ALPN.to_vec()];
 
     let server_name = ServerName::try_from(TLS_NAME)
         .map_err(tls_error)?

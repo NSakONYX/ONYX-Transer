@@ -161,6 +161,8 @@ pub struct ResumeEntry {
     pub offset: u64,
     pub busy: bool,
     pub source_available: bool,
+    #[serde(default)]
+    pub awaiting_receipt: bool,
 }
 
 #[derive(Deserialize, Serialize)]
