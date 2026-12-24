@@ -45,6 +45,34 @@ An `.onyxidentity` file is a versioned JSON document with `format: "onyx-identit
 
 Discovery reports the last observed local network addresses during the current backend run. These UDP announcements are unverified, including when a claimed fingerprint matches a local trust entry. A missed scan does not establish that a device is offline.
 
+## Transfer history and settings
+
+**History** shows 50 transfers per page from the local SQLite database. Search matches file names, recorded device names and peer addresses regardless of case. Direction, status and chronological order can be combined with search. Select a filename to see the recorded timestamps, duration, error and SHA-256 checksum when available. The device name comes from the authenticated peer's trust entry at transfer time. Older records with only an address continue to show that address. Removing trust leaves the recorded history intact.
+
+An open History page refreshes after a terminal record is committed or the WebSocket reconnects. It keeps the selected filters and page number and returns to the last available page if the result count shrinks. New matching records can move individual rows between pages as the result set changes.
+
+Use **Settings** to edit the device name, receive directory and maximum concurrent outgoing sessions (1–16). **Browse** opens the system directory picker on Windows and Linux. You can also enter an absolute path. On save, the backend creates missing directories and checks that it can create a temporary file there. **Cancel** discards the draft. Changes to the device name or receive directory apply to a running receiver after **Restart receiver**. A receiver with an active connection refuses to stop. The outgoing session limit applies to subsequent sends. The ONYX, Dark and Light themes take effect immediately and persist locally in the desktop interface. About shows the version from the Tauri configuration.
+
+### History API and live state
+
+The authenticated `GET /api/history` endpoint retains the `items`, `total`, `limit` and `offset` response and the 50-record default. It accepts `limit` from 1 to 200, a nonnegative `offset`, `search` up to 128 characters, `direction=send|receive`, `status=active|completed|failed|interrupted` and `order=desc|asc`. SQLite reads the total and the page in one transaction. The index on `(started_at DESC, id DESC)` preserves a deterministic order for equal timestamps in either direction.
+
+`PUT /api/settings` persists the configuration and reports `server_restart_required`. `POST /api/server/restart` applies pending receiver settings through the same idle check as a normal stop. It returns 202 when the replacement process is accepted. The next state updates report when the receiver is listening.
+
+Live state and the current transfer list retain all active transfers, pending requests and running jobs plus 64 committed terminal transfers and 32 finished jobs. The job limit reserves the most recent finished receiver and discovery entries if present. Terminal database writes retry while the backend is running. During a persistent storage failure, the affected watcher waits for SQLite before consuming further events. Successfully committed terminal records increment `history_revision` in the existing WebSocket state message. SQLite retains the full history across restarts.
+
+### Snapshot measurement
+
+The table shows UTF-8 bytes for the serialized `state_updated` message, including the envelope, using the same synthetic single-file sessions with one finished job per transfer. The measurement excludes WebSocket framing and compression.
+
+| Finished transfers | Previous bytes | Current bytes |
+| ---: | ---: | ---: |
+| 100 | 88,118 | 45,977 |
+| 1,000 | 882,818 | 46,202 |
+| 6,000 | 5,317,818 | 46,426 |
+
+In a temporary 6,000-record database, the median deep-page query at offset 5,900 went from 15.6 ms to 4.2 ms across 31 reads after replacing the timestamp-only index. SQLite no longer reports a temporary sort for equal timestamps. The combined name and status filter took about 18 ms on the same dataset.
+
 ## Build and check
 
 From `frontend/`:

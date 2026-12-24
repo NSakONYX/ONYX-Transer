@@ -26,6 +26,8 @@ pub struct Snapshot {
     pub devices: Vec<Device>,
     #[serde(default)]
     pub trust_revision: u64,
+    #[serde(default)]
+    pub history_revision: u64,
     pub transfers: Vec<Transfer>,
     pub settings: Settings,
     pub server_restart_required: bool,
@@ -177,10 +179,43 @@ pub enum ApprovalStatus {
 
 #[derive(Deserialize, Serialize)]
 pub struct History {
-    pub items: Vec<Transfer>,
+    pub items: Vec<HistoryItem>,
     pub total: u64,
     pub limit: u32,
-    pub offset: u32,
+    pub offset: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct HistoryItem {
+    #[serde(flatten)]
+    pub transfer: Transfer,
+    pub peer_name: Option<String>,
+    pub sha256: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct HistoryQuery {
+    pub limit: u32,
+    pub offset: u64,
+    pub search: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direction: Option<Direction>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<TransferStatus>,
+    pub order: HistoryOrder,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryOrder {
+    Asc,
+    Desc,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct SettingsResult {
+    pub settings: Settings,
+    pub server_restart_required: bool,
 }
 
 #[derive(Deserialize)]

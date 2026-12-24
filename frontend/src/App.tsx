@@ -60,7 +60,7 @@ export function App() {
           <IncomingTransfers />
           {page === "transfer" && <TransferPage selection={selection} target={target} onTarget={setTarget} />}
           {page === "devices" && <DevicesPage onChoose={chooseDevice} />}
-          {page === "history" && <HistoryPage />}
+          <HistoryPage active={page === "history"} />
           {page === "settings" && <SettingsPage />}
         </div>
       </main>

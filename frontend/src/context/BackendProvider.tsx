@@ -2,7 +2,7 @@ import { isTauri } from "@tauri-apps/api/core";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import type { PropsWithChildren } from "react";
 import { backendApi, describeError } from "../services/backend";
-import type { BackendView, History, Peer } from "../types/backend";
+import type { BackendView, Peer } from "../types/backend";
 
 const initialView: BackendView = {
   revision: -1,
@@ -12,7 +12,7 @@ const initialView: BackendView = {
   snapshot: null,
 };
 
-type ReceiverAction = "startReceiver" | "stopReceiver" | "discover" | "restart";
+type ReceiverAction = "startReceiver" | "stopReceiver" | "restartReceiver" | "discover" | "restart";
 type TrustAction = "pair" | "removePeer";
 type BackendAction = ReceiverAction | TrustAction;
 
@@ -25,13 +25,11 @@ type Result<T> = {
 interface BackendContextValue {
   view: BackendView;
   peers: Result<Peer[]> | null;
-  history: Result<History> | null;
-  historyOffset: number;
-  setHistoryOffset: (offset: number) => void;
   busy: BackendAction | null;
   actionError: string | null;
   clearActionError: () => void;
   act: (action: ReceiverAction) => Promise<void>;
+  restartReceiver: () => Promise<void>;
   pair: (id: number, expected: string) => Promise<void>;
   removePeer: (fingerprint: string) => Promise<void>;
 }
@@ -42,8 +40,6 @@ export function BackendProvider({ children }: PropsWithChildren) {
   const [view, setView] = useState(initialView);
   const [peers, setPeers] = useState<(Result<Peer[]> & { revision: number; refresh: number }) | null>(null);
   const [peerRefresh, setPeerRefresh] = useState(0);
-  const [history, setHistory] = useState<(Result<History> & { offset: number }) | null>(null);
-  const [historyOffset, setHistoryOffset] = useState(0);
   const [busy, setBusy] = useState<BackendAction | null>(null);
   const operation = useRef(false);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -88,9 +84,6 @@ export function BackendProvider({ children }: PropsWithChildren) {
 
   const connection = view.status === "connected" ? view.connection : 0;
   const trustRevision = view.snapshot?.trust_revision ?? 0;
-  const terminalTransfers = view.snapshot?.transfers.reduce(
-    (count, transfer) => count + (transfer.status === "active" ? 0 : 1), 0,
-  ) ?? 0;
 
   useEffect(() => {
     if (!connection) return;
@@ -105,18 +98,6 @@ export function BackendProvider({ children }: PropsWithChildren) {
     );
     return () => { current = false; };
   }, [connection, peerRefresh, trustRevision]);
-
-  useEffect(() => {
-    if (!connection) return;
-    let current = true;
-    void backendApi.history(historyOffset).then(
-      (data) => { if (current) setHistory({ connection, offset: historyOffset, data, error: null }); },
-      (error: unknown) => {
-        if (current) setHistory({ connection, offset: historyOffset, data: null, error: describeError(error) });
-      },
-    );
-    return () => { current = false; };
-  }, [connection, historyOffset, terminalTransfers]);
 
   const run = useCallback(async (action: BackendAction, request: () => Promise<unknown>) => {
     if (operation.current) throw new Error("Wait for the current desktop operation to finish.");
@@ -136,6 +117,8 @@ export function BackendProvider({ children }: PropsWithChildren) {
     if (action === "discover") setPeerRefresh((previous) => previous + 1);
   }).catch((error: unknown) => setActionError(describeError(error))), [run]);
 
+  const restartReceiver = useCallback(() => run("restartReceiver", backendApi.restartReceiver), [run]);
+
   const changeTrust = useCallback((action: TrustAction, request: () => Promise<unknown>) =>
     run(action, async () => {
       try {
@@ -154,16 +137,14 @@ export function BackendProvider({ children }: PropsWithChildren) {
   const value = useMemo(() => ({
     view,
     peers: peers?.connection === connection && peers.revision === trustRevision && peers.refresh === peerRefresh ? peers : null,
-    history: history?.connection === connection && history.offset === historyOffset ? history : null,
-    historyOffset,
-    setHistoryOffset,
     busy,
     actionError,
     clearActionError,
     act,
+    restartReceiver,
     pair,
     removePeer,
-  }), [view, peers, history, connection, trustRevision, peerRefresh, historyOffset, busy, actionError, clearActionError, act, pair, removePeer]);
+  }), [view, peers, connection, trustRevision, peerRefresh, busy, actionError, clearActionError, act, restartReceiver, pair, removePeer]);
 
   return <BackendContext.Provider value={value}>{children}</BackendContext.Provider>;
 }

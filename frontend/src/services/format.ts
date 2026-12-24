@@ -1,5 +1,6 @@
 const decimal = new Intl.NumberFormat("en", { maximumFractionDigits: 1 });
 const dateTime = new Intl.DateTimeFormat("en", { dateStyle: "medium", timeStyle: "short" });
+const dateTimeWithSeconds = new Intl.DateTimeFormat("en", { dateStyle: "medium", timeStyle: "medium" });
 
 function valid(value: number | null | undefined): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;
@@ -38,7 +39,7 @@ export function formatProgress(percentage: number | null | undefined): string {
   return progress === undefined ? "—" : decimal.format(progress) + "%";
 }
 
-export function formatDate(value: string): string {
+export function formatDate(value: string, withSeconds = false): string {
   const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? "—" : dateTime.format(date);
+  return Number.isNaN(date.getTime()) ? "—" : (withSeconds ? dateTimeWithSeconds : dateTime).format(date);
 }

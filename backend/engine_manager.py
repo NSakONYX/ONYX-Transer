@@ -12,6 +12,7 @@ from .transfer_manager import TransferManager
 
 logger = logging.getLogger(__name__)
 MAX_DISCOVERY_ADDRESSES = 256
+RECENT_JOB_LIMIT = 32
 
 
 class EngineManager:
@@ -29,6 +30,7 @@ class EngineManager:
         self.jobs = {}
         self.devices = {}
         self.trust_revision = 0
+        self.history_revision = 0
 
         self.processes = {}
         self.tasks = {}
@@ -42,58 +44,59 @@ class EngineManager:
 
     async def start_job(self, kind, arguments, peer_id=None):
         async with self.lock:
-            if self.closing:
-                raise RuntimeError("Engine manager is shutting down")
+            return await self._start_job(kind, arguments, peer_id)
 
-            active_jobs = [self.jobs[job_id] for job_id in self.processes]
+    async def _start_job(self, kind, arguments, peer_id=None):
+        if self.closing:
+            raise RuntimeError("Engine manager is shutting down")
 
-            if kind in ("server", "discover") and any(
-                job["kind"] == kind for job in active_jobs
-            ):
-                raise RuntimeError(f"{kind} process already running")
+        active_jobs = [self.jobs[job_id] for job_id in self.processes]
 
-            if kind == "send":
-                active_sends = sum(job["kind"] == "send" for job in active_jobs)
+        if kind in ("server", "discover") and any(
+            job["kind"] == kind for job in active_jobs
+        ):
+            raise RuntimeError(f"{kind} process already running")
 
-                if active_sends >= self.settings["max_outgoing_sessions"]:
-                    raise RuntimeError("Maximum outgoing sessions reached")
+        if kind == "send":
+            active_sends = sum(job["kind"] == "send" for job in active_jobs)
 
-            job_id = uuid4().hex
+            if active_sends >= self.settings["max_outgoing_sessions"]:
+                raise RuntimeError("Maximum outgoing sessions reached")
 
-            environment = await asyncio.to_thread(self._job_environment, kind, peer_id)
-            process = await self.bridge.start(arguments, environment)
+        job_id = uuid4().hex
 
-            self.jobs[job_id] = {
-                "id": job_id,
-                "kind": kind,
-                "status": "starting",
-                "ready": False,
-                "pid": process.pid,
-                "exit_code": None,
-                "error": None,
-                "stop_requested": False,
-                "started_at": datetime.now(UTC).isoformat(),
-                "finished_at": None,
-            }
+        environment = await asyncio.to_thread(self._job_environment, kind, peer_id)
+        process = await self.bridge.start(arguments, environment)
 
-            if kind == "server":
-                self.jobs[job_id]["effective_settings"] = deepcopy(self.settings)
-            elif kind == "send":
-                self.jobs[job_id].update(
-                    address=arguments[1],
-                    peer_id=peer_id,
-                    filename=Path(arguments[2]).name if len(arguments) == 3 else None,
-                )
+        self.jobs[job_id] = {
+            "id": job_id,
+            "kind": kind,
+            "status": "starting",
+            "ready": False,
+            "pid": process.pid,
+            "exit_code": None,
+            "error": None,
+            "stop_requested": False,
+            "started_at": datetime.now(UTC).isoformat(),
+            "finished_at": None,
+        }
 
-            self.processes[job_id] = process
-
-            self.tasks[job_id] = asyncio.create_task(
-                self.watch_process(job_id, process)
+        if kind == "server":
+            self.jobs[job_id]["effective_settings"] = deepcopy(self.settings)
+        elif kind == "send":
+            self.jobs[job_id].update(
+                address=arguments[1],
+                peer_id=peer_id,
+                filename=Path(arguments[2]).name if len(arguments) == 3 else None,
             )
 
-            self.notify()
+        self.processes[job_id] = process
 
-            return job_id
+        self.tasks[job_id] = asyncio.create_task(self.watch_process(job_id, process))
+
+        self.notify()
+
+        return job_id
 
     def _job_environment(self, kind, peer_id):
         environment = {
@@ -179,13 +182,16 @@ class EngineManager:
 
             self.processes.pop(job_id, None)
             self.tasks.pop(job_id, None)
+            self.prune_jobs()
 
             self.notify()
 
     async def handle_event(self, job_id, event):
         event_type = event.get("event")
 
-        job = self.jobs[job_id]
+        job = self.jobs.get(job_id)
+        if job is None or job.get("finished_at") is not None:
+            return
 
         match event_type:
             case "server_started":
@@ -243,9 +249,10 @@ class EngineManager:
                 else:
                     job["last_error"] = event["message"]
 
-        transfer = self.transfer_manager.handle_event(job_id, event)
-
+        transfer = self.transfer_manager.handle_event(job_id, event, job.get("peer_id"))
         if transfer is not None:
+            if transfer["peer_id"] and transfer["peer_name"] is None:
+                await self.record_peer_name(transfer)
             await self.persist_transfer(job_id, transfer)
 
         self.notify()
@@ -261,30 +268,90 @@ class EngineManager:
                 }
             )
 
-    async def persist_transfer(self, job_id, transfer):
+    def prune_jobs(self):
+        finished = [
+            job for job in self.jobs.values() if job["id"] not in self.processes
+        ]
+        if len(finished) <= RECENT_JOB_LIMIT:
+            return
+
+        # The receiver and discovery controls use the latest job of each kind.
+        latest_controls = {
+            job["kind"]: job["id"]
+            for job in finished
+            if job["kind"] in ("server", "discover")
+        }
+        keep = set(latest_controls.values())
+        ordered = sorted(finished, key=lambda job: job["finished_at"])
+        for job in reversed(ordered):
+            if job["id"] in keep:
+                continue
+            if len(keep) < RECENT_JOB_LIMIT:
+                keep.add(job["id"])
+            else:
+                del self.jobs[job["id"]]
+
+    async def record_peer_name(self, transfer):
+        live = self.transfer_manager.transfers[transfer["id"]]
         try:
-            await asyncio.to_thread(self.database.save_transfer, transfer)
+            peer = await asyncio.to_thread(self.security.get_peer, transfer["peer_id"])
+            transfer["peer_name"] = live["peer_name"] = peer["name"]
+        except (ValueError, OSError, KeyError, TypeError):
+            # Keep the recorded network address when a trusted name is unavailable.
+            logger.warning("Could not read the transfer's peer name", exc_info=True)
 
-        except (sqlite3.Error, OSError) as error:
-            logger.exception("Failed to persist transfer history")
+    async def persist_transfer(self, job_id, transfer):
+        transfer_id = transfer["id"]
+        terminal = transfer["status"] != "active"
+        while True:
+            try:
+                saved = await asyncio.to_thread(self.database.save_transfer, transfer)
+            except (sqlite3.Error, OSError) as error:
+                if self.jobs[job_id].get("storage_error") != str(error):
+                    logger.exception("Failed to persist transfer history")
+                self.jobs[job_id]["storage_error"] = str(error)
+                if not terminal or self.closing:
+                    return
+                self.notify()
+                # Backpressure bounds unwritten terminal events per engine process.
+                await asyncio.sleep(1)
+            else:
+                self.jobs[job_id].pop("storage_error", None)
+                if not saved:
+                    # SQLite already has the final record for this late event.
+                    del self.transfer_manager.transfers[transfer_id]
+                elif terminal:
+                    self.transfer_manager.mark_persisted(transfer_id)
+                    self.history_revision += 1
+                return
 
-            self.jobs[job_id]["storage_error"] = str(error)
-
-    async def get_history(self, limit=50, offset=0):
-        return await asyncio.to_thread(self.database.get_history, limit, offset)
+    async def get_history(self, limit=50, offset=0, **filters):
+        return await asyncio.to_thread(
+            self.database.get_history, limit, offset, **filters
+        )
 
     async def update_settings(self, settings):
         async with self.lock:
-            await asyncio.to_thread(self.database.update_settings, settings)
 
-            self.settings = deepcopy(settings)
+            async def commit():
+                await asyncio.to_thread(self.database.update_settings, settings)
+                self.settings = deepcopy(settings)
+                self.notify()
+                return {
+                    "settings": deepcopy(self.settings),
+                    "server_restart_required": self.server_restart_required(),
+                }
 
-            self.notify()
+            return await self._finish_operation(commit())
 
-            return {
-                "settings": deepcopy(self.settings),
-                "server_restart_required": (self.server_restart_required()),
-            }
+    @staticmethod
+    async def _finish_operation(operation):
+        task = asyncio.create_task(operation)
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await task
+            raise
 
     def server_restart_required(self):
         for job_id in self.processes:
@@ -303,6 +370,17 @@ class EngineManager:
     async def start_server(self):
         return await self.start_job("server", ["server"])
 
+    async def restart_server(self):
+        async with self.lock:
+            if self.closing or not self.server_restart_required():
+                raise RuntimeError("The receiver has no pending settings to apply.")
+
+            async def restart():
+                await self.stop_server()
+                return await self._start_job("server", ["server"])
+
+            return await self._finish_operation(restart())
+
     async def discover(self):
         return await self.start_job("discover", ["discover"])
 
@@ -320,13 +398,12 @@ class EngineManager:
 
         job = self.jobs[job_id]
 
-        job["stop_requested"] = True
-        job["status"] = "stopping"
-
-        self.notify()
-
-        if process.stdin is not None:
-            process.stdin.close()
+        if job["finished_at"] is None:
+            job["stop_requested"] = True
+            job["status"] = "stopping"
+            self.notify()
+            if process.stdin is not None:
+                process.stdin.close()
 
         try:
             await asyncio.wait_for(asyncio.shield(task), timeout=5)
@@ -388,12 +465,7 @@ class EngineManager:
                 return result
 
             # Keep the trust lock until disk writes finish, even if the request is cancelled.
-            task = asyncio.create_task(commit())
-            try:
-                return await asyncio.shield(task)
-            except asyncio.CancelledError:
-                await task
-                raise
+            return await self._finish_operation(commit())
 
     def get_devices(self):
         return [device.copy() for device in reversed(self.devices.values())]
@@ -403,6 +475,7 @@ class EngineManager:
             "jobs": deepcopy(list(self.jobs.values())),
             "devices": self.get_devices(),
             "trust_revision": self.trust_revision,
+            "history_revision": self.history_revision,
             "transfers": self.transfer_manager.get_transfers(),
             "settings": deepcopy(self.settings),
             "server_restart_required": (self.server_restart_required()),

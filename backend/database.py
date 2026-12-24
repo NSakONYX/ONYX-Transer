@@ -16,6 +16,7 @@ TRANSFER_COLUMNS = (
     "filename",
     "direction",
     "peer",
+    "peer_name",
     "total_bytes",
     "transferred_bytes",
     "percentage",
@@ -54,6 +55,7 @@ class Database:
                     filename TEXT NOT NULL,
                     direction TEXT NOT NULL,
                     peer TEXT NOT NULL,
+                    peer_name TEXT,
                     total_bytes INTEGER NOT NULL,
                     transferred_bytes INTEGER NOT NULL,
                     percentage REAL NOT NULL,
@@ -66,8 +68,10 @@ class Database:
                     finished_at TEXT
                 );
 
-                CREATE INDEX IF NOT EXISTS idx_transfers_started_at
-                ON transfers(started_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_transfers_started_at_id
+                ON transfers(started_at DESC, id DESC);
+
+                DROP INDEX IF EXISTS idx_transfers_started_at;
 
                 CREATE TABLE IF NOT EXISTS settings (
                     id INTEGER PRIMARY KEY CHECK(id = 1),
@@ -77,6 +81,10 @@ class Database:
                         CHECK(max_outgoing_sessions BETWEEN 1 AND 16)
                 );
             """)
+
+            columns = connection.execute("PRAGMA table_info(transfers)")
+            if not any(row["name"] == "peer_name" for row in columns):
+                connection.execute("ALTER TABLE transfers ADD COLUMN peer_name TEXT")
 
             connection.execute(
                 """
@@ -117,37 +125,71 @@ class Database:
             if column != "id"
         )
 
-        values = tuple(transfer[column] for column in TRANSFER_COLUMNS)
+        values = tuple(
+            transfer.get(column) if column == "peer_name" else transfer[column]
+            for column in TRANSFER_COLUMNS
+        )
 
         with closing(self.connect()) as connection, connection:
-            connection.execute(
+            cursor = connection.execute(
                 f"""
                 INSERT INTO transfers ({columns})
                 VALUES ({placeholders})
                 ON CONFLICT(id) DO UPDATE SET
                     {updates}
+                WHERE transfers.status = 'active'
                 """,
                 values,
             )
 
-    def get_history(self, limit=50, offset=0):
+            return cursor.rowcount == 1
+
+    def get_history(
+        self,
+        limit=50,
+        offset=0,
+        *,
+        search="",
+        direction=None,
+        status=None,
+        order="desc",
+    ):
+        clauses = []
+        parameters = []
+        if term := search.strip().casefold():
+            clauses.append(
+                "(instr(casefold(filename), ?) > 0 OR "
+                "instr(casefold(COALESCE(peer_name, '')), ?) > 0 OR "
+                "instr(casefold(peer), ?) > 0)"
+            )
+            parameters.extend((term, term, term))
+        if direction is not None:
+            clauses.append("direction = ?")
+            parameters.append(direction)
+        if status is not None:
+            clauses.append("status = ?")
+            parameters.append(status)
+        where = "WHERE " + " AND ".join(clauses) if clauses else ""
+        sort = "ASC" if order == "asc" else "DESC"
+
         with closing(self.connect()) as connection, connection:
+            connection.create_function("casefold", 1, str.casefold, deterministic=True)
             # Both queries must see the same snapshot during concurrent writes.
             connection.execute("BEGIN")
             rows = connection.execute(
-                """
+                f"""
                 SELECT *
                 FROM transfers
-                ORDER BY started_at DESC, id DESC
+                {where}
+                ORDER BY started_at {sort}, id {sort}
                 LIMIT ? OFFSET ?
-            """,
-                (limit, offset),
+                """,
+                (*parameters, limit, offset),
             ).fetchall()
 
-            total = connection.execute("""
-                SELECT COUNT(*)
-                FROM transfers
-            """).fetchone()[0]
+            total = connection.execute(
+                f"SELECT COUNT(*) FROM transfers {where}", parameters
+            ).fetchone()[0]
 
             return {
                 "items": [dict(row) for row in rows],

@@ -3,7 +3,8 @@ import ipaddress
 import secrets
 import sqlite3
 from pathlib import Path
-from typing import Annotated
+from tempfile import TemporaryFile
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -149,6 +150,23 @@ async def stop_server(request: Request):
         raise HTTPException(status_code=503, detail=str(error)) from error
 
 
+@router.post("/server/restart", status_code=202)
+async def restart_server(request: Request):
+    manager = request.app.state.manager
+
+    try:
+        job_id = await manager.restart_server()
+        return {"job_id": job_id, "status": "accepted"}
+    except RuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except TimeoutError as error:
+        raise HTTPException(
+            status_code=503, detail="Receiver stop request timed out"
+        ) from error
+    except OSError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+
+
 @router.post("/transfers/send", status_code=202)
 async def send_files(data: SendRequest, request: Request):
     manager = request.app.state.manager
@@ -178,11 +196,22 @@ async def get_history(
     request: Request,
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0, le=MAX_HISTORY_OFFSET),
+    search: str = Query(default="", max_length=128),
+    direction: Literal["send", "receive"] | None = None,
+    status: Literal["active", "completed", "failed", "interrupted"] | None = None,
+    order: Literal["asc", "desc"] = "desc",
 ):
     manager = request.app.state.manager
 
     try:
-        return await manager.get_history(limit, offset)
+        return await manager.get_history(
+            limit,
+            offset,
+            search=search,
+            direction=direction,
+            status=status,
+            order=order,
+        )
 
     except (sqlite3.Error, OSError) as error:
         raise HTTPException(
@@ -207,6 +236,8 @@ def prepare_receive_directory(value):
 
     directory = directory.resolve()
     directory.mkdir(parents=True, exist_ok=True)
+    with TemporaryFile(dir=directory):
+        pass
     return str(directory)
 
 

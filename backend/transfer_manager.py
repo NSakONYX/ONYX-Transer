@@ -1,11 +1,15 @@
+from collections import deque
 from datetime import UTC, datetime
+
+RECENT_TRANSFER_LIMIT = 64
 
 
 class TransferManager:
     def __init__(self):
         self.transfers = {}
+        self.completed = deque()
 
-    def handle_event(self, job_id, event):
+    def handle_event(self, job_id, event, peer_id=None):
         event_type = event.get("event")
 
         if event_type not in (
@@ -29,7 +33,8 @@ class TransferManager:
                 "filename": info["filename"],
                 "direction": info["direction"],
                 "peer": info["peer"],
-                "peer_id": info.get("peer_id"),
+                "peer_id": info.get("peer_id") or peer_id,
+                "peer_name": None,
                 "total_bytes": info["total_bytes"],
                 "transferred_bytes": 0,
                 "percentage": 0.0,
@@ -44,6 +49,8 @@ class TransferManager:
             }
 
         transfer = self.transfers[transfer_id]
+        if transfer["status"] != "active":
+            return None
 
         match event_type:
             case "transfer_started":
@@ -58,6 +65,7 @@ class TransferManager:
                 transfer["eta_seconds"] = event["eta_seconds"]
 
             case "transfer_completed":
+                transfer["awaiting_receiver"] = False
                 transfer["status"] = "completed"
                 transfer["percentage"] = 100.0
 
@@ -91,6 +99,13 @@ class TransferManager:
                 updated_transfers.append(transfer.copy())
 
         return updated_transfers
+
+    def mark_persisted(self, transfer_id):
+        # Keep visible terminal transfers in completion order for the live feed.
+        self.transfers[transfer_id] = self.transfers.pop(transfer_id)
+        self.completed.append(transfer_id)
+        if len(self.completed) > RECENT_TRANSFER_LIMIT:
+            del self.transfers[self.completed.popleft()]
 
     def get_transfers(self):
         return [transfer.copy() for transfer in self.transfers.values()]

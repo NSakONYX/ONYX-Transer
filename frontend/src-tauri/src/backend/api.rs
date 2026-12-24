@@ -1,10 +1,13 @@
 use std::{sync::Arc, time::Duration};
 
-use reqwest::{Client, Method, Response, StatusCode};
+use reqwest::{Client, Method, RequestBuilder, Response, StatusCode};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-use super::model::{History, Peer, PublicIdentity, SendReceipt, SendRequest, Snapshot};
+use super::model::{
+    History, HistoryQuery, Peer, PublicIdentity, SendReceipt, SendRequest, Settings,
+    SettingsResult, Snapshot,
+};
 
 pub const MAX_RESPONSE: usize = 4 * 1024 * 1024;
 
@@ -104,12 +107,23 @@ impl BackendApi {
         path: &str,
         body: Option<Value>,
     ) -> Result<T, ApiError> {
-        let url = format!("http://127.0.0.1:{}{}", self.port, path);
-        let mut request = self.client.request(method, url).bearer_auth(&self.token);
+        let mut request = self.route(method, path);
         if let Some(body) = body {
             request = request.json(&body);
         }
 
+        self.send_request(request).await
+    }
+
+    fn route(&self, method: Method, path: &str) -> RequestBuilder {
+        let url = format!("http://127.0.0.1:{}{}", self.port, path);
+        self.client.request(method, url).bearer_auth(&self.token)
+    }
+
+    async fn send_request<T: DeserializeOwned>(
+        &self,
+        request: RequestBuilder,
+    ) -> Result<T, ApiError> {
         let response = request.send().await.map_err(ApiError::network)?;
         let status = response.status();
         if !status.is_success() {
@@ -205,13 +219,18 @@ impl BackendApi {
         self.request(Method::GET, "/api/peers", None).await
     }
 
-    pub async fn history(&self, offset: u32) -> Result<History, ApiError> {
-        self.request(
-            Method::GET,
-            &format!("/api/history?limit=50&offset={offset}"),
-            None,
-        )
-        .await
+    pub async fn history(&self, query: HistoryQuery) -> Result<History, ApiError> {
+        self.send_request(self.route(Method::GET, "/api/history").query(&query))
+            .await
+    }
+
+    pub async fn update_settings(&self, settings: Settings) -> Result<SettingsResult, ApiError> {
+        self.request(Method::PUT, "/api/settings", Some(json!(settings)))
+            .await
+    }
+
+    pub async fn restart_receiver(&self) -> Result<(), ApiError> {
+        self.post("/api/server/restart", None, "accepted").await
     }
 
     pub async fn send(&self, data: SendRequest) -> Result<SendReceipt, ApiError> {

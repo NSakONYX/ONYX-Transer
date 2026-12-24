@@ -1,7 +1,13 @@
+import { open } from "@tauri-apps/plugin-dialog";
 import { Check } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import type { FormEvent } from "react";
+import { productName, version } from "../../src-tauri/tauri.conf.json";
 import { useTheme } from "../context/ThemeProvider";
 import { useBackend } from "../context/BackendProvider";
+import { backendApi, describeError } from "../services/backend";
 import type { Theme } from "../context/ThemeProvider";
+import type { Settings, SettingsResult } from "../types/backend";
 
 const themes: ReadonlyArray<{ id: Theme; label: string }> = [
   { id: "onyx", label: "ONYX" },
@@ -9,18 +15,158 @@ const themes: ReadonlyArray<{ id: Theme; label: string }> = [
   { id: "light", label: "Light" },
 ];
 
+type Draft = Omit<Settings, "max_outgoing_sessions"> & { max_outgoing_sessions: string };
+
+function toDraft(settings: Settings): Draft {
+  return { ...settings, max_outgoing_sessions: String(settings.max_outgoing_sessions) };
+}
+
+function settingsKey(settings: Settings | undefined): string {
+  return settings ? JSON.stringify([settings.device_name, settings.receive_directory, settings.max_outgoing_sessions]) : "";
+}
+
 export function SettingsPage() {
   const { theme, setTheme } = useTheme();
-  const { view } = useBackend();
-  const settings = view.snapshot?.settings;
+  const { view, busy, restartReceiver } = useBackend();
+  const snapshot = view.snapshot;
+  const snapshotKey = settingsKey(snapshot?.settings);
+  const [draft, setDraft] = useState<Draft | null>(null);
+  const [saved, setSaved] = useState<{ connection: number; before: string; result: SettingsResult } | null>(null);
+  const [notice, setNotice] = useState<{ kind: "success" | "error"; text: string } | null>(null);
+  const operation = useRef(false);
+  const [pending, setPending] = useState<"choose" | "save" | "restart" | null>(null);
+
+  // The PUT response can reach React before the matching WebSocket settings.
+  const acknowledged = saved?.connection === view.connection
+    && saved.before === snapshotKey
+    && settingsKey(saved.result.settings) !== snapshotKey ? saved.result : null;
+  const settings = acknowledged?.settings ?? snapshot?.settings;
+  const needsRestart = acknowledged?.server_restart_required ?? snapshot?.server_restart_required;
+  const receiver = snapshot?.jobs.find((job) => job.kind === "server" && job.status === "running" && job.ready);
+  const baseline = settings && toDraft(settings);
+  const values = draft ?? baseline;
+  const dirty = values && baseline && (
+    values.device_name !== baseline.device_name ||
+    values.receive_directory !== baseline.receive_directory ||
+    values.max_outgoing_sessions !== baseline.max_outgoing_sessions
+  );
+  const online = view.status === "connected" && !!settings;
+
+  useEffect(() => {
+    if (saved && !acknowledged) setSaved(null);
+  }, [saved, acknowledged]);
+
+  function edit(changes: Partial<Draft>) {
+    if (!values) return;
+    setDraft({ ...values, ...changes });
+    setNotice(null);
+  }
+
+  async function run(kind: NonNullable<typeof pending>, action: () => Promise<void>) {
+    if (operation.current) return;
+    operation.current = true;
+    setPending(kind);
+    setNotice(null);
+    try {
+      await action();
+    } catch (error) {
+      setNotice({ kind: "error", text: describeError(error) });
+    } finally {
+      operation.current = false;
+      setPending(null);
+    }
+  }
+
+  function chooseFolder() {
+    void run("choose", async () => {
+      const directory = await open({
+        directory: true,
+        multiple: false,
+        defaultPath: baseline?.receive_directory,
+        title: "Choose receive folder",
+      });
+      if (directory !== null) edit({ receive_directory: directory });
+    });
+  }
+
+  function saveSettings(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!online || !dirty || !values) return;
+    void run("save", async () => {
+      const sessions = Number(values.max_outgoing_sessions);
+      if (!/^[a-zA-Z0-9._-]{1,64}$/.test(values.device_name)) {
+        throw new Error("Use 1 to 64 letters, digits, dots, underscores or hyphens for the device name.");
+      }
+      if (!values.receive_directory.trim() || Array.from(values.receive_directory).length > 4096) {
+        throw new Error("Enter a receive directory up to 4096 characters long.");
+      }
+      if (!Number.isInteger(sessions) || sessions < 1 || sessions > 16) {
+        throw new Error("Maximum outgoing sessions must be a whole number from 1 to 16.");
+      }
+      const result = await backendApi.updateSettings({ ...values, max_outgoing_sessions: sessions });
+      setSaved({ connection: view.connection, before: snapshotKey, result });
+      setDraft(null);
+      setNotice({ kind: "success", text: "Settings saved." });
+    });
+  }
+
+  function applyReceiverSettings() {
+    void run("restart", async () => {
+      await restartReceiver();
+      setNotice({ kind: "success", text: "Receiver restart requested." });
+    });
+  }
 
   return (
     <>
-      <header className="page-header">
-        <h1>Settings</h1>
-        <p>Manage your appearance and transfer preferences.</p>
-      </header>
-      <section className="page-section" aria-labelledby="appearance-heading">
+      <header className="page-header"><h1>Settings</h1></header>
+      <form onSubmit={saveSettings}>
+        <section className="page-section" aria-labelledby="device-settings-heading">
+          <div className="section-heading"><h2 id="device-settings-heading">Device</h2></div>
+          <div className="settings-row">
+            <label htmlFor="device-name">Device name</label>
+            <input id="device-name" value={values?.device_name ?? ""} placeholder="Unavailable offline"
+              required maxLength={64} pattern="[a-zA-Z0-9._\-]+" disabled={!online || pending !== null}
+              onChange={(event) => edit({ device_name: event.currentTarget.value })} />
+          </div>
+        </section>
+        <section className="page-section separated" aria-labelledby="transfer-settings-heading">
+          <div className="section-heading"><h2 id="transfer-settings-heading">Transfers</h2></div>
+          <div className="settings-row">
+            <label htmlFor="receive-directory">Receive directory</label>
+            <div className="directory-field">
+              <input id="receive-directory" value={values?.receive_directory ?? ""} placeholder="Unavailable offline"
+                required title={values?.receive_directory} disabled={!online || pending !== null}
+                onChange={(event) => edit({ receive_directory: event.currentTarget.value })} />
+              <button className="button" type="button" disabled={!online || pending !== null} onClick={chooseFolder}>Browse</button>
+            </div>
+          </div>
+          <div className="settings-row">
+            <label htmlFor="outgoing-sessions">Maximum outgoing sessions</label>
+            <input id="outgoing-sessions" type="number" min={1} max={16} step={1} required
+              value={values?.max_outgoing_sessions ?? ""} placeholder="Unavailable offline" disabled={!online || pending !== null}
+              onChange={(event) => edit({ max_outgoing_sessions: event.currentTarget.value })} />
+          </div>
+          {needsRestart && (
+            <div className="settings-restart">
+              <p className="field-note">Restart the receiver to apply the saved device name or receive directory. Active connections must finish first.</p>
+              <button className="button" type="button" disabled={!online || !receiver || pending !== null || busy !== null}
+                onClick={applyReceiverSettings}>{pending === "restart" ? "Restarting\u2026" : "Restart receiver"}</button>
+            </div>
+          )}
+          <div className="settings-actions">
+            {notice && <span className={notice.kind === "error" ? "error-text" : "field-note"}
+              role={notice.kind === "error" ? "alert" : "status"}>{notice.text}</span>}
+            {dirty && !notice && <span className="field-note" role="status">Unsaved changes</span>}
+            <button className="button" type="button" disabled={!draft || pending !== null}
+              onClick={() => { setDraft(null); setNotice(null); }}>Cancel</button>
+            <button className="button primary-button" type="submit" disabled={!online || !dirty || pending !== null}>
+              {pending === "save" ? "Saving\u2026" : "Save changes"}
+            </button>
+          </div>
+        </section>
+      </form>
+      <section className="page-section separated" aria-labelledby="appearance-heading">
         <div className="section-heading"><h2 id="appearance-heading">Appearance</h2></div>
         <fieldset className="theme-options">
           <legend className="visually-hidden">Color theme</legend>
@@ -48,24 +194,9 @@ export function SettingsPage() {
           ))}
         </fieldset>
       </section>
-      <section className="page-section separated" aria-labelledby="device-settings-heading">
-        <div className="section-heading"><h2 id="device-settings-heading">Device</h2></div>
-        <div className="settings-row">
-          <label htmlFor="device-name">Device name</label>
-          <input id="device-name" value={settings?.device_name ?? ""} placeholder="Unavailable offline" readOnly disabled={!settings} />
-        </div>
-      </section>
-      <section className="page-section separated" aria-labelledby="transfer-settings-heading">
-        <div className="section-heading"><h2 id="transfer-settings-heading">Transfers</h2></div>
-        {view.snapshot?.server_restart_required && <p className="field-note">Restart the receiver to apply the backend settings.</p>}
-        <div className="settings-row">
-          <label htmlFor="receive-directory">Receive folder</label>
-          <input id="receive-directory" value={settings?.receive_directory ?? ""} placeholder="Unavailable offline" readOnly disabled={!settings} />
-        </div>
-        <div className="settings-row">
-          <label htmlFor="outgoing-sessions">Maximum outgoing sessions</label>
-          <input id="outgoing-sessions" value={settings?.max_outgoing_sessions ?? ""} placeholder="Unavailable offline" readOnly disabled={!settings} />
-        </div>
+      <section className="page-section separated" aria-labelledby="about-heading">
+        <div className="section-heading"><h2 id="about-heading">About</h2></div>
+        <div className="settings-about"><strong>{productName}</strong><span>Version {version}</span></div>
       </section>
     </>
   );

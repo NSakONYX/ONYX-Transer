@@ -9,6 +9,8 @@ fn main() {
         "pair_device",
         "remove_peer",
         "get_history",
+        "update_settings",
+        "restart_receiver",
         "discover_devices",
         "start_receiver",
         "stop_receiver",

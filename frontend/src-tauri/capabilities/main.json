@@ -18,6 +18,8 @@
     "allow-pair-device",
     "allow-remove-peer",
     "allow-get-history",
+    "allow-update-settings",
+    "allow-restart-receiver",
     "allow-discover-devices",
     "allow-start-receiver",
     "allow-stop-receiver",

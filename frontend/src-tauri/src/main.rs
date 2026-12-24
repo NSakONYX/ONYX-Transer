@@ -37,6 +37,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             identity::pair_device,
             identity::remove_peer,
             commands::get_history,
+            commands::update_settings,
+            commands::restart_receiver,
             commands::discover_devices,
             commands::start_receiver,
             commands::stop_receiver,

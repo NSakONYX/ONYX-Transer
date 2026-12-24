@@ -94,6 +94,7 @@ export interface Snapshot {
   jobs: Job[];
   devices: Device[];
   trust_revision: number;
+  history_revision: number;
   transfers: Transfer[];
   settings: Settings;
   server_restart_required: boolean;
@@ -109,8 +110,27 @@ export interface BackendView {
   snapshot: Snapshot | null;
 }
 
+export interface HistoryItem extends Transfer {
+  peer_name: string | null;
+  sha256: string | null;
+}
+
+export interface HistoryQuery {
+  limit: number;
+  offset: number;
+  search: string;
+  direction: Transfer["direction"] | null;
+  status: Transfer["status"] | null;
+  order: "asc" | "desc";
+}
+
+export interface SettingsResult {
+  settings: Settings;
+  server_restart_required: boolean;
+}
+
 export interface History {
-  items: Transfer[];
+  items: HistoryItem[];
   total: number;
   limit: number;
   offset: number;

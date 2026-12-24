@@ -5,7 +5,9 @@ use tauri::{AppHandle, State};
 use crate::backend::{
     Backend,
     api::ApiError,
-    model::{History, Peer, SendReceipt, SendRequest, View},
+    model::{
+        History, HistoryQuery, Peer, SendReceipt, SendRequest, Settings, SettingsResult, View,
+    },
 };
 
 #[tauri::command]
@@ -29,9 +31,22 @@ pub async fn get_peers(backend: State<'_, Arc<Backend>>) -> Result<Vec<Peer>, Ap
 #[tauri::command]
 pub async fn get_history(
     backend: State<'_, Arc<Backend>>,
-    offset: u32,
+    query: HistoryQuery,
 ) -> Result<History, ApiError> {
-    backend.api()?.history(offset).await
+    backend.api()?.history(query).await
+}
+
+#[tauri::command]
+pub async fn update_settings(
+    backend: State<'_, Arc<Backend>>,
+    settings: Settings,
+) -> Result<SettingsResult, ApiError> {
+    backend.api()?.update_settings(settings).await
+}
+
+#[tauri::command]
+pub async fn restart_receiver(backend: State<'_, Arc<Backend>>) -> Result<(), ApiError> {
+    backend.api()?.restart_receiver().await
 }
 
 #[tauri::command]
