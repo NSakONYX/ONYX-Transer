@@ -1,19 +1,16 @@
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Read, Write};
 use crate::approval;
 use crate::file_limits::{validate_filename, validate_filesize};
 use crate::session::Session;
-use crate::tls::{ClientTls, ServerTls};
+use crate::tls::ServerTls;
 use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 use crate::protocol::{
-    FileHeader,
     TransferStatus,
-    send_header,
     receive_header,
     send_status,
-    expect_status,
 };
 
 use crate::events::{
@@ -25,96 +22,7 @@ use crate::events::{
 
 use crate::progress::TransferProgress;
 
-const BUFFER_SIZE: usize = 64 * 1024;
-
-pub fn send_file(
-    stream: &mut ClientTls,
-    path: &Path,
-    session: &Session,
-    last: bool,
-) -> io::Result<()> {
-    session.check()?;
-    let mut file = File::open(path)?;
-
-    let filename = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Invalid filename",
-            )
-        })?
-        .to_string();
-
-    let metadata = file.metadata()?;
-    if !metadata.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Expected a regular file",
-        ));
-    }
-    let filesize = metadata.len();
-
-    validate_filename(&filename)?;
-    validate_filesize(filesize)?;
-
-    let peer = stream.sock.peer_addr()?.to_string();
-
-    let info = TransferInfo::new(
-        session.id,
-        &filename,
-        filesize,
-        Direction::Send,
-        &peer,
-    );
-
-    let header = FileHeader {
-        filename,
-        filesize,
-    };
-
-    let result = (|| -> io::Result<[u8; 32]> {
-        send_header(stream, &header)?;
-        emit(Event::TransferAwaitingReceiver { transfer: &info });
-
-        expect_status(stream, TransferStatus::Ready)?;
-        emit(Event::TransferStarted { transfer: &info });
-
-        let hash = copy_with_progress(
-            &mut file,
-            stream,
-            &info,
-            || session.check(),
-        )?;
-
-        stream.write_all(&hash)?;
-
-        expect_status(
-            stream,
-            TransferStatus::Complete,
-        )?;
-
-        session.commit(last, || Ok(()))?;
-        Ok(hash)
-    })();
-
-    match result {
-        Ok(hash) => {
-            emit(Event::TransferCompleted {
-                transfer: &info,
-                sha256: &hash_to_hex(&hash),
-            });
-
-            Ok(())
-        }
-
-        Err(error) => {
-            emit_failure(&info, &error, session.finish());
-            Err(error)
-        }
-    }
-}
+pub const BUFFER_SIZE: usize = 64 * 1024;
 
 pub fn receive_file(
     stream: &mut ServerTls,
@@ -150,7 +58,7 @@ pub fn receive_file(
     let path = directory.join(&header.filename);
     let mut approved = false;
     let result = (|| -> io::Result<[u8; 32]> {
-        approval::request(session, stream, peer_id, &header.filename, header.filesize)?;
+        approval::request(session, stream, peer_id, &header.filename, header.filesize, None)?;
         approved = true;
         session.check()?;
 
@@ -169,7 +77,7 @@ pub fn receive_file(
             .suffix(".part")
             .tempfile_in(directory)?;
 
-        emit(Event::TransferStarted { transfer: &info });
+        emit(Event::TransferStarted { transfer: &info, offset: 0 });
         send_status(stream, TransferStatus::Ready)?;
 
         let calculated_hash = copy_with_progress(stream, &mut file, &info, || session.check())?;
@@ -219,7 +127,7 @@ pub fn receive_file(
     }
 }
 
-fn is_interruption(error: &io::Error) -> bool {
+pub fn is_interruption(error: &io::Error) -> bool {
     matches!(
         error.kind(),
         io::ErrorKind::UnexpectedEof
@@ -232,7 +140,7 @@ fn is_interruption(error: &io::Error) -> bool {
     )
 }
 
-fn emit_failure(info: &TransferInfo, error: &io::Error, cancelled: bool) {
+pub fn emit_failure(info: &TransferInfo, error: &io::Error, cancelled: bool) {
     if cancelled {
         emit(Event::TransferCancelled { transfer: info });
     } else if is_interruption(error) {
@@ -254,17 +162,26 @@ fn copy_with_progress(
     info: &TransferInfo,
     check: impl Fn() -> io::Result<()>,
 ) -> io::Result<[u8; 32]> {
-    let filesize = info.total_bytes;
-
-    let mut buffer = vec![0u8; BUFFER_SIZE];
-    let mut transferred = 0u64;
-
-    let mut progress = TransferProgress::new(info);
     let mut hasher = Sha256::new();
+    copy_range(reader, writer, info, &mut hasher, 0, |_, _, _| check())?;
+    Ok(hasher.finalize().into())
+}
 
-    while transferred < filesize {
-        check()?;
-        let remaining = filesize - transferred;
+pub fn copy_range<W: Write>(
+    reader: &mut impl Read,
+    writer: &mut W,
+    info: &TransferInfo,
+    hasher: &mut Sha256,
+    offset: u64,
+    mut checkpoint: impl FnMut(&mut W, u64, &Sha256) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut buffer = vec![0u8; BUFFER_SIZE];
+    let mut transferred = offset;
+    let mut progress = TransferProgress::new(info, offset);
+
+    while transferred < info.total_bytes {
+        checkpoint(writer, transferred, hasher)?;
+        let remaining = info.total_bytes - transferred;
 
         let bytes_to_read =
             remaining.min(BUFFER_SIZE as u64) as usize;
@@ -295,19 +212,13 @@ fn copy_with_progress(
         progress.update(bytes_read as u64);
     }
 
+    checkpoint(writer, transferred, hasher)?;
     progress.finish();
-
-    Ok(hasher.finalize().into())
+    Ok(())
 }
 
-fn hash_to_hex(hash: &[u8; 32]) -> String {
-    const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut hex = String::with_capacity(hash.len() * 2);
-    for &byte in hash {
-        hex.push(char::from(HEX_DIGITS[(byte >> 4) as usize]));
-        hex.push(char::from(HEX_DIGITS[(byte & 0x0f) as usize]));
-    }
-    hex
+pub fn hash_to_hex(hash: &[u8; 32]) -> String {
+    crate::resume_store::hex(hash)
 }
 
 #[cfg(test)]
@@ -394,5 +305,21 @@ mod tests {
         );
 
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn streams_only_the_tail_of_a_large_file() {
+        let offset = 5 * 1024_u64.pow(3) + 1;
+        let mut source = &b"tail"[..];
+        let mut destination = Vec::new();
+        let mut hasher = Sha256::new();
+        let info = TransferInfo::new(1, "large.bin", offset + 4, Direction::Receive, "test");
+        let mut checkpoints = Vec::new();
+        copy_range(&mut source, &mut destination, &info, &mut hasher, offset, |_, position, _| {
+            checkpoints.push(position);
+            Ok(())
+        }).unwrap();
+        assert_eq!(destination, b"tail");
+        assert_eq!(checkpoints, [offset, offset + 4]);
     }
 }

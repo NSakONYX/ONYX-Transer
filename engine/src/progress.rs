@@ -9,17 +9,19 @@ use crate::events::{
 pub struct TransferProgress<'a> {
     info: &'a TransferInfo,
     transferred_bytes: u64,
+    offset: u64,
     start_time: Instant,
     last_update: Instant,
 }
 
 impl<'a> TransferProgress<'a> {
-    pub fn new(info: &'a TransferInfo) -> Self {
+    pub fn new(info: &'a TransferInfo, offset: u64) -> Self {
         let now = Instant::now();
 
         Self {
             info,
-            transferred_bytes: 0,
+            transferred_bytes: offset,
+            offset,
             start_time: now,
             last_update: now,
         }
@@ -55,7 +57,7 @@ impl<'a> TransferProgress<'a> {
             return 0.0;
         }
 
-        self.transferred_bytes as f64 / elapsed
+        (self.transferred_bytes - self.offset) as f64 / elapsed
     }
 
     pub fn eta(&self) -> Option<f64> {

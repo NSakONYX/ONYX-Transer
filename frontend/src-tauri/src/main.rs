@@ -46,6 +46,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::inspect_files,
             commands::send_files,
             commands::cancel_session,
+            commands::resume_transfer,
+            commands::discard_transfer,
         ])
         .build(tauri::generate_context!())?;
 

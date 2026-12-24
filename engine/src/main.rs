@@ -9,6 +9,8 @@ mod tls;
 mod approval;
 mod file_limits;
 mod session;
+mod resume_store;
+mod resume_transfer;
 
 use std::env;
 use std::io;
@@ -66,6 +68,25 @@ fn run() -> io::Result<()> {
                 &args[2],
                 &args[3..],
             )
+        }
+
+        "resume" if args.len() == 4 => client::resume(&args[2], &args[3]),
+
+        "resume-list" => {
+            for metadata in &resume_store::Store::open()?.list() {
+                emit(Event::ResumeEntry {
+                    metadata,
+                    source_available: metadata.address.is_some() && metadata.location.is_file(),
+                });
+            }
+            Ok(())
+        }
+
+        "resume-discard" if args.len() == 3 => {
+            let store = resume_store::Store::open()?;
+            let entry = store.entry(&args[2])?;
+            let metadata = entry.load()?;
+            entry.remove(&metadata)
         }
 
         "discover" => {

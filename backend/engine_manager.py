@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
+from .config import DATA_DIRECTORY
 from .engine_bridge import EngineBridge
 from .transfer_manager import TransferManager
 
@@ -25,6 +26,10 @@ class EngineManager:
         self.request_results = deque(maxlen=8)
         self.sessions = {}
         self.cancelled_sessions = deque(maxlen=64)
+        self.resume_directory = (database.path.parent if database else DATA_DIRECTORY) / "resume"
+        self.resume_entries = {}
+        self.resume_error = None
+        self.resume_scan_lock = asyncio.Lock()
 
         self.bridge = EngineBridge()
         self.transfer_manager = TransferManager()
@@ -48,7 +53,7 @@ class EngineManager:
         async with self.lock:
             return await self._start_job(kind, arguments, peer_id)
 
-    async def _start_job(self, kind, arguments, peer_id=None):
+    async def _start_job(self, kind, arguments, peer_id=None, resume_entry=None):
         if self.closing:
             raise RuntimeError("Engine manager is shutting down")
 
@@ -91,6 +96,10 @@ class EngineManager:
                 peer_id=peer_id,
                 filename=Path(arguments[2]).name if len(arguments) == 3 else None,
             )
+            if resume_entry is not None:
+                self.jobs[job_id].update(
+                    filename=resume_entry["filename"], resume_key=resume_entry["key"]
+                )
 
         self.processes[job_id] = process
 
@@ -104,6 +113,7 @@ class EngineManager:
         environment = {
             "ONYX_DEVICE_NAME": self.settings["device_name"],
             "ONYX_RECEIVE_DIRECTORY": self.settings["receive_directory"],
+            "ONYX_RESUME_DIRECTORY": str(self.resume_directory),
             **self.security.base_environment(),
         }
 
@@ -194,6 +204,8 @@ class EngineManager:
             self.prune_jobs()
 
             self.notify()
+            if job["kind"] in ("send", "server") and not self.closing:
+                await self.refresh_resume_entries()
 
     async def handle_event(self, job_id, event):
         event_type = event.get("event")
@@ -289,7 +301,9 @@ class EngineManager:
                     "filename": event["filename"],
                     "total_bytes": event["total_bytes"],
                     "status": "pending",
-                    "receive_directory": job["effective_settings"]["receive_directory"],
+                    "resuming": "resume_directory" in event,
+                    "receive_directory": event.get("resume_directory")
+                    or job["effective_settings"]["receive_directory"],
                 }
 
             case "request_closed":
@@ -311,6 +325,8 @@ class EngineManager:
             await self.persist_transfer(job_id, transfer)
 
         self.notify()
+        if event_type == "session_finished" and job["kind"] == "server":
+            await self.refresh_resume_entries()
 
     def close_request(self, request_key, decision):
         request = self.pending_requests.pop(request_key, None)
@@ -446,6 +462,69 @@ class EngineManager:
             "send", ["client", address, *files], peer_id=peer_id
         )
 
+    async def refresh_resume_entries(self):
+        async with self.resume_scan_lock:
+            try:
+                events = await self.bridge.storage(["resume-list"], self.resume_directory)
+            except (OSError, RuntimeError) as error:
+                self.resume_error = str(error)
+            else:
+                self.resume_entries = {
+                    event["metadata"]["key"]: {
+                        **event["metadata"], "source_available": event["source_available"]
+                    }
+                    for event in events if event["event"] == "resume_entry"
+                }
+                self.resume_error = None
+            self.notify()
+
+    def resume_busy(self, key):
+        return any(self.jobs[job_id].get("resume_key") == key for job_id in self.processes)
+
+    async def resume_transfer(self, key, validate_address):
+        async with self.lock:
+            if self.resume_busy(key):
+                raise RuntimeError("The transfer is already being resumed")
+            await self.refresh_resume_entries()
+            if self.resume_error:
+                raise OSError(self.resume_error)
+            entry = self.resume_entries.get(key)
+            if entry is None or entry["address"] is None:
+                raise LookupError("No outgoing partial transfer is available")
+            if not await asyncio.to_thread(Path(entry["location"]).is_file):
+                raise ValueError("Source file is missing or unavailable")
+            peer_id = entry["peer_id"]
+            address = validate_address(entry["address"])
+            for device in self.get_devices():
+                if device["peer_id"] != peer_id:
+                    continue
+                try:
+                    address = validate_address(device["address"])
+                except ValueError:
+                    continue
+                break
+            return await self._finish_operation(self._start_job(
+                "send", ["resume", address, key], peer_id, resume_entry=entry,
+            ))
+
+    async def discard_transfer(self, key):
+        async with self.lock:
+            if self.closing or self.resume_busy(key):
+                raise RuntimeError("The partial transfer is in use")
+
+            async def discard():
+                await self.refresh_resume_entries()
+                if self.resume_error:
+                    raise OSError(self.resume_error)
+                if key not in self.resume_entries:
+                    raise LookupError("Partial transfer is no longer available")
+                try:
+                    await self.bridge.storage(["resume-discard", key], self.resume_directory)
+                finally:
+                    await self.refresh_resume_entries()
+
+            await self._finish_operation(discard())
+
     async def stop_job(self, job_id):
         process = self.processes.get(job_id)
         task = self.tasks.get(job_id)
@@ -538,6 +617,17 @@ class EngineManager:
                 {key: value for key, value in session.items() if key != "cancelled_transfer"}
                 for session in self.sessions.values()
             ],
+            "resume_entries": [
+                {
+                    "id": item["key"], "filename": item["filename"], "peer_id": item["peer_id"],
+                    "direction": "send" if item["address"] is not None else "receive",
+                    "total_bytes": item["total_bytes"], "offset": item["offset"],
+                    "busy": self.resume_busy(item["key"]),
+                    "source_available": item["source_available"],
+                }
+                for item in self.resume_entries.values()
+            ],
+            "resume_error": self.resume_error,
             "settings": deepcopy(self.settings),
             "server_restart_required": (self.server_restart_required()),
             "pending_requests": deepcopy(list(self.pending_requests.values())),

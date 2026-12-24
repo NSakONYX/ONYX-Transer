@@ -100,3 +100,16 @@ pub async fn cancel_session(
 ) -> Result<CancelReceipt, ApiError> {
     backend.api()?.cancel_session(&id).await
 }
+
+#[tauri::command]
+pub async fn resume_transfer(
+    backend: State<'_, Arc<Backend>>,
+    id: String,
+) -> Result<SendReceipt, ApiError> {
+    backend.api()?.resume_transfer(&id).await
+}
+
+#[tauri::command]
+pub async fn discard_transfer(backend: State<'_, Arc<Backend>>, id: String) -> Result<(), ApiError> {
+    backend.api()?.discard_transfer(&id).await
+}

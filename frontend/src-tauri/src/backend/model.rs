@@ -31,6 +31,9 @@ pub struct Snapshot {
     pub transfers: Vec<Transfer>,
     #[serde(default)]
     pub sessions: Vec<TransferSession>,
+    #[serde(default)]
+    pub resume_entries: Vec<ResumeEntry>,
+    pub resume_error: Option<String>,
     pub settings: Settings,
     pub server_restart_required: bool,
     pub pending_requests: Vec<IncomingRequest>,
@@ -103,6 +106,7 @@ pub struct PublicIdentity {
 pub struct Transfer {
     pub id: String,
     pub session_id: Option<String>,
+    pub resume_key: Option<String>,
     pub filename: String,
     pub direction: Direction,
     pub peer: String,
@@ -147,6 +151,18 @@ pub struct TransferSession {
     pub cancel_requested: bool,
 }
 
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub struct ResumeEntry {
+    pub id: String,
+    pub filename: String,
+    pub peer_id: String,
+    pub direction: Direction,
+    pub total_bytes: u64,
+    pub offset: u64,
+    pub busy: bool,
+    pub source_available: bool,
+}
+
 #[derive(Deserialize, Serialize)]
 pub struct CancelReceipt {
     pub status: CancelStatus,
@@ -168,6 +184,8 @@ pub struct IncomingRequest {
     pub total_bytes: u64,
     pub status: ApprovalStatus,
     pub receive_directory: Option<String>,
+    #[serde(default)]
+    pub resuming: bool,
 }
 
 #[derive(Clone, Deserialize, PartialEq, Serialize)]

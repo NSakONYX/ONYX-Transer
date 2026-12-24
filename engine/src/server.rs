@@ -10,11 +10,14 @@ use crate::events::{Direction, Event, emit};
 
 use crate::protocol::{
     TransferStatus,
+    Version,
     receive_session_header,
     send_status,
 };
 
 use crate::session::{Session, Transport};
+use crate::resume_store::Store;
+use crate::resume_transfer::{self, NEGOTIATION_TIMEOUT};
 use crate::tls::ServerSecurity;
 use crate::transfer::receive_file;
 
@@ -153,7 +156,7 @@ fn handle_client(
     .map(PathBuf::from)
     .unwrap_or_else(|| PathBuf::from("received"));
 
-    let file_count = match receive_session_header(
+    let (version, file_count) = match receive_session_header(
         &mut stream,
     ) {
         Ok(count) => count,
@@ -161,7 +164,11 @@ fn handle_client(
         Err(error) => {
             let _ = send_status(
                 &mut stream,
-                TransferStatus::Rejected,
+                if error.kind() == io::ErrorKind::Unsupported {
+                    TransferStatus::Incompatible
+                } else {
+                    TransferStatus::Rejected
+                },
             );
 
             return Err(error);
@@ -172,6 +179,18 @@ fn handle_client(
     let session = Session::register(&mut stream.sock)?;
     session.execute(Direction::Receive, file_count, &peer, move |session| {
         send_status(&mut stream, TransferStatus::Ready)?;
+
+        if version == Version::V5 {
+            let store = Store::open()?;
+            stream.sock.replace_read_timeout(NEGOTIATION_TIMEOUT);
+            for index in 0..file_count {
+                resume_transfer::receive_file(
+                    &mut stream, &receive_directory, &peer_id, &store, session,
+                    index + 1 == file_count,
+                )?;
+            }
+            return Ok(());
+        }
 
         for index in 0..file_count {
             eprintln!("Receiving file {}/{}", index + 1, file_count);

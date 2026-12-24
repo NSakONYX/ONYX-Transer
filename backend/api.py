@@ -1,5 +1,6 @@
 import asyncio
 import ipaddress
+import re
 import secrets
 import sqlite3
 from pathlib import Path
@@ -41,22 +42,19 @@ ALLOWED_NETWORKS = tuple(
 MAX_HISTORY_OFFSET = 2**63 - 1
 
 
+def validate_address(address):
+    host, port = address.rsplit(":", 1)
+    ip = ipaddress.IPv4Address(host)
+    port = int(port)
+    if not any(ip in network for network in ALLOWED_NETWORKS):
+        raise ValueError("Address outside allowed local networks")
+    if not 1 <= port <= 65535:
+        raise ValueError("Invalid port")
+    return f"{ip}:{port}"
+
 def validate_send_request(data):
     try:
-        host, port = data.address.rsplit(":", 1)
-
-        ip = ipaddress.IPv4Address(host)
-
-        port = int(port)
-
-        if not any(ip in network for network in ALLOWED_NETWORKS):
-            raise ValueError("Address outside allowed local networks")
-
-        if not 1 <= port <= 65535:
-            raise ValueError("Invalid port")
-
-        address = f"{ip}:{port}"
-
+        address = validate_address(data.address)
         files = []
 
         for filepath in data.files:
@@ -204,6 +202,39 @@ async def cancel_session(session_id: str, request: Request):
         raise HTTPException(
             status_code=503, detail="Unable to confirm submission to the engine"
         ) from error
+
+
+def validate_partial_key(key):
+    if re.fullmatch(r"(?:s-|r-[0-9a-f]{64}-)[0-9a-f]{32}", key) is None:
+        raise HTTPException(status_code=400, detail="Invalid partial transfer ID")
+
+
+@router.post("/partials/{key}/resume", status_code=202)
+async def resume_transfer(key: str, request: Request):
+    validate_partial_key(key)
+    try:
+        job_id = await request.app.state.manager.resume_transfer(key, validate_address)
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except (ValueError, RuntimeError) as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except OSError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    return {"job_id": job_id, "status": "accepted"}
+
+
+@router.post("/partials/{key}/discard")
+async def discard_transfer(key: str, request: Request):
+    validate_partial_key(key)
+    try:
+        await request.app.state.manager.discard_transfer(key)
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except RuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except OSError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    return {"status": "discarded"}
 
 
 @router.get("/history")

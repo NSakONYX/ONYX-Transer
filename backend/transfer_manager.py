@@ -39,6 +39,7 @@ class TransferManager:
                 "direction": info["direction"],
                 "peer": info["peer"],
                 "peer_id": info.get("peer_id") or peer_id,
+                "resume_key": info.get("resume_key"),
                 "peer_name": None,
                 "total_bytes": info["total_bytes"],
                 "transferred_bytes": 0,
@@ -60,6 +61,10 @@ class TransferManager:
         match event_type:
             case "transfer_started":
                 transfer["awaiting_receiver"] = False
+                offset = event.get("offset", 0)
+                transfer["transferred_bytes"] = offset
+                size = transfer["total_bytes"]
+                transfer["percentage"] = offset * 100.0 / size if size else 100.0
 
             case "transfer_progress":
                 transfer["percentage"] = event["percentage"]

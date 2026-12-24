@@ -2,6 +2,7 @@ use std::io::{self, Read, Write};
 
 const MAGIC_BYTES: &[u8; 4] = b"ONX4";
 const SESSION_MAGIC: &[u8; 4] = b"ONB4";
+const RESUME_SESSION_MAGIC: &[u8; 4] = b"ONB5";
 use crate::file_limits::MAX_FILENAME_LENGTH;
 const FILE_HEADER_SIZE: usize = 14;
 const MAX_FILES_PER_SESSION: usize = 256;
@@ -10,6 +11,60 @@ const MAX_FILES_PER_SESSION: usize = 256;
 pub struct FileHeader {
     pub filename: String,
     pub filesize: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Version {
+    V4,
+    V5,
+}
+
+pub struct ResumeHeader {
+    pub id: [u8; 16],
+    pub sha256: [u8; 32],
+    pub resume: bool,
+}
+
+pub fn send_resume_header(stream: &mut impl Write, header: &ResumeHeader) -> io::Result<()> {
+    let mut buffer = [0; 49];
+    buffer[..16].copy_from_slice(&header.id);
+    buffer[16..48].copy_from_slice(&header.sha256);
+    buffer[48] = u8::from(header.resume);
+    stream.write_all(&buffer)
+}
+
+pub fn receive_resume_header(stream: &mut impl Read) -> io::Result<ResumeHeader> {
+    let mut buffer = [0; 49];
+    stream.read_exact(&mut buffer)?;
+    if buffer[48] > 1 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Unknown resume mode"));
+    }
+    Ok(ResumeHeader {
+        id: buffer[..16].try_into().unwrap(),
+        sha256: buffer[16..48].try_into().unwrap(),
+        resume: buffer[48] == 1,
+    })
+}
+
+pub fn send_offset(stream: &mut impl Write, offset: u64, hash: &[u8; 32]) -> io::Result<()> {
+    let mut buffer = [0; 40];
+    buffer[..8].copy_from_slice(&offset.to_be_bytes());
+    buffer[8..].copy_from_slice(hash);
+    stream.write_all(&buffer)
+}
+
+pub fn receive_offset(
+    stream: &mut impl Read,
+    size: u64,
+    resume: bool,
+) -> io::Result<(u64, [u8; 32])> {
+    let mut buffer = [0; 40];
+    stream.read_exact(&mut buffer)?;
+    let offset = u64::from_be_bytes(buffer[..8].try_into().unwrap());
+    if offset > size || (!resume && offset != 0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid resume offset"));
+    }
+    Ok((offset, buffer[8..].try_into().unwrap()))
 }
 
 pub fn send_header(
@@ -117,6 +172,10 @@ pub enum TransferStatus {
     Rejected = 0,
     Ready = 1,
     Complete = 2,
+    Incompatible = 3,
+    ResumeUnavailable = 4,
+    InvalidPartial = 5,
+    StorageLimit = 6,
 }
 
 pub fn send_status(
@@ -138,6 +197,18 @@ pub fn expect_status(
     if buffer[0] == TransferStatus::Rejected as u8 {
         return Err(io::Error::other("Transfer rejected by receiver"));
     }
+    if buffer[0] == TransferStatus::Incompatible as u8 {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "Incompatible transfer protocol version"));
+    }
+    if buffer[0] == TransferStatus::ResumeUnavailable as u8 {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "Receiver has no matching partial transfer"));
+    }
+    if buffer[0] == TransferStatus::InvalidPartial as u8 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Receiver rejected partial transfer integrity"));
+    }
+    if buffer[0] == TransferStatus::StorageLimit as u8 {
+        return Err(io::Error::new(io::ErrorKind::StorageFull, "Receiver partial transfer storage limit reached"));
+    }
 
     if buffer[0] != expected as u8 {
         return Err(io::Error::new(
@@ -152,6 +223,7 @@ pub fn expect_status(
 pub fn send_session_header(
     stream: &mut impl Write,
     file_count: usize,
+    version: Version,
 ) -> io::Result<()> {
     if file_count == 0
         || file_count > MAX_FILES_PER_SESSION
@@ -163,7 +235,10 @@ pub fn send_session_header(
     }
 
     let mut buffer = [0; 6];
-    buffer[..4].copy_from_slice(SESSION_MAGIC);
+    buffer[..4].copy_from_slice(match version {
+        Version::V4 => SESSION_MAGIC,
+        Version::V5 => RESUME_SESSION_MAGIC,
+    });
     buffer[4..].copy_from_slice(&(file_count as u16).to_be_bytes());
 
     stream.write_all(&buffer)
@@ -171,18 +246,17 @@ pub fn send_session_header(
 
 pub fn receive_session_header(
     stream: &mut impl Read,
-) -> io::Result<usize> {
+) -> io::Result<(Version, usize)> {
     let mut magic = [0u8; 4];
     let mut file_count = [0u8; 2];
 
     stream.read_exact(&mut magic)?;
 
-    if &magic != SESSION_MAGIC {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Invalid session signature",
-        ));
-    }
+    let version = match &magic {
+        SESSION_MAGIC => Version::V4,
+        RESUME_SESSION_MAGIC => Version::V5,
+        _ => return Err(io::Error::new(io::ErrorKind::Unsupported, "Incompatible transfer protocol version")),
+    };
 
     stream.read_exact(&mut file_count)?;
 
@@ -198,7 +272,7 @@ pub fn receive_session_header(
         ));
     }
 
-    Ok(file_count)
+    Ok((version, file_count))
 }
 
 #[cfg(test)]
@@ -209,11 +283,11 @@ mod session_tests {
     fn session_header_roundtrip() {
         let mut buffer = Vec::new();
 
-        send_session_header(&mut buffer, 3).unwrap();
+        send_session_header(&mut buffer, 3, Version::V4).unwrap();
 
         let mut data = buffer.as_slice();
 
-        let count =
+        let (_, count) =
             receive_session_header(&mut data).unwrap();
 
         assert_eq!(count, 3);
@@ -225,7 +299,7 @@ mod session_tests {
         let mut buffer = Vec::new();
 
         assert!(
-            send_session_header(&mut buffer, 0).is_err()
+            send_session_header(&mut buffer, 0, Version::V5).is_err()
         );
     }
 
@@ -234,7 +308,30 @@ mod session_tests {
         let mut buffer = Vec::new();
 
         assert!(
-            send_session_header(&mut buffer, 257).is_err()
+            send_session_header(&mut buffer, 257, Version::V5).is_err()
         );
+    }
+
+    #[test]
+    fn protocol_versions_and_resume_mode_are_explicit() {
+        let mut buffer = Vec::new();
+        send_session_header(&mut buffer, 1, Version::V5).unwrap();
+        assert!(matches!(receive_session_header(&mut &buffer[..]), Ok((Version::V5, 1))));
+        for signature in [b"ONB3", b"ONB6"] {
+            let error = receive_session_header(&mut &signature[..]).err().unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        }
+        assert!(receive_resume_header(&mut &[2; 49][..]).is_err());
+    }
+
+    #[test]
+    fn offsets_preserve_u64_and_are_bounded_by_the_file_and_mode() {
+        let offset = 5 * 1024_u64.pow(3) + 17;
+        let digest = [9; 32];
+        let mut data = Vec::new();
+        send_offset(&mut data, offset, &digest).unwrap();
+        assert_eq!(receive_offset(&mut &data[..], offset, true).unwrap(), (offset, digest));
+        assert!(receive_offset(&mut &data[..], offset - 1, true).is_err());
+        assert!(receive_offset(&mut &data[..], offset, false).is_err());
     }
 }

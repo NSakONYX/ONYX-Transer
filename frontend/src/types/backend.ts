@@ -41,6 +41,7 @@ export interface Settings {
 export interface Transfer {
   id: string;
   session_id: string | null;
+  resume_key: string | null;
   filename: string;
   direction: "send" | "receive";
   peer: string;
@@ -66,6 +67,17 @@ export interface TransferSession {
   cancel_requested: boolean;
 }
 
+export interface ResumeEntry {
+  id: string;
+  filename: string;
+  peer_id: string;
+  direction: Transfer["direction"];
+  total_bytes: number;
+  offset: number;
+  busy: boolean;
+  source_available: boolean;
+}
+
 export interface CancelReceipt {
   status: "submitted" | "cancelled";
 }
@@ -78,6 +90,7 @@ export interface IncomingRequest {
   total_bytes: number;
   status: "pending" | "responded";
   receive_directory: string | null;
+  resuming: boolean;
 }
 
 export interface RequestResult {
@@ -112,6 +125,8 @@ export interface Snapshot {
   history_revision: number;
   transfers: Transfer[];
   sessions: TransferSession[];
+  resume_entries: ResumeEntry[];
+  resume_error: string | null;
   settings: Settings;
   server_restart_required: boolean;
   pending_requests: IncomingRequest[];

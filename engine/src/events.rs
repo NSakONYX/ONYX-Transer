@@ -26,6 +26,8 @@ pub struct TransferInfo {
     pub peer: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peer_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume_key: Option<String>,
 }
 
 impl TransferInfo {
@@ -44,6 +46,7 @@ impl TransferInfo {
             direction,
             peer: peer.to_string(),
             peer_id: None,
+            resume_key: None,
         }
     }
 }
@@ -90,6 +93,7 @@ pub enum Event<'a> {
 
     TransferStarted {
         transfer: &'a TransferInfo,
+        offset: u64,
     },
 
     TransferProgress {
@@ -130,11 +134,18 @@ pub enum Event<'a> {
         peer_id: &'a str,
         filename: &'a str,
         total_bytes: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        resume_directory: Option<&'a std::path::Path>,
     },
 
     RequestClosed {
         request_id: u64,
         decision: &'a str,
+    },
+
+    ResumeEntry {
+        metadata: &'a crate::resume_store::Metadata,
+        source_available: bool,
     },
 }
 

@@ -2,6 +2,7 @@ import { memo } from "react";
 import { ChevronDown, File, RefreshCw, Send, Upload, X } from "lucide-react";
 import { ReceiverControl } from "../components/ui/ReceiverControl";
 import { TransferFeed } from "../components/ui/TransferFeed";
+import { PartialTransfers } from "../components/ui/PartialTransfers";
 import { useBackend } from "../context/BackendProvider";
 import { formatBytes } from "../services/format";
 import { findDestination, groupDiscovered, localCandidates, sendBlocker } from "../services/transfers";
@@ -142,6 +143,7 @@ export function TransferPage({ selection, target, onTarget }: {
         </p>
       </section>
 
+      <PartialTransfers view={view} peers={trusted} />
       <TransferFeed view={view} peers={trusted} />
     </>
   );

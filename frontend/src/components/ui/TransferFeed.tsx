@@ -59,8 +59,7 @@ export function TransferFeed({ view, peers }: { view: BackendView; peers: Peer[]
                 <span>{session.peer}</span>
               </div>
               <span className="field-note">
-                {session.direction === "receive" || jobsWithTransfers.has(session.job_id)
-                  ? "Waiting for file" : "Connecting"}
+                {session.direction === "receive" ? "Waiting for file" : "Preparing transfer"}
               </span>
               <SessionCancel session={session} online={online} />
             </li>

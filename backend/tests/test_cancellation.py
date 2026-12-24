@@ -219,14 +219,16 @@ class CancellationTests(unittest.TestCase):
                 raw, _ = listener.accept()
                 with raw, context.wrap_socket(raw, server_side=True) as peer:
                     peer.settimeout(5)
-                    self.assertEqual(read_exact(peer, 6), b"ONB4\0\x01")
+                    self.assertEqual(read_exact(peer, 6), b"ONB5\0\x01")
                     peer.sendall(b"\x01")
                     header = read_exact(peer, 14)
                     self.assertEqual(header[:4], b"ONX4")
                     name_size, _ = struct.unpack(">HQ", header[4:])
                     self.assertEqual(read_exact(peer, name_size).decode(), filename)
+                    self.assertEqual(read_exact(peer, 49)[-1], 0)
                     if not waiting:
-                        peer.sendall(b"\x01")
+                        peer.sendall(b"\x01" + struct.pack(">Q", 0) + hashlib.sha256(b"").digest())
+                        self.assertEqual(read_exact(peer, 1), b"\x01")
                         self.assertEqual(read_exact(peer, 1024), bytes(1024))
 
                     transfer = wait_for(lambda: next((

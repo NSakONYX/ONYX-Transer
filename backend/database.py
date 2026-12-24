@@ -27,6 +27,7 @@ TRANSFER_COLUMNS = (
     "error",
     "started_at",
     "finished_at",
+    "resume_key",
 )
 
 
@@ -65,7 +66,8 @@ class Database:
                     sha256 TEXT,
                     error TEXT,
                     started_at TEXT NOT NULL,
-                    finished_at TEXT
+                    finished_at TEXT,
+                    resume_key TEXT
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_transfers_started_at_id
@@ -82,9 +84,11 @@ class Database:
                 );
             """)
 
-            columns = connection.execute("PRAGMA table_info(transfers)")
-            if not any(row["name"] == "peer_name" for row in columns):
+            columns = {row["name"] for row in connection.execute("PRAGMA table_info(transfers)")}
+            if "peer_name" not in columns:
                 connection.execute("ALTER TABLE transfers ADD COLUMN peer_name TEXT")
+            if "resume_key" not in columns:
+                connection.execute("ALTER TABLE transfers ADD COLUMN resume_key TEXT")
 
             connection.execute(
                 """
@@ -126,7 +130,7 @@ class Database:
         )
 
         values = tuple(
-            transfer.get(column) if column == "peer_name" else transfer[column]
+            transfer.get(column) if column in ("peer_name", "resume_key") else transfer[column]
             for column in TRANSFER_COLUMNS
         )
 

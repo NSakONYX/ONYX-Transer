@@ -6,6 +6,8 @@ export const backendApi = {
   inspectFiles: (paths: string[]) => invoke<SelectedFile[]>("inspect_files", { paths }),
   send: (request: SendRequest) => invoke<SendReceipt>("send_files", { request }),
   cancelSession: (id: string) => invoke<CancelReceipt>("cancel_session", { id }),
+  resumeTransfer: (id: string) => invoke<SendReceipt>("resume_transfer", { id }),
+  discardTransfer: (id: string) => invoke<void>("discard_transfer", { id }),
   getView: () => invoke<BackendView>("get_backend"),
   listen: (onView: (view: BackendView) => void) =>
     listen<BackendView>("backend-state", ({ payload }) => onView(payload)),

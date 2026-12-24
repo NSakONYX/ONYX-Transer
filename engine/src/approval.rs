@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::io::{self, BufRead, Read};
+use std::path::Path;
 use std::sync::{
     Mutex,
     OnceLock,
@@ -86,6 +87,7 @@ pub fn request(
     peer_id: &str,
     filename: &str,
     filesize: u64,
+    resume_directory: Option<&Path>,
 ) -> io::Result<()> {
     session.check()?;
     let request_id = NEXT_REQUEST_ID.fetch_add(
@@ -106,6 +108,7 @@ pub fn request(
         peer_id,
         filename,
         total_bytes: filesize,
+        resume_directory,
     });
 
     let read_timeout = stream.sock.replace_read_timeout(Duration::from_millis(100));

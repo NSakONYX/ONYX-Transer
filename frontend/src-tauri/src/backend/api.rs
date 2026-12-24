@@ -238,16 +238,7 @@ impl BackendApi {
             let receipt: SendReceipt = api
                 .request(Method::POST, "/api/transfers/send", Some(json!(data)))
                 .await?;
-            if receipt.status != "accepted"
-                || receipt.job_id.len() != 32
-                || !receipt
-                    .job_id
-                    .bytes()
-                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-            {
-                return Err(ApiError::INVALID_RESPONSE);
-            }
-            Ok(receipt)
+            validate_send_receipt(receipt)
         }
 
         submit(self, data).await.map_err(|error| {
@@ -320,6 +311,17 @@ impl BackendApi {
             .await
     }
 
+    pub async fn resume_transfer(&self, id: &str) -> Result<SendReceipt, ApiError> {
+        validate_partial_id(id)?;
+        let receipt = self.request(Method::POST, &format!("/api/partials/{id}/resume"), None).await?;
+        validate_send_receipt(receipt)
+    }
+
+    pub async fn discard_transfer(&self, id: &str) -> Result<(), ApiError> {
+        validate_partial_id(id)?;
+        self.post(&format!("/api/partials/{id}/discard"), None, "discarded").await
+    }
+
     pub async fn shutdown(&self, force: bool) -> Result<(), ApiError> {
         self.post(
             "/api/desktop/shutdown",
@@ -335,6 +337,32 @@ pub fn valid_fingerprint(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn validate_send_receipt(receipt: SendReceipt) -> Result<SendReceipt, ApiError> {
+    if receipt.status == "accepted" && valid_hex_id(&receipt.job_id, 32) {
+        Ok(receipt)
+    } else {
+        Err(ApiError::INVALID_RESPONSE)
+    }
+}
+
+fn valid_hex_id(value: &str, length: usize) -> bool {
+    value.len() == length && value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn validate_partial_id(id: &str) -> Result<(), ApiError> {
+    let valid = if let Some(id) = id.strip_prefix("s-") {
+        valid_hex_id(id, 32)
+    } else {
+        id.strip_prefix("r-").and_then(|value| value.split_once('-'))
+            .is_some_and(|(peer, id)| valid_hex_id(peer, 64) && valid_hex_id(id, 32))
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(ApiError::new("invalid_request", "Invalid partial transfer ID."))
+    }
 }
 
 fn valid_scoped_id(id: &str) -> bool {
@@ -363,6 +391,17 @@ mod tests {
         assert!(valid_scoped_id(&format!("{job}:42")));
         for suffix in ["2/other", "2?test", "1%2F", "", "+2", "0"] {
             assert!(!valid_scoped_id(&format!("{job}:{suffix}")));
+        }
+    }
+
+    #[test]
+    fn partial_ids_are_validated_before_they_enter_a_route() {
+        let id = "a".repeat(32);
+        let peer = "b".repeat(64);
+        assert!(validate_partial_id(&format!("s-{id}")).is_ok());
+        assert!(validate_partial_id(&format!("r-{peer}-{id}")).is_ok());
+        for invalid in [format!("s-{id}/extra"), format!("r-{id}-{peer}"), format!("../{id}")] {
+            assert!(validate_partial_id(&invalid).is_err());
         }
     }
 

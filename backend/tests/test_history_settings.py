@@ -40,6 +40,7 @@ def row(number, **changes):
         "error": None,
         "started_at": "2026-01-01T10:00:00+00:00",
         "finished_at": "2026-01-01T10:00:02+00:00",
+        "resume_key": None,
     } | changes
 
 
@@ -186,6 +187,7 @@ class StateRetentionTests(unittest.IsolatedAsyncioTestCase):
         self.manager = EngineManager(
             self.database, self.database.get_settings(), security
         )
+        self.manager.bridge.storage = AsyncMock(return_value=[])
 
     def track(self, job_id, process=None):
         self.manager.jobs[job_id] = {

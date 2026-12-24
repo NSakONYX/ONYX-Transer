@@ -33,6 +33,12 @@ async def finish_on_cancellation(coroutine):
         raise
 
 
+async def maintain_resume_store(manager):
+    while True:
+        await asyncio.sleep(15 * 60)
+        await manager.refresh_resume_entries()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.startup_failure = None
@@ -41,6 +47,8 @@ async def lifespan(app: FastAPI):
             profile = await finish_on_cancellation(asyncio.to_thread(initialize_profile))
             manager = EngineManager(*profile)
             app.state.manager = manager
+            await manager.refresh_resume_entries()
+            maintenance = asyncio.create_task(maintain_resume_store(manager))
 
             if CONFIGURED_TOKEN is None:
                 print(f"Local development API token: {API_TOKEN}", file=sys.stderr)
@@ -48,6 +56,8 @@ async def lifespan(app: FastAPI):
             try:
                 yield
             finally:
+                maintenance.cancel()
+                await asyncio.gather(maintenance, return_exceptions=True)
                 await finish_on_cancellation(manager.close())
     except ProfileInUseError:
         app.state.startup_failure = "profile_in_use"

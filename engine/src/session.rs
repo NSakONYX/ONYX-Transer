@@ -93,6 +93,10 @@ impl Session {
         *state = State::Finished;
         false
     }
+
+    pub fn fail_cancellation(&self) {
+        *self.control.state.lock().unwrap() = State::Finished;
+    }
 }
 
 impl Drop for Session {

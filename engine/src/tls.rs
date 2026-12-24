@@ -31,7 +31,7 @@ pub type ServerTls = StreamOwned<ServerConnection, Transport>;
 
 const TLS_NAME: &str = "onyx.invalid";
 
-fn tls_provider() -> Arc<CryptoProvider> {
+pub fn tls_provider() -> Arc<CryptoProvider> {
     // The engine enables only the ring provider in Cargo.toml.
     #[allow(deprecated)]
     let provider = rustls::crypto::ring::default_provider();

@@ -74,6 +74,7 @@ export function IncomingTransfers() {
             <li className="live-row" key={request.id}>
               <div className="file-details">
                 <strong title={request.filename}>{request.filename}</strong>
+                {request.resuming && <span>Resume requested</span>}
                 <span title={request.peer_id}>{sender?.name ?? identity} · Verified TLS identity · {formatBytes(request.total_bytes)}</span>
                 {request.receive_directory && <span title={request.receive_directory}>Save to {request.receive_directory}</span>}
                 {decision?.error && <span className="error-text" role="alert">{decision.error}</span>}

@@ -48,6 +48,27 @@ class EngineBridge:
 
             yield event
 
+    async def storage(self, arguments, directory):
+        process = await self.start(arguments, {"ONYX_RESUME_DIRECTORY": str(directory)})
+        try:
+            async with asyncio.timeout(8):
+                events = [event async for event in self.read_events(process)]
+                code = await process.wait()
+        finally:
+            if process.returncode is None:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+                await process.wait()
+        if code:
+            message = next(
+                (event["message"] for event in events if event["event"] == "error"),
+                "Unable to access partial transfers",
+            )
+            raise RuntimeError(message)
+        return events
+
     @staticmethod
     async def send_decision(process, request_id, accept):
         await EngineBridge.send_command(
