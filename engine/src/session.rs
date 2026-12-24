@@ -1,9 +1,11 @@
 use std::collections::HashMap;
 use std::io::{self, IoSlice, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::num::NonZeroUsize;
 use std::sync::{Arc, LazyLock, Mutex};
-use std::thread;
 use std::time::{Duration, Instant};
+
+use polling::{Event as Interest, Events, Poller};
 
 use crate::events::{Direction, Event, emit, next_id};
 
@@ -19,6 +21,7 @@ enum State {
 
 struct Control {
     socket: TcpStream,
+    poller: Arc<Poller>,
     state: Mutex<State>,
 }
 
@@ -33,6 +36,7 @@ impl Session {
             id: next_id(),
             control: Arc::new(Control {
                 socket: transport.socket.try_clone()?,
+                poller: Arc::clone(&transport.poller),
                 state: Mutex::new(State::Active),
             }),
         };
@@ -119,12 +123,17 @@ pub fn cancel(id: u64) {
         if *state == State::Active {
             *state = State::Cancelled;
             let _ = control.socket.shutdown(Shutdown::Both);
+            let _ = control.poller.notify();
         }
     }
 }
 
+const SOCKET_KEY: usize = 0;
+
 pub struct Transport {
     socket: TcpStream,
+    poller: Arc<Poller>,
+    events: Events,
     control: Option<Arc<Control>>,
     read_timeout: Duration,
     write_timeout: Duration,
@@ -136,11 +145,15 @@ impl Transport {
         read_timeout: Duration,
         write_timeout: Duration,
     ) -> io::Result<Self> {
-        // A shutdown from another thread need not wake a blocking socket call.
-        // Retry at the transport layer so TLS retains any partial read or write.
+        // Wait inside the transport so TLS can retain partial reads and writes.
         socket.set_nonblocking(true)?;
+        let poller = Arc::new(Poller::new()?);
+        // SAFETY: Transport owns the socket and deregisters it in Drop.
+        unsafe { poller.add(&socket, Interest::none(SOCKET_KEY))? };
         Ok(Self {
             socket,
+            poller,
+            events: Events::with_capacity(NonZeroUsize::MIN),
             control: None,
             read_timeout,
             write_timeout,
@@ -156,7 +169,8 @@ impl Transport {
     }
 
     fn wait_for_io<T>(
-        &self,
+        &mut self,
+        interest: Interest,
         timeout: Duration,
         mut operation: impl FnMut(&TcpStream) -> io::Result<T>,
     ) -> io::Result<T> {
@@ -167,11 +181,12 @@ impl Transport {
             }
             match operation(&self.socket) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
+                    if Instant::now() >= deadline {
                         return Err(io::Error::from(io::ErrorKind::TimedOut));
                     }
-                    thread::sleep(remaining.min(Duration::from_millis(10)));
+                    self.poller.modify(&self.socket, interest)?;
+                    self.events.clear();
+                    self.poller.wait_deadline(&mut self.events, deadline)?;
                 }
                 result => return result,
             }
@@ -179,21 +194,37 @@ impl Transport {
     }
 }
 
+impl Drop for Transport {
+    fn drop(&mut self) {
+        let _ = self.poller.delete(&self.socket);
+    }
+}
+
 impl Read for Transport {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.wait_for_io(self.read_timeout, |mut socket| socket.read(buffer))
+        self.wait_for_io(
+            Interest::readable(SOCKET_KEY),
+            self.read_timeout,
+            |mut socket| socket.read(buffer),
+        )
     }
 }
 
 impl Write for Transport {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        self.wait_for_io(self.write_timeout, |mut socket| socket.write(buffer))
+        self.wait_for_io(
+            Interest::writable(SOCKET_KEY),
+            self.write_timeout,
+            |mut socket| socket.write(buffer),
+        )
     }
 
     fn write_vectored(&mut self, buffers: &[IoSlice<'_>]) -> io::Result<usize> {
-        self.wait_for_io(self.write_timeout, |mut socket| {
-            socket.write_vectored(buffers)
-        })
+        self.wait_for_io(
+            Interest::writable(SOCKET_KEY),
+            self.write_timeout,
+            |mut socket| socket.write_vectored(buffers),
+        )
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -205,18 +236,77 @@ impl Write for Transport {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::thread;
+
+    fn connected_transport(timeout: Duration) -> (Transport, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        (Transport::new(socket, timeout, timeout).unwrap(), peer)
+    }
+
+    #[test]
+    fn read_waits_for_data_and_preserves_its_timeout() {
+        let timeout = Duration::from_millis(100);
+        let (mut transport, mut peer) = connected_transport(timeout);
+        let mut byte = [0];
+        let start = Instant::now();
+        let error = transport.read(&mut byte).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() >= timeout);
+
+        transport.replace_read_timeout(Duration::from_secs(3));
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                thread::sleep(Duration::from_millis(20));
+                peer.write_all(b"x").unwrap();
+            });
+            transport.read_exact(&mut byte).unwrap();
+        });
+        assert_eq!(&byte, b"x");
+        assert_eq!(transport.read(&mut byte).unwrap(), 0);
+    }
+
+    #[test]
+    fn write_times_out_when_the_peer_stops_reading() {
+        let timeout = Duration::from_millis(100);
+        let (mut transport, _peer) = connected_transport(timeout);
+        let data = [0; 64 * 1024];
+        let start = Instant::now();
+        let error = (0..512)
+            .find_map(|_| transport.write_all(&data).err())
+            .expect("an unread socket must apply backpressure");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() >= timeout);
+    }
+
+    #[test]
+    fn cancellation_wakes_a_blocked_read() {
+        let (mut transport, _peer) = connected_transport(Duration::from_secs(5));
+        let session = Session::register(&mut transport).unwrap();
+        let (done, result) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            done.send(transport.read(&mut [0])).unwrap();
+        });
+        assert!(matches!(
+            result.recv_timeout(Duration::from_millis(20)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        cancel(session.id);
+        let error = result
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Session cancelled");
+        worker.join().unwrap();
+    }
 
     #[test]
     fn cancellation_and_final_publication_have_one_winner_per_session() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let transport = || {
-            let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-            let (peer, _) = listener.accept().unwrap();
-            let timeout = Duration::from_secs(1);
-            (Transport::new(socket, timeout, timeout).unwrap(), peer)
-        };
-        let (mut first_socket, _first_peer) = transport();
-        let (mut other_socket, _other_peer) = transport();
+        let timeout = Duration::from_secs(1);
+        let (mut first_socket, _first_peer) = connected_transport(timeout);
+        let (mut other_socket, _other_peer) = connected_transport(timeout);
         let first = Session::register(&mut first_socket).unwrap();
         let other = Session::register(&mut other_socket).unwrap();
 

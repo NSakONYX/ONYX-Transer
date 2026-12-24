@@ -239,16 +239,19 @@ pub fn receive_file(
     };
     let use_receipt = resume.resume && stream.conn.alpn_protocol() == Some(RECEIPT_ALPN);
     let peer = stream.sock.peer_addr()?.to_string();
+    // Drop the entry before replying with a terminal status so an immediate retry can lock it.
     match entry.receipt() {
         Ok(metadata) if use_receipt && matches_offer(&metadata) => {
             entry.sync_receipts()?;
             cleanup_published_part(&entry, &metadata);
             session.commit(last, || Ok(()))?;
             let info = transfer_info(session.id, &metadata, Direction::Receive, &peer);
+            drop(entry);
             completed(&info, &metadata.sha256);
             return send_status(stream, TransferStatus::Complete);
         }
         Ok(_) if resume.resume && !use_receipt => {
+            drop(entry);
             send_status(stream, TransferStatus::ResumeUnavailable)?;
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -257,12 +260,14 @@ pub fn receive_file(
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         _ => {
+            drop(entry);
             send_status(stream, TransferStatus::InvalidPartial)?;
             return Err(invalid_partial());
         }
     }
     let mut saved = match entry.load() {
         Ok(metadata) if metadata.discarded => {
+            drop(entry);
             send_status(stream, TransferStatus::ResumeUnavailable)?;
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -272,10 +277,12 @@ pub fn receive_file(
         Ok(metadata) if resume.resume => Some(metadata),
         Err(error) if error.kind() == io::ErrorKind::NotFound && !resume.resume => None,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            drop(entry);
             send_status(stream, TransferStatus::ResumeUnavailable)?;
             return Err(error);
         }
         _ => {
+            drop(entry);
             send_status(stream, TransferStatus::InvalidPartial)?;
             return Err(invalid_partial());
         }
@@ -284,26 +291,35 @@ pub fn receive_file(
         .as_ref()
         .is_some_and(|metadata| !matches_offer(metadata))
     {
+        drop(entry);
         send_status(stream, TransferStatus::InvalidPartial)?;
         return Err(invalid_partial());
     }
 
     if let Some(metadata) = &saved
         && metadata.verified
-        && recover_publication(&entry, metadata, session, last).inspect_err(|_| {
-            let _ = send_status(stream, TransferStatus::Rejected);
-        })?
     {
-        let info = transfer_info(session.id, metadata, Direction::Receive, &peer);
-        completed(&info, &metadata.sha256);
-        return send_status(
-            stream,
-            if use_receipt {
-                TransferStatus::Complete
-            } else {
-                TransferStatus::ResumeUnavailable
-            },
-        );
+        match recover_publication(&entry, metadata, session, last) {
+            Ok(true) => {
+                let info = transfer_info(session.id, metadata, Direction::Receive, &peer);
+                drop(entry);
+                completed(&info, &metadata.sha256);
+                return send_status(
+                    stream,
+                    if use_receipt {
+                        TransferStatus::Complete
+                    } else {
+                        TransferStatus::ResumeUnavailable
+                    },
+                );
+            }
+            Ok(false) => {}
+            Err(error) => {
+                drop(entry);
+                let _ = send_status(stream, TransferStatus::Rejected);
+                return Err(error);
+            }
+        }
     }
 
     let mut info = TransferInfo::new(
@@ -470,6 +486,7 @@ pub fn receive_file(
 
     match result {
         Ok(hash) => {
+            drop(entry);
             completed(&info, &hash);
             send_status(stream, TransferStatus::Complete)
         }
@@ -485,10 +502,12 @@ pub fn receive_file(
                 }
                 let cleanup =
                     io::Error::other(format!("Cannot remove partial transfer: {cleanup}"));
+                drop(entry);
                 emit_failure(&info, &cleanup, false);
                 let _ = send_status(stream, failure_status);
                 return Err(cleanup);
             }
+            drop(entry);
             if approved || cancelled {
                 emit_failure(&info, &error, cancelled);
             }

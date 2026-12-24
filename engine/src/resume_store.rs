@@ -404,17 +404,36 @@ impl Entry<'_> {
                 "Partial transfer storage limit reached",
             ));
         }
-        self.save(metadata)
+        // On Windows, the quota lock also protects the manifest reads above from replacement.
+        self.persist_metadata(self.prepare_metadata(metadata)?)
     }
 
     pub fn save(&self, metadata: &Metadata) -> io::Result<()> {
+        let temporary = self.prepare_metadata(metadata)?;
+        // Windows can reject replacement while a quota scan has the old file open.
+        // Acquire the quota lock after flushing the temporary file.
+        #[cfg(windows)]
+        let _quota = {
+            let quota = self.store.lock_file("quota.lock")?;
+            quota.lock()?;
+            quota
+        };
+        self.persist_metadata(temporary)
+    }
+
+    fn prepare_metadata(&self, metadata: &Metadata) -> io::Result<tempfile::NamedTempFile> {
         metadata.validate(&self.key)?;
         let mut temporary = tempfile::Builder::new()
             .prefix(".checkpoint-")
             .tempfile_in(&self.store.root)?;
-        serde_json::to_writer(&mut temporary, metadata)?;
+        // Serialize the small manifest before writing to avoid many small file writes.
+        temporary.write_all(&serde_json::to_vec(metadata)?)?;
         temporary.flush()?;
         temporary.as_file().sync_all()?;
+        Ok(temporary)
+    }
+
+    fn persist_metadata(&self, temporary: tempfile::NamedTempFile) -> io::Result<()> {
         temporary.persist(self.path()).map_err(io::Error::from)?;
         sync_directory(&self.store.root)
     }
@@ -521,6 +540,56 @@ mod tests {
     use super::*;
     use std::fs::FileTimes;
     use std::time::SystemTime;
+
+    #[cfg(windows)]
+    #[test]
+    fn checkpoint_waits_for_the_quota_scan_to_close_the_manifest() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::sync::mpsc;
+        use std::thread;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        let temporary = tempfile::tempdir().unwrap();
+        let store = Store {
+            root: temporary.path().to_owned(),
+            namespace: "test".to_owned(),
+        };
+        let peer = "a".repeat(64);
+        let key = format!("r-{peer}-{}", "b".repeat(32));
+        let entry = store.entry(&key).unwrap();
+        let mut metadata = Metadata::new(
+            key,
+            "file.bin".to_owned(),
+            peer,
+            3,
+            Sha256::digest(b"abc").into(),
+            temporary.path().to_owned(),
+            None,
+        );
+        entry.create(&metadata).unwrap();
+
+        let quota = store.lock_file("quota.lock").unwrap();
+        quota.lock().unwrap();
+        let reader = File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(entry.path())
+            .unwrap();
+        metadata.offset = 3;
+        metadata.prefix_sha256 = metadata.sha256;
+
+        thread::scope(|scope| {
+            let (done, result) = mpsc::channel();
+            let checkpoint = &entry;
+            scope.spawn(move || done.send(checkpoint.save(&metadata)).unwrap());
+            let while_reading = result.recv_timeout(Duration::from_millis(100));
+            drop(reader);
+            drop(quota);
+            assert!(matches!(while_reading, Err(mpsc::RecvTimeoutError::Timeout)));
+            result.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+        });
+        assert_eq!(entry.load().unwrap().offset, 3);
+    }
 
     #[test]
     fn store_locks_a_partial_and_expires_its_data_later() {
