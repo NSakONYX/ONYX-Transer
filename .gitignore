@@ -6,9 +6,11 @@ __pycache__/
 *.pyc
 .venv/
 
-# Frontend
+# Frontend and Tauri
 node_modules/
 dist/
+*.tsbuildinfo
+/frontend/src-tauri/gen/schemas/
 
 # Local data
 *.db

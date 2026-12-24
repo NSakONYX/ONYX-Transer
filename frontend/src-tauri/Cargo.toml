@@ -1,0 +1,12 @@
+[package]
+name = "onyx-transfer-desktop"
+version = "0.1.0"
+description = "Desktop interface for ONYX Transfer"
+edition = "2024"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
