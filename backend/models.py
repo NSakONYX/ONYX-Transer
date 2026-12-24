@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class PairRequest(BaseModel):
@@ -9,6 +9,15 @@ class PairRequest(BaseModel):
     certificate_pem: str = Field(min_length=1, max_length=32768)
 
     ca_pem: str = Field(min_length=1, max_length=32768)
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, name):
+        if not name.strip() or any(
+            ord(char) < 32 or 127 <= ord(char) <= 159 for char in name
+        ):
+            raise ValueError("Invalid device name")
+        return name
 
 
 class ApprovalDecision(BaseModel):

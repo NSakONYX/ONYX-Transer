@@ -1,8 +1,9 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
 import { useBackend } from "./context/BackendProvider";
 import { IncomingTransfers } from "./components/ui/IncomingTransfers";
 import { Sidebar } from "./components/layout/Sidebar";
+import type { Destination } from "./types/backend";
 import type { Page } from "./components/layout/Sidebar";
 import { useFileSelection } from "./hooks/useFileSelection";
 import { DevicesPage } from "./pages/DevicesPage";
@@ -12,9 +13,22 @@ import { TransferPage } from "./pages/TransferPage";
 
 export function App() {
   const [page, setPage] = useState<Page>("transfer");
+  const [target, setTarget] = useState<Destination | null>(null);
   const content = useRef<HTMLElement>(null);
   const selection = useFileSelection(page === "transfer");
-  const { view, busy, actionError, clearActionError, act } = useBackend();
+  const { view, peers, busy, actionError, clearActionError, act } = useBackend();
+
+  const trusted = peers?.data;
+  useEffect(() => {
+    if (trusted) {
+      setTarget((current) => current && trusted.some((peer) => peer.fingerprint === current.fingerprint) ? current : null);
+    }
+  }, [trusted]);
+
+  function chooseDevice(destination: Destination) {
+    setTarget(destination);
+    setPage("transfer");
+  }
 
   useLayoutEffect(() => {
     if (content.current) content.current.scrollTop = 0;
@@ -44,8 +58,8 @@ export function App() {
             </div>
           )}
           <IncomingTransfers />
-          {page === "transfer" && <TransferPage selection={selection} />}
-          {page === "devices" && <DevicesPage />}
+          {page === "transfer" && <TransferPage selection={selection} target={target} onTarget={setTarget} />}
+          {page === "devices" && <DevicesPage onChoose={chooseDevice} />}
           {page === "history" && <HistoryPage />}
           {page === "settings" && <SettingsPage />}
         </div>

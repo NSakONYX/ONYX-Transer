@@ -15,11 +15,21 @@ export interface Device {
   name: string;
   address: string;
   peer_id: string;
+  last_seen?: string | null;
 }
 
 export interface Peer {
   name: string;
   fingerprint: string;
+}
+
+export interface IdentityPreview extends Peer {
+  id: number;
+}
+
+export interface Destination {
+  fingerprint: string;
+  address?: string;
 }
 
 export interface Settings {
@@ -83,6 +93,7 @@ export interface SendReceipt {
 export interface Snapshot {
   jobs: Job[];
   devices: Device[];
+  trust_revision: number;
   transfers: Transfer[];
   settings: Settings;
   server_restart_required: boolean;

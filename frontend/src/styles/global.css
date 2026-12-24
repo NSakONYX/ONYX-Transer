@@ -398,3 +398,28 @@ td .empty-state { min-width: 320px; }
 .incoming-notices .live-row { padding-inline: 0; }
 .transfer-heading .row-status { text-transform: none; }
 .transfer-row .error-text { margin: 0; overflow-wrap: anywhere; }
+
+
+.local-device, .fingerprint-line { display: flex; align-items: center; gap: 8px; }
+.local-device { justify-content: space-between; flex-wrap: wrap; }
+.local-device > .file-details { flex-basis: 300px; }
+.fingerprint-line .icon-button { flex: 0 0 auto; }
+.fingerprint { overflow-wrap: anywhere; color: var(--muted); font-size: 12px; }
+.discovered-addresses { margin: 4px 0 0; padding: 0; list-style: none; color: var(--muted); font-size: 12px; }
+.device-dialog {
+  width: min(460px, calc(100vw - 32px));
+  padding: 18px;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.device-dialog::backdrop { background: rgb(0 0 0 / 45%); }
+.device-dialog form { display: grid; gap: 10px; }
+.device-dialog form > h2 { font-size: 17px; }
+.device-dialog form > input {
+  width: 100%; padding: 8px; color: var(--text); background: var(--background);
+  border: 1px solid var(--border); border-radius: var(--radius); font-family: monospace;
+}
+.device-dialog .field-note, .device-dialog .error-text { margin-top: 0; }
+.destination-address { margin-top: 6px; }

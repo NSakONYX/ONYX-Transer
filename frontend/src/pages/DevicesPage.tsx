@@ -1,22 +1,142 @@
-import { Monitor, Radio, RefreshCw, Link2 } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Download, Link2, Monitor, Radio, RefreshCw, Send } from "lucide-react";
+import { DeviceDialog, Fingerprint } from "../components/ui/DeviceDialog";
+import type { DeviceDialogState } from "../components/ui/DeviceDialog";
 import { EmptyState } from "../components/ui/EmptyState";
+import { ReceiverControl } from "../components/ui/ReceiverControl";
 import { useBackend } from "../context/BackendProvider";
+import { backendApi, describeError } from "../services/backend";
+import { formatDate } from "../services/format";
+import { authenticatedPeers, groupDiscovered, localCandidates } from "../services/transfers";
+import type { Destination, Peer } from "../types/backend";
 
-export function DevicesPage() {
-  const { view, peers, busy, act } = useBackend();
+export function DevicesPage({ onChoose }: { onChoose: (destination: Destination) => void }) {
+  const { view, peers, busy, act, clearActionError } = useBackend();
+  const [identity, setIdentity] = useState<{ connection: number; data?: Peer; error?: string } | null>(null);
+  const [dialog, setDialog] = useState<DeviceDialogState | null>(null);
+  const [fileBusy, setFileBusy] = useState(false);
+  const fileOperation = useRef(false);
+  const [notice, setNotice] = useState("");
+  const [fileError, setFileError] = useState("");
   const online = view.status === "connected";
-  const discovering = view.snapshot?.jobs.some(
-    (job) => job.kind === "discover" && (job.status === "starting" || job.status === "running"),
-  );
+  const connection = online ? view.connection : 0;
+  const local = identity?.connection === connection ? identity : null;
+  const discovery = view.snapshot?.jobs.filter((job) => job.kind === "discover").pop();
+  const discovering = busy === "discover" || discovery?.status === "starting" || discovery?.status === "running";
   const devices = view.snapshot?.devices ?? [];
+  const groups = groupDiscovered(devices.filter((device) => device.peer_id !== local?.data?.fingerprint));
+  const trusted = peers?.data ?? [];
+  const authenticated = authenticatedPeers(view.snapshot);
+
+  useEffect(() => {
+    if (!connection) return;
+    let current = true;
+    void backendApi.identity().then(
+      (data) => { if (current) setIdentity({ connection, data }); },
+      (error: unknown) => { if (current) setIdentity({ connection, error: describeError(error) }); },
+    );
+    return () => { current = false; };
+  }, [connection]);
+
+  async function useIdentityFile(action: "import" | "export") {
+    if (fileOperation.current) return;
+    fileOperation.current = true;
+    setFileBusy(true);
+    setFileError("");
+    setNotice("");
+    clearActionError();
+    try {
+      if (action === "import") {
+        const imported = await backendApi.importIdentity();
+        if (!imported) return;
+        if (imported.fingerprint === local?.data?.fingerprint) {
+          setFileError("This file belongs to this device.");
+        } else if (trusted.some((peer) => peer.fingerprint === imported.fingerprint)) {
+          setFileError("This device is already paired. Remove trust before pairing again.");
+        } else {
+          setDialog({ kind: "pair", identity: imported });
+        }
+      } else if (await backendApi.exportIdentity()) {
+        setNotice("Public identity exported.");
+      }
+    } catch (error) {
+      setFileError(describeError(error));
+    } finally {
+      fileOperation.current = false;
+      setFileBusy(false);
+    }
+  }
+
+  function showDialog(next: DeviceDialogState) {
+    clearActionError();
+    setNotice("");
+    setDialog(next);
+  }
 
   return (
     <>
-      <header className="page-header">
-        <h1>Devices</h1>
-        <p>Discover and manage devices on your local network.</p>
-      </header>
-      <section className="page-section" aria-labelledby="discovered-heading">
+      <header className="page-header"><h1>Devices</h1></header>
+      {(fileError || notice) && <p className="connection-notice" role={fileError ? "alert" : "status"}>{fileError || notice}</p>}
+
+      <section className="page-section" aria-labelledby="this-device-heading">
+        <div className="section-heading">
+          <h2 id="this-device-heading">This device</h2>
+          <button className="button" type="button" disabled={!online || !local?.data || fileBusy}
+            onClick={() => void useIdentityFile("export")}>
+            <Download size={15} aria-hidden="true" /> Export public identity
+          </button>
+        </div>
+        <div className="local-device">
+          <div className="file-details">
+            {local?.data ? (
+              <>
+                <strong>{view.snapshot?.settings.device_name ?? local.data.name}</strong>
+                <Fingerprint key={local.data.fingerprint} value={local.data.fingerprint} />
+              </>
+            ) : <p className="field-note">{online ? local?.error ?? "Loading identity…" : "Connect to view this device's identity."}</p>}
+          </div>
+          <ReceiverControl />
+        </div>
+      </section>
+
+      <section className="page-section separated" aria-labelledby="paired-heading">
+        <div className="section-heading">
+          <h2 id="paired-heading">Paired devices</h2>
+          <button className="button" type="button" disabled={!online || fileBusy || busy === "pair" || busy === "removePeer"}
+            onClick={() => void useIdentityFile("import")}>
+            <Link2 size={16} aria-hidden="true" /> Add device
+          </button>
+        </div>
+        {trusted.length ? (
+          <ul className="live-list">
+            {trusted.map((peer) => {
+              const lastAddress = groups.get(peer.fingerprint)?.[0];
+              const destination = localCandidates(peer.fingerprint, devices)[0];
+              return (
+                <li className="live-row device-row" key={peer.fingerprint}>
+                  <Monitor aria-hidden="true" size={17} />
+                  <div className="file-details">
+                    <strong>{peer.name}</strong>
+                    <span title={peer.fingerprint}>{peer.fingerprint.slice(0, 12)} · Trusted on this device</span>
+                    <span>{lastAddress ? "Last seen at " + lastAddress.address : "No known address"}</span>
+                    {authenticated.has(peer.fingerprint) && <span>TLS verified for current activity</span>}
+                  </div>
+                  <div className="button-group">
+                    <button className="button" type="button" aria-label={`Details for ${peer.name} ${peer.fingerprint.slice(0, 12)}`}
+                      onClick={() => showDialog({ kind: "details", identity: peer })}>Details</button>
+                    <button className="button" type="button" disabled={!destination}
+                      onClick={() => onChoose({ fingerprint: peer.fingerprint })}>
+                      <Send size={14} aria-hidden="true" /> Use for transfer
+                    </button>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        ) : <EmptyState icon={Monitor} label={!online ? "Connect to view paired devices." : peers?.error ?? (peers ? "No paired devices" : "Loading paired devices…")} />}
+      </section>
+
+      <section className="page-section separated" aria-labelledby="discovered-heading">
         <div className="section-heading">
           <h2 id="discovered-heading">Discovered devices</h2>
           <button className="button" type="button" disabled={!online || busy !== null || discovering}
@@ -24,46 +144,39 @@ export function DevicesPage() {
             <RefreshCw size={15} aria-hidden="true" /> {discovering ? "Discovering…" : "Discover"}
           </button>
         </div>
-        {devices.length ? (
+        {discovery?.status === "failed" && <p className="error-text" role="alert">{discovery.error ?? "Discovery failed."}</p>}
+        {groups.size ? (
           <ul className="live-list">
-            {devices.map((device) => (
-              <li className="live-row" key={device.address}>
-                <Monitor aria-hidden="true" size={17} />
-                <div className="file-details">
-                  <strong>{device.name}</strong>
-                  <span>{device.address}</span>
-                </div>
-                {peers?.data?.some((peer) => peer.fingerprint === device.peer_id) && <span className="row-status">Paired</span>}
-              </li>
-            ))}
+            {[...groups.entries()].map(([fingerprint, reports]) => {
+              const latest = reports[0];
+              if (!latest) return null;
+              const paired = trusted.find((peer) => peer.fingerprint === fingerprint);
+              return (
+                <li className="live-row" key={fingerprint}>
+                  <Radio aria-hidden="true" size={16} />
+                  <div className="file-details">
+                    <strong>{paired?.name ?? latest.name}</strong>
+                    <span title={fingerprint}>{fingerprint.slice(0, 12)} · Unverified announcement</span>
+                    <ul className="discovered-addresses">
+                      {reports.map((report) => <li key={report.address}>{report.address}{report.last_seen ? ` · ${formatDate(report.last_seen)}` : ""}</li>)}
+                    </ul>
+                  </div>
+                </li>
+              );
+            })}
           </ul>
         ) : (
-          <EmptyState icon={Radio} label={!online ? "Connect to discover devices." : discovering ? "Looking for devices…" : "No discovered devices"} />
+          <EmptyState icon={Radio} label={!online ? "Connect to discover devices." : discovering ? "Looking for devices…" : "No devices discovered"} />
         )}
       </section>
-      <section className="page-section separated" aria-labelledby="paired-heading">
-        <div className="section-heading">
-          <h2 id="paired-heading">Paired devices</h2>
-          <button className="button" type="button" title="Pairing is planned for a later stage" disabled>
-            <Link2 size={16} aria-hidden="true" /> Pair device
-          </button>
-        </div>
-        {peers?.data?.length ? (
-          <ul className="live-list">
-            {peers.data.map((peer) => (
-              <li className="live-row" key={peer.fingerprint}>
-                <Monitor aria-hidden="true" size={17} />
-                <div className="file-details">
-                  <strong>{peer.name}</strong>
-                  <span title={peer.fingerprint}>{peer.fingerprint}</span>
-                </div>
-              </li>
-            ))}
-          </ul>
-        ) : (
-          <EmptyState icon={Monitor} label={!online ? "Connect to view paired devices." : peers?.error ?? (peers ? "No paired devices" : "Loading paired devices…")} />
-        )}
-      </section>
+      {dialog && (
+        <DeviceDialog key={`${dialog.kind}:${dialog.identity.fingerprint}`} state={dialog}
+          candidates={localCandidates(dialog.identity.fingerprint, devices)}
+          authenticated={authenticated.has(dialog.identity.fingerprint)}
+          onChoose={onChoose} onClose={() => setDialog(null)}
+          onComplete={(message) => { setNotice(message); setDialog(null); }}
+          onRemove={(peer) => showDialog({ kind: "remove", identity: peer })} />
+      )}
     </>
   );
 }

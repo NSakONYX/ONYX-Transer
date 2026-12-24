@@ -63,7 +63,7 @@ fn read_metadata(source: &Path, selected: &mut SelectedFile) -> Result<(), Strin
     validate_filesize(metadata.len()).map_err(|error| error.to_string())
 }
 
-fn open_regular(path: &Path) -> io::Result<()> {
+pub(crate) fn open_regular(path: &Path) -> io::Result<File> {
     let mut options = File::options();
     options.read(true);
     // A file replaced by a FIFO between metadata and open must not block IPC.
@@ -72,10 +72,11 @@ fn open_regular(path: &Path) -> io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NONBLOCK);
     }
-    if !options.open(path)?.metadata()?.is_file() {
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
         return Err(io::Error::other("Not a regular file"));
     }
-    Ok(())
+    Ok(file)
 }
 
 fn file_error(error: io::Error) -> String {

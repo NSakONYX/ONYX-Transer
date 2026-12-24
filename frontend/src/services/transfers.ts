@@ -1,4 +1,4 @@
-import type { BackendStatus, Device, Peer, SelectedFile, Transfer } from "../types/backend";
+import type { BackendStatus, Device, Peer, SelectedFile, Snapshot, Transfer } from "../types/backend";
 
 export const MAX_SESSION_FILES = 256;
 
@@ -29,9 +29,36 @@ function localAddress(address: string) {
       || (a === 192 && b === 168) || (a === 169 && b === 254));
 }
 
-export function findDestination(fingerprint: string, devices: Device[], peers: Peer[]) {
+export function localCandidates(fingerprint: string, devices: Device[]) {
+  return devices.filter((device) => device.peer_id === fingerprint && localAddress(device.address));
+}
+
+export function groupDiscovered(devices: Device[]) {
+  const groups = new Map<string, Device[]>();
+  for (const device of devices) {
+    const group = groups.get(device.peer_id) ?? [];
+    if (!group.some((entry) => entry.address === device.address)) group.push(device);
+    groups.set(device.peer_id, group);
+  }
+  return groups;
+}
+
+export function findDestination(fingerprint: string, devices: Device[], peers: Peer[], address?: string) {
   if (!peers.some((peer) => peer.fingerprint === fingerprint)) return undefined;
-  return devices.find((device) => device.peer_id === fingerprint && localAddress(device.address));
+  const candidates = localCandidates(fingerprint, devices);
+  return candidates.find((candidate) => candidate.address === address) ?? candidates[0];
+}
+
+export function authenticatedPeers(snapshot: Pick<Snapshot, "jobs" | "transfers" | "pending_requests"> | null) {
+  const identities = new Set(snapshot?.pending_requests.map((request) => request.peer_id));
+  const jobs = new Map(snapshot?.jobs.filter((job) => job.kind === "send").map((job) => [job.id, job.peer_id]));
+  for (const transfer of snapshot?.transfers ?? []) {
+    if (transfer.status !== "active") continue;
+    const jobId = transfer.id.split(":", 1)[0] ?? "";
+    const fingerprint = transfer.peer_id ?? jobs.get(jobId);
+    if (fingerprint) identities.add(fingerprint);
+  }
+  return identities;
 }
 
 export function sendBlocker(status: BackendStatus, files: SelectedFile[], device: Device | undefined) {

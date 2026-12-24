@@ -5,6 +5,7 @@ mod commands;
 #[path = "../../../engine/src/file_limits.rs"]
 mod file_limits;
 mod files;
+mod identity;
 
 use std::sync::Arc;
 use tauri::{Manager, RunEvent, WindowEvent};
@@ -16,6 +17,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let startup = Arc::clone(&backend);
     let app = tauri::Builder::default()
         .manage(backend)
+        .manage(identity::PairingDraft::default())
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
             let backend = Arc::clone(&startup);
@@ -29,6 +31,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::get_backend,
             commands::restart_backend,
             commands::get_peers,
+            identity::get_identity,
+            identity::export_identity,
+            identity::import_identity,
+            identity::pair_device,
+            identity::remove_peer,
             commands::get_history,
             commands::discover_devices,
             commands::start_receiver,

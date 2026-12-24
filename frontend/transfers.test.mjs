@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { formatBytes, formatEta, formatProgress, formatSpeed, progressValue } from "./src/services/format.ts";
-import { findDestination, mergeFiles, removeFile, sendBlocker, transferStatus } from "./src/services/transfers.ts";
+import { authenticatedPeers, findDestination, groupDiscovered, mergeFiles, removeFile, sendBlocker, transferStatus } from "./src/services/transfers.ts";
 
 const file = (id, path, bytes = 0) => ({ id, path, name: "Zażółć.txt", bytes, error: null });
 
@@ -58,4 +58,37 @@ test("100 percent remains active until the terminal backend event", () => {
   assert.equal(transferStatus({ ...transfer, status: "completed" }), "Completed");
   assert.equal(transferStatus({ ...transfer, status: "failed", error: "Transfer rejected by receiver" }), "Rejected by receiver");
   assert.equal(transferStatus({ ...transfer, status: "interrupted" }), "Interrupted");
+});
+
+
+test("discovery groups observations by fingerprint and keeps all usable addresses", () => {
+  const trusted = [{ fingerprint: "a", name: "Same name" }, { fingerprint: "b", name: "Same name" }];
+  const reports = [
+    { peer_id: "a", name: "UDP label", address: "192.168.1.7:7878" },
+    { peer_id: "a", name: "UDP label", address: "192.168.1.5:7878" },
+    { peer_id: "b", name: "UDP label", address: "192.168.1.9:7878" },
+  ];
+  const grouped = groupDiscovered([...reports, reports[0]]);
+  assert.equal(grouped.size, 2);
+  assert.deepEqual(grouped.get("a"), reports.slice(0, 2));
+  assert.equal(findDestination("a", reports, trusted), reports[0]);
+  assert.equal(findDestination("a", reports, trusted, reports[1].address), reports[1]);
+  assert.equal(findDestination("a", [reports[1], reports[2]], trusted, reports[0].address), reports[1]);
+  assert.equal(findDestination("a", reports, [trusted[1]]), undefined);
+  assert.equal(findDestination("a", [{ ...reports[0], address: "8.8.8.8:7878" }], trusted), undefined);
+});
+
+
+test("only live authenticated transfer activity confirms a peer", () => {
+  const jobs = [{ id: "job", kind: "send", peer_id: "outgoing" }];
+  assert.deepEqual([...authenticatedPeers({
+    jobs,
+    pending_requests: [{ peer_id: "incoming-request" }],
+    transfers: [
+      { id: "job:1", status: "active", peer_id: null },
+      { id: "receiver:2", status: "active", peer_id: "incoming-file" },
+      { id: "old:3", status: "completed", peer_id: "historical" },
+    ],
+  })], ["incoming-request", "outgoing", "incoming-file"]);
+  assert.equal(authenticatedPeers({ jobs, pending_requests: [], transfers: [] }).size, 0);
 });

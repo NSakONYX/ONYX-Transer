@@ -6,12 +6,19 @@ import tempfile
 from datetime import UTC, datetime, timedelta
 
 from cryptography import x509
-from cryptography.exceptions import InvalidSignature
+from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 TLS_NAME = "onyx.invalid"
+CERTIFICATE_PEM = re.compile(
+    r"-----BEGIN CERTIFICATE-----\r?\n[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----"
+)
+
+
+class AlreadyPairedError(ValueError):
+    pass
 
 
 class DeviceSecurity:
@@ -143,14 +150,22 @@ class DeviceSecurity:
         )
 
     def identity(self):
-        certificate_pem = self.cert_path.read_bytes()
-        certificate = x509.load_pem_x509_certificate(certificate_pem)
-
+        certificate = self.load_certificate(self.cert_path.read_text(encoding="utf-8"))
+        ca = self.load_certificate(self.ca_path.read_text(encoding="utf-8"))
         return {
             "fingerprint": self.fingerprint(certificate),
-            "certificate_pem": certificate_pem.decode("utf-8"),
-            "ca_pem": self.ca_path.read_text(encoding="utf-8"),
+            "certificate_pem": certificate.public_bytes(
+                serialization.Encoding.PEM
+            ).decode(),
+            "ca_pem": ca.public_bytes(serialization.Encoding.PEM).decode(),
         }
+
+    @staticmethod
+    def load_certificate(pem):
+        document = pem.strip()
+        if CERTIFICATE_PEM.fullmatch(document) is None:
+            raise ValueError("Expected one PEM certificate")
+        return x509.load_pem_x509_certificate(document.encode("ascii"))
 
     def list_peers(self):
         peers = []
@@ -162,9 +177,9 @@ class DeviceSecurity:
 
     def add_peer(self, name, expected_fingerprint, certificate_pem, ca_pem):
         try:
-            certificate = x509.load_pem_x509_certificate(certificate_pem.encode())
+            certificate = self.load_certificate(certificate_pem)
 
-            ca = x509.load_pem_x509_certificate(ca_pem.encode())
+            ca = self.load_certificate(ca_pem)
 
             ca.verify_directly_issued_by(ca)
 
@@ -174,6 +189,39 @@ class DeviceSecurity:
                 x509.BasicConstraints
             ).value.ca:
                 raise ValueError("Invalid CA certificate")
+
+            if not ca.extensions.get_extension_for_class(
+                x509.KeyUsage
+            ).value.key_cert_sign:
+                raise ValueError("CA certificate cannot sign certificates")
+
+            try:
+                key_usage = certificate.extensions.get_extension_for_class(
+                    x509.KeyUsage
+                )
+            except x509.ExtensionNotFound:
+                key_usage = None
+            if key_usage is not None and not key_usage.value.digital_signature:
+                raise ValueError("Device certificate cannot sign TLS handshakes")
+
+            # Pairing accepts the direct leaf/CA profile used by the engine.
+            supported = (x509.BasicConstraints, x509.KeyUsage)
+            for item, extensions in (
+                (ca, supported),
+                (
+                    certificate,
+                    (*supported, x509.SubjectAlternativeName, x509.ExtendedKeyUsage),
+                ),
+            ):
+                if any(
+                    isinstance(extension.value, x509.NameConstraints)
+                    or (
+                        extension.critical
+                        and not isinstance(extension.value, extensions)
+                    )
+                    for extension in item.extensions
+                ):
+                    raise ValueError("Unsupported certificate constraints")
 
             if certificate.extensions.get_extension_for_class(
                 x509.BasicConstraints
@@ -207,6 +255,8 @@ class DeviceSecurity:
             ValueError,
             TypeError,
             InvalidSignature,
+            UnsupportedAlgorithm,
+            x509.DuplicateExtension,
             x509.ExtensionNotFound,
         ) as error:
             raise ValueError("Invalid pairing certificates") from error
@@ -229,6 +279,11 @@ class DeviceSecurity:
         }
 
         path = self.peers_directory / f"{fingerprint}.json"
+
+        if path.exists():
+            raise AlreadyPairedError(
+                "Device is already paired. Remove trust before pairing again."
+            )
 
         self.write_file(path, json.dumps(peer, indent=2).encode())
 

@@ -10,6 +10,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from .config import API_TOKEN
 from .models import ApprovalDecision, PairRequest, SendRequest, SettingsUpdate
+from .security import AlreadyPairedError
 
 security = HTTPBearer(auto_error=False)
 
@@ -246,7 +247,8 @@ async def get_identity(request: Request):
 async def get_peers(request: Request):
     manager = request.app.state.manager
 
-    peers = await asyncio.to_thread(manager.security.list_peers)
+    async with manager.lock:
+        peers = await asyncio.to_thread(manager.security.list_peers)
 
     return [
         {"name": peer["name"], "fingerprint": peer["fingerprint"]} for peer in peers
@@ -257,28 +259,22 @@ async def get_peers(request: Request):
 async def pair_device(data: PairRequest, request: Request):
     manager = request.app.state.manager
 
-    async with manager.lock:
-        if manager.processes:
-            raise HTTPException(
-                status_code=409, detail="Stop engine processes before pairing"
-            )
-
-        try:
-            peer = await asyncio.to_thread(
-                manager.security.add_peer,
-                data.name,
-                data.expected_fingerprint,
-                data.certificate_pem,
-                data.ca_pem,
-            )
-
-        except ValueError as error:
-            raise HTTPException(status_code=400, detail=str(error)) from error
-
-        except OSError as error:
-            raise HTTPException(
-                status_code=503, detail="Unable to save paired device"
-            ) from error
+    try:
+        peer = await manager.change_peer(
+            manager.security.add_peer,
+            data.name,
+            data.expected_fingerprint,
+            data.certificate_pem,
+            data.ca_pem,
+        )
+    except (AlreadyPairedError, RuntimeError) as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    except OSError as error:
+        raise HTTPException(
+            status_code=503, detail="Unable to save paired device"
+        ) from error
 
     return {"name": peer["name"], "fingerprint": peer["fingerprint"]}
 
@@ -287,22 +283,16 @@ async def pair_device(data: PairRequest, request: Request):
 async def remove_peer(fingerprint: str, request: Request):
     manager = request.app.state.manager
 
-    async with manager.lock:
-        if manager.processes:
-            raise HTTPException(
-                status_code=409, detail="Stop engine processes before removing a peer"
-            )
-
-        try:
-            await asyncio.to_thread(manager.security.remove_peer, fingerprint)
-
-        except ValueError as error:
-            raise HTTPException(status_code=404, detail=str(error)) from error
-
-        except OSError as error:
-            raise HTTPException(
-                status_code=503, detail="Unable to remove paired device"
-            ) from error
+    try:
+        await manager.change_peer(manager.security.remove_peer, fingerprint)
+    except RuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except OSError as error:
+        raise HTTPException(
+            status_code=503, detail="Unable to remove paired device"
+        ) from error
 
     return {"status": "removed"}
 

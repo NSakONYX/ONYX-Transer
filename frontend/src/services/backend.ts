@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { BackendView, History, Peer, SelectedFile, SendReceipt, SendRequest } from "../types/backend";
+import type { BackendView, History, IdentityPreview, Peer, SelectedFile, SendReceipt, SendRequest } from "../types/backend";
 
 export const backendApi = {
   inspectFiles: (paths: string[]) => invoke<SelectedFile[]>("inspect_files", { paths }),
@@ -10,6 +10,11 @@ export const backendApi = {
     listen<BackendView>("backend-state", ({ payload }) => onView(payload)),
   restart: () => invoke<void>("restart_backend"),
   peers: () => invoke<Peer[]>("get_peers"),
+  identity: () => invoke<Peer>("get_identity"),
+  exportIdentity: () => invoke<boolean>("export_identity"),
+  importIdentity: () => invoke<IdentityPreview | null>("import_identity"),
+  pair: (id: number, expectedFingerprint: string) => invoke<Peer>("pair_device", { id, expectedFingerprint }),
+  removePeer: (fingerprint: string) => invoke<void>("remove_peer", { fingerprint }),
   history: (offset: number) => invoke<History>("get_history", { offset }),
   discover: () => invoke<void>("discover_devices"),
   startReceiver: () => invoke<void>("start_receiver"),

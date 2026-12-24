@@ -4,7 +4,7 @@ use reqwest::{Client, Method, Response, StatusCode};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-use super::model::{History, Peer, SendReceipt, SendRequest, Snapshot};
+use super::model::{History, Peer, PublicIdentity, SendReceipt, SendRequest, Snapshot};
 
 pub const MAX_RESPONSE: usize = 4 * 1024 * 1024;
 
@@ -162,6 +162,45 @@ impl BackendApi {
         self.request(Method::GET, "/api/state", None).await
     }
 
+    pub async fn identity(&self) -> Result<PublicIdentity, ApiError> {
+        self.request(Method::GET, "/api/identity", None).await
+    }
+
+    pub async fn pair(&self, identity: PublicIdentity, expected: &str) -> Result<Peer, ApiError> {
+        let peer: Peer = self
+            .request(
+                Method::POST,
+                "/api/peers",
+                Some(json!({
+                    "name": identity.name,
+                    "expected_fingerprint": expected,
+                    "certificate_pem": identity.certificate_pem,
+                    "ca_pem": identity.ca_pem,
+                })),
+            )
+            .await?;
+        if peer.fingerprint != expected {
+            return Err(ApiError::INVALID_RESPONSE);
+        }
+        Ok(peer)
+    }
+
+    pub async fn remove_peer(&self, fingerprint: &str) -> Result<(), ApiError> {
+        if !valid_fingerprint(fingerprint) {
+            return Err(ApiError::new(
+                "invalid_request",
+                "Invalid device fingerprint.",
+            ));
+        }
+        let result: Acknowledgement = self
+            .request(Method::DELETE, &format!("/api/peers/{fingerprint}"), None)
+            .await?;
+        if result.status != "removed" {
+            return Err(ApiError::INVALID_RESPONSE);
+        }
+        Ok(())
+    }
+
     pub async fn peers(&self) -> Result<Vec<Peer>, ApiError> {
         self.request(Method::GET, "/api/peers", None).await
     }
@@ -262,6 +301,13 @@ impl BackendApi {
         )
         .await
     }
+}
+
+pub fn valid_fingerprint(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn valid_request_id(id: &str) -> bool {

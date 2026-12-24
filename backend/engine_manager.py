@@ -11,6 +11,7 @@ from .engine_bridge import EngineBridge
 from .transfer_manager import TransferManager
 
 logger = logging.getLogger(__name__)
+MAX_DISCOVERY_ADDRESSES = 256
 
 
 class EngineManager:
@@ -27,6 +28,7 @@ class EngineManager:
 
         self.jobs = {}
         self.devices = {}
+        self.trust_revision = 0
 
         self.processes = {}
         self.tasks = {}
@@ -58,9 +60,7 @@ class EngineManager:
 
             job_id = uuid4().hex
 
-            environment = await asyncio.to_thread(
-                self._job_environment, kind, peer_id
-            )
+            environment = await asyncio.to_thread(self._job_environment, kind, peer_id)
             process = await self.bridge.start(arguments, environment)
 
             self.jobs[job_id] = {
@@ -86,9 +86,6 @@ class EngineManager:
                 )
 
             self.processes[job_id] = process
-
-            if kind == "discover":
-                self.devices.clear()
 
             self.tasks[job_id] = asyncio.create_task(
                 self.watch_process(job_id, process)
@@ -208,11 +205,17 @@ class EngineManager:
             case "device_found":
                 address = event["address"]
 
-                self.devices[address] = {
+                peer_id = event["peer_id"]
+                key = (peer_id, address)
+                self.devices.pop(key, None)
+                self.devices[key] = {
                     "name": event["name"],
                     "address": address,
-                    "peer_id": event["peer_id"],
+                    "peer_id": peer_id,
+                    "last_seen": datetime.now(UTC).isoformat(),
                 }
+                if len(self.devices) > MAX_DISCOVERY_ADDRESSES:
+                    self.devices.pop(next(iter(self.devices)))
 
             case "incoming_request":
                 request_key = f"{job_id}:{event['request_id']}"
@@ -371,13 +374,35 @@ class EngineManager:
             finally:
                 del self.server_stop_responses[request_id]
 
+    async def change_peer(self, operation, *args):
+        async with self.lock:
+            if self.processes or self.closing:
+                raise RuntimeError(
+                    "Wait for active jobs and stop the receiver before changing trust."
+                )
+
+            async def commit():
+                result = await asyncio.to_thread(operation, *args)
+                self.trust_revision += 1
+                self.notify()
+                return result
+
+            # Keep the trust lock until disk writes finish, even if the request is cancelled.
+            task = asyncio.create_task(commit())
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                await task
+                raise
+
     def get_devices(self):
-        return [device.copy() for device in self.devices.values()]
+        return [device.copy() for device in reversed(self.devices.values())]
 
     def snapshot(self):
         return {
             "jobs": deepcopy(list(self.jobs.values())),
             "devices": self.get_devices(),
+            "trust_revision": self.trust_revision,
             "transfers": self.transfer_manager.get_transfers(),
             "settings": deepcopy(self.settings),
             "server_restart_required": (self.server_restart_required()),
@@ -407,7 +432,9 @@ class EngineManager:
                 return
 
             if not force:
-                if any(self.jobs[job_id]["kind"] == "send" for job_id in self.processes):
+                if any(
+                    self.jobs[job_id]["kind"] == "send" for job_id in self.processes
+                ):
                     raise RuntimeError("Transfers are still in progress")
                 # The engine checks its own workers, including the interval before
                 # an incoming request or a transfer is visible in the API snapshot.

@@ -1,10 +1,11 @@
-import { memo, useState } from "react";
+import { memo } from "react";
 import { ChevronDown, File, RefreshCw, Send, Upload, X } from "lucide-react";
 import { ReceiverControl } from "../components/ui/ReceiverControl";
 import { TransferFeed } from "../components/ui/TransferFeed";
 import { useBackend } from "../context/BackendProvider";
 import { formatBytes } from "../services/format";
-import { findDestination, sendBlocker } from "../services/transfers";
+import { findDestination, groupDiscovered, localCandidates, sendBlocker } from "../services/transfers";
+import type { Destination } from "../types/backend";
 import type { useFileSelection } from "../hooks/useFileSelection";
 
 type Selection = ReturnType<typeof useFileSelection>;
@@ -56,20 +57,25 @@ const FileQueue = memo(function FileQueue({ files, activity, dragging, error, pi
   );
 });
 
-export function TransferPage({ selection }: { selection: Selection }) {
+export function TransferPage({ selection, target, onTarget }: {
+  selection: Selection;
+  target: Destination | null;
+  onTarget: (target: Destination | null) => void;
+}) {
   const { files, activity, dragging, error, notice, pickFiles, send, remove, clear } = selection;
   const { view, peers, busy, act } = useBackend();
-  const [fingerprint, setFingerprint] = useState("");
+  const fingerprint = target?.fingerprint ?? "";
   const devices = view.snapshot?.devices ?? [];
   const trusted = peers?.data ?? [];
-  const destination = findDestination(fingerprint, devices, trusted);
+  const destination = findDestination(fingerprint, devices, trusted, target?.address);
+  const addresses = destination ? localCandidates(fingerprint, devices) : [];
   const online = view.status === "connected";
   const discovering = busy === "discover" || view.snapshot?.jobs.some(
     (job) => job.kind === "discover" && (job.status === "starting" || job.status === "running"),
   );
   const blocker = sendBlocker(view.status, files, destination);
-  const unpaired = peers?.data && devices.filter((device) =>
-    !trusted.some((peer) => peer.fingerprint === device.peer_id));
+  const unpaired = peers?.data && [...groupDiscovered(devices)].filter(([id]) =>
+    !trusted.some((peer) => peer.fingerprint === id));
 
   return (
     <>
@@ -93,18 +99,19 @@ export function TransferPage({ selection }: { selection: Selection }) {
           <div className="select-field">
             <select id="transfer-destination" aria-describedby="destination-help"
               value={trusted.some((peer) => peer.fingerprint === fingerprint) ? fingerprint : ""}
-              disabled={!online || activity === "send"} onChange={(event) => setFingerprint(event.target.value)}>
+              disabled={!online || activity === "send"} onChange={(event) =>
+                onTarget(event.target.value ? { fingerprint: event.target.value } : null)}>
               <option value="">Select a destination</option>
               {trusted.map((peer) => {
                 const device = findDestination(peer.fingerprint, devices, trusted);
                 return <option key={peer.fingerprint} value={peer.fingerprint} disabled={!device}>
-                  {peer.name} · Paired · {device?.address ?? "Not discovered"}
+                  {peer.name} · {peer.fingerprint.slice(0, 12)} · {device ? "Address found" : "No known address"}
                 </option>;
               })}
               {unpaired && unpaired.length > 0 && (
-                <optgroup label="Unpaired devices">
-                  {unpaired.map((device) => <option key={device.address} disabled>
-                    {device.name} · {device.address}
+                <optgroup label="Unpaired announcements">
+                  {unpaired.map(([id, reports]) => <option key={id} disabled>
+                    {reports[0]?.name} · {id.slice(0, 12)}
                   </option>)}
                 </optgroup>
               )}
@@ -118,6 +125,18 @@ export function TransferPage({ selection }: { selection: Selection }) {
             {activity === "send" ? "Submitting…" : "Send files"}
           </button>
         </div>
+        {destination && (addresses.length > 1 ? (
+          <div className="settings-row destination-address">
+            <label htmlFor="transfer-address">Discovered address</label>
+            <div className="select-field">
+              <select id="transfer-address" value={destination.address} disabled={activity === "send"}
+                onChange={(event) => onTarget({ fingerprint, address: event.target.value })}>
+                {addresses.map((device) => <option key={device.address}>{device.address}</option>)}
+              </select>
+              <ChevronDown aria-hidden="true" size={16} />
+            </div>
+          </div>
+        ) : <p className="field-note">Discovered address {destination.address}</p>)}
         <p id="destination-help" className="field-note" role="status">
           {peers?.error ?? (online && !peers ? "Loading paired devices…" : (notice || blocker))}
         </p>

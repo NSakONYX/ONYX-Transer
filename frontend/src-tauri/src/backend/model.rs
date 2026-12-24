@@ -24,6 +24,8 @@ pub struct View {
 pub struct Snapshot {
     pub jobs: Vec<Job>,
     pub devices: Vec<Device>,
+    #[serde(default)]
+    pub trust_revision: u64,
     pub transfers: Vec<Transfer>,
     pub settings: Settings,
     pub server_restart_required: bool,
@@ -75,12 +77,21 @@ pub struct Device {
     pub name: String,
     pub address: String,
     pub peer_id: String,
+    pub last_seen: Option<String>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Peer {
     pub name: String,
     pub fingerprint: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct PublicIdentity {
+    pub name: String,
+    pub fingerprint: String,
+    pub certificate_pem: String,
+    pub ca_pem: String,
 }
 
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
