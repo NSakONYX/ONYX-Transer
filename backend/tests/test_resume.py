@@ -282,7 +282,10 @@ class ResumeTests(unittest.TestCase):
                 self.assertEqual(read_exact(peer, 1), b"\x05")
             self.assertFalse(part.exists())
             self.assertFalse((self.destination / name).exists())
-            self.assertTrue(any(row["status"] == "failed" for row in api("history")[1]["items"]))
+            wait_for(lambda: any(
+                row["filename"] == name and row["status"] == "failed"
+                for row in api("history")[1]["items"]
+            ))
 
     def test_cancel_and_discard_remove_receiver_partial(self):
         with self.managed() as (api, websocket, _):

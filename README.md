@@ -22,6 +22,73 @@ The script downloads and verifies a project-local CPython 3.14.11 build, install
 
 The script prints the finished installer path and size. The output is under `frontend/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/`. The staging area and build toolchain are ignored by Git.
 
+## Install on Linux x86_64
+
+The portable AppImage includes WebKitGTK and the ONYX runtime. The DEB and RPM use the distribution's GTK 3 and WebKitGTK 4.1 packages. All three include the Python backend, its interpreter and the Rust engine. They run as a regular desktop user and require glibc 2.35 or later.
+
+Run the AppImage from a directory of your choice.
+
+```sh
+chmod +x 'ONYX Transfer_0.1.0_amd64.AppImage'
+./'ONYX Transfer_0.1.0_amd64.AppImage'
+```
+
+If FUSE is unavailable, extract the image in an empty directory and launch its entry point. FUSE 2 packages for systems that use the shared FUSE 2 library include `libfuse2` on Ubuntu 22.04 and Debian 12, `libfuse2t64` on Ubuntu 24.04, and `fuse-libs` on Fedora. See the [AppImage FUSE guide](https://docs.appimage.org/user-guide/troubleshooting/fuse.html).
+
+```sh
+image="$(realpath 'ONYX Transfer_0.1.0_amd64.AppImage')"
+cd "$(mktemp -d)"
+"$image" --appimage-extract
+./squashfs-root/AppRun
+```
+
+On Ubuntu or Debian with WebKitGTK 4.1 available, install the DEB with APT so it can resolve dependencies. On Ubuntu 22.04 the WebKitGTK packages are in Universe.
+
+```sh
+sudo apt install './ONYX Transfer_0.1.0_amd64.deb'
+onyx-transfer-desktop
+```
+
+On Fedora, install the RPM with DNF.
+
+```sh
+sudo dnf install './ONYX Transfer-0.1.0-1.x86_64.rpm'
+onyx-transfer-desktop
+```
+
+The installed packages also add **ONYX Transfer** to the desktop application menu. Identity, settings, history and partial transfers use the existing `~/.onyx-transfer` profile by default. The default receive directory is `~/ONYX-Received`. Set `ONYX_DATA_DIR` to an absolute path outside the installation or extracted AppImage to use a different backend profile. For an isolated desktop test, also set `HOME` and the XDG data, config and cache directories to temporary paths to isolate the WebView and the default receive directory.
+
+## Build Linux packages
+
+Build release packages on an up-to-date **Ubuntu 22.04 x86_64** base. Its glibc 2.35 is older than Debian 12's glibc 2.36. The locked Tauri dependencies use GTK 3.24 and WebKitGTK 4.1 at version 2.40 or later, available through Jammy updates. A newer build host can raise the minimum glibc or use newer WebKitGTK symbols. Build in the Linux filesystem under WSL2, for example in a checkout under `~/projects/`. [Tauri AppImage compatibility guidance](https://v2.tauri.app/distribute/appimage/), [Ubuntu Jammy WebKitGTK development package](https://packages.ubuntu.com/jammy-updates/libwebkit2gtk-4.1-dev).
+
+Install Node.js 22.12 or newer, npm and a current stable Rust GNU toolchain with the `x86_64-unknown-linux-gnu` target. On Ubuntu 22.04, enable Universe and install the native build dependencies.
+
+```sh
+sudo apt update
+sudo apt install build-essential pkg-config curl ca-certificates file \
+  libgtk-3-dev libwebkit2gtk-4.1-dev libssl-dev libdbus-1-dev patchelf
+rustup target add x86_64-unknown-linux-gnu
+```
+
+For development on Fedora, install the equivalent native dependencies using Fedora's package names. Use the Ubuntu 22.04 base for release builds intended for older glibc systems. [Fedora WebKitGTK development package](https://packages.fedoraproject.org/pkgs/webkitgtk/webkit2gtk4.1-devel/).
+
+```sh
+sudo dnf install gcc gcc-c++ make pkgconf-pkg-config curl ca-certificates file \
+  gtk3-devel webkit2gtk4.1-devel openssl-devel dbus-devel patchelf
+```
+
+From the repository root, choose the bundle format.
+
+```sh
+bash scripts/build-linux.sh            # AppImage
+bash scripts/build-linux.sh deb        # DEB
+bash scripts/build-linux.sh rpm        # RPM
+bash scripts/build-linux.sh all        # AppImage, DEB and RPM
+```
+
+The script downloads and verifies project-local CPython 3.14.11, installs the hash-pinned Linux wheels, builds the release engine and freezes the backend with PyInstaller onedir. Tauri builds the locked frontend and desktop binary, then generates the selected packages. The first build needs internet access to obtain dependencies and AppImage tools. The script prints each artifact path and size under `build/linux/tauri-target/x86_64-unknown-linux-gnu/release/bundle/`. The generated packages are unsigned.
+
 ## Run the desktop app in development
 
 Install Node.js 22.12 or newer, npm and a current stable Rust toolchain. On Windows x64, use the MSVC Rust toolchain, Microsoft C++ Build Tools with a Windows SDK, and Microsoft Edge WebView2 Runtime. On Ubuntu and Fedora x64, install the compiler and GTK/WebKitGTK 4.1 development dependencies listed in the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/#linux).

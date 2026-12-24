@@ -3,7 +3,7 @@ import json
 import os
 import subprocess
 
-from .config import ENGINE_PATH
+from .config import ENGINE_PATH, PACKAGED
 
 
 class EngineBridge:
@@ -18,6 +18,14 @@ class EngineBridge:
             process_environment.update(environment)
         process_environment["ONYX_MANAGED_ENGINE"] = "1"
         process_environment.pop("ONYX_API_TOKEN", None)
+        if PACKAGED and os.name == "posix":
+            # PyInstaller prepends _internal for Python extensions. The native
+            # engine uses the library search path from before Python started.
+            original_library_path = process_environment.pop("LD_LIBRARY_PATH_ORIG", None)
+            if original_library_path is None:
+                process_environment.pop("LD_LIBRARY_PATH", None)
+            else:
+                process_environment["LD_LIBRARY_PATH"] = original_library_path
 
         return await asyncio.create_subprocess_exec(
             str(ENGINE_PATH),

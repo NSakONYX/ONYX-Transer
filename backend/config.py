@@ -15,10 +15,15 @@ DEFAULT_ENGINE_PATH = ENGINE_DIRECTORY / "target" / "debug" / ENGINE_NAME
 
 PACKAGED = getattr(sys, "frozen", False)
 if PACKAGED:
-    # NSIS installs the onedir executable and engine in runtime/onyx-backend.
+    # The bundles install the onedir executable and engine in runtime/onyx-backend.
     RUNTIME_DIRECTORY = Path(sys.executable).resolve().parent
     INSTALL_DIRECTORY = RUNTIME_DIRECTORY.parent.parent
     ENGINE_PATH = RUNTIME_DIRECTORY / ENGINE_NAME
+    appdir = Path(os.environ.get("APPDIR", ""))
+    if sys.platform == "linux" and appdir.is_absolute():
+        appdir = appdir.resolve()
+        if appdir != Path("/") and INSTALL_DIRECTORY.parent == appdir / "usr" / "lib":
+            INSTALL_DIRECTORY = appdir
 else:
     INSTALL_DIRECTORY = None
     ENGINE_PATH = (

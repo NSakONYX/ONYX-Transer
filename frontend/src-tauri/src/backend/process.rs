@@ -49,8 +49,9 @@ impl Launch {
 
     fn packaged(resources: &Path) -> Result<Self, ApiError> {
         let directory = resources.join("runtime/onyx-backend");
-        let executable = directory.join("onyx-backend.exe");
-        if !directory.is_absolute() || !executable.is_file() || !directory.join("engine.exe").is_file() {
+        let executable = directory.join(format!("onyx-backend{}", env::consts::EXE_SUFFIX));
+        let engine = directory.join(format!("engine{}", env::consts::EXE_SUFFIX));
+        if !directory.is_absolute() || !executable.is_file() || !engine.is_file() {
             return Err(PACKAGED_MISSING);
         }
         Ok(Self {
