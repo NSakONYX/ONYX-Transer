@@ -180,11 +180,9 @@ def receive(backend, args, measurements):
             raise BenchmarkError(receiver["error"])
         if receiver["status"] != "listening":
             return None
-        if state["server_restart_required"]:
-            # The backend started the receiver with the previous directory.
-            backend.post("server/restart")
-            return None
-        return next(item["id"] for item in state["jobs"] if item["kind"] == "server" and item["ready"])
+        job = next(item for item in state["jobs"] if item["kind"] == "server" and item["ready"])
+        # The backend applies a new directory to the running receiver.
+        return job["id"] if job["effective_settings"]["receive_directory"] == str(target) else None
 
     job = wait_for(receiver_ready, 15, "receiver startup")
     print("Receiver ready on TCP 7878.", flush=True)

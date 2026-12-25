@@ -6,11 +6,13 @@ mod commands;
 mod file_limits;
 mod files;
 mod identity;
+mod notifications;
 
 use std::sync::Arc;
 use tauri::{Manager, RunEvent, WindowEvent};
 
 use backend::Backend;
+use notifications::Notifications;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let backend = Backend::new()?;
@@ -18,10 +20,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = tauri::Builder::default()
         .manage(backend)
         .manage(identity::PairingDraft::default())
+        .manage(Notifications::default())
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
             let backend = Arc::clone(&startup);
             let app = app.handle().clone();
+            notifications::initialize(&app);
             tauri::async_runtime::spawn(async move {
                 let _ = backend.start(app).await;
             });
@@ -41,6 +45,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             identity::remove_peer,
             commands::get_history,
             commands::update_settings,
+            notifications::get_notification_permission,
             commands::restart_receiver,
             commands::discover_devices,
             commands::decide_request,
@@ -63,6 +68,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 api.prevent_close();
                 backend.request_exit(app.clone());
             }
+            RunEvent::WindowEvent {
+                label,
+                event: WindowEvent::Focused(focused),
+                ..
+            } if label == "main" => app.state::<Notifications>().set_focused(app, focused),
             RunEvent::ExitRequested { api, .. } if !backend.can_exit() => {
                 api.prevent_exit();
                 backend.request_exit(app.clone());

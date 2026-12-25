@@ -42,7 +42,10 @@ export interface Settings {
   automatic_discovery: boolean;
   incoming_pairing: boolean;
   incoming_transfers: boolean;
+  notifications: boolean;
 }
+
+export type NotificationPermission = "allowed" | "blocked" | "unavailable";
 
 export type PairingAction = "accept" | "decline" | "submit" | "confirm" | "cancel";
 export type PairingPhase = "connecting" | "waiting" | "request" | "code" | "verifying"
@@ -166,7 +169,6 @@ export interface Snapshot {
   resume_entries: ResumeEntry[];
   resume_error: string | null;
   settings: Settings;
-  server_restart_required: boolean;
   pending_requests: IncomingRequest[];
   request_results: RequestResult[];
 }
@@ -195,7 +197,6 @@ export interface HistoryQuery {
 
 export interface SettingsResult {
   settings: Settings;
-  server_restart_required: boolean;
 }
 
 export interface History {

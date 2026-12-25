@@ -1,8 +1,5 @@
 import asyncio
-import socket
 import sqlite3
-import ssl
-import struct
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -14,15 +11,12 @@ from urllib.parse import urlencode
 
 from websockets.sync.client import connect
 
-from backend.config import ENGINE_PATH
 from backend.database import TRANSFER_COLUMNS, Database
 from backend.engine_manager import RECENT_JOB_LIMIT, EngineManager
 from backend.tests.test_desktop import (
-    allow_incoming,
     desktop,
     read_state,
     request,
-    wait_for,
 )
 from backend.transfer_manager import RECENT_TRANSFER_LIMIT
 
@@ -74,6 +68,7 @@ class DatabaseHistoryTests(unittest.TestCase):
             connection.execute("ALTER TABLE settings DROP COLUMN automatic_discovery")
             connection.execute("ALTER TABLE settings DROP COLUMN incoming_pairing")
             connection.execute("ALTER TABLE settings DROP COLUMN incoming_transfers")
+            connection.execute("ALTER TABLE settings DROP COLUMN notifications")
 
         self.database.initialize()
         self.assertEqual(self.database.get_settings(), original)
@@ -81,6 +76,7 @@ class DatabaseHistoryTests(unittest.TestCase):
             "automatic_discovery": False,
             "incoming_pairing": False,
             "incoming_transfers": False,
+            "notifications": False,
         }
         self.database.update_settings(disabled)
         self.database.initialize()
@@ -418,6 +414,7 @@ class HistorySettingsApiTests(unittest.TestCase):
                 "device_name": "History-Test",
                 "max_outgoing_sessions": 8,
                 "receive_directory": str(destination),
+                "notifications": False,
             }
             url = f"ws://127.0.0.1:{port}/ws"
             with connect(url, subprotocols=["onyx", token], proxy=None) as websocket:
@@ -426,7 +423,7 @@ class HistorySettingsApiTests(unittest.TestCase):
                     request(port, token, "settings", updated, method="PUT"),
                     (
                         200,
-                        {"settings": updated, "server_restart_required": False},
+                        {"settings": updated},
                     ),
                 )
                 self.assertEqual(read_state(websocket)["settings"], updated)
@@ -437,62 +434,3 @@ class HistorySettingsApiTests(unittest.TestCase):
             port = events.get(timeout=15)["port"]
             self.assertEqual(request(port, token, "settings")[1]["settings"], updated)
             self.assertEqual(request(port, token, "history")[1]["total"], 1)
-
-    @unittest.skipUnless(ENGINE_PATH.is_file(), "Build the transfer engine first")
-    def test_restart_applies_settings_and_protects_active_receiver(self):
-        with socket.socket() as probe:
-            try:
-                probe.bind(("127.0.0.1", 7878))
-            except OSError:
-                self.skipTest("Receiver port already in use")
-
-        profile = self.root / "receiver"
-        with desktop(profile) as (_, token, events):
-            port = events.get(timeout=15)["port"]
-
-            def api(path, body=None, method=None):
-                return request(port, token, path, body, method=method)
-
-            def listening():
-                return next(
-                    (job for job in api("state")[1]["jobs"] if job["ready"]), None
-                )
-
-            self.assertEqual(api("server/restart", method="POST")[0], 409)
-            original = allow_incoming(api)
-            settings = api("settings")[1]["settings"]
-            self.assertFalse(
-                api("settings", settings | {"max_outgoing_sessions": 6}, "PUT")[1][
-                    "server_restart_required"
-                ]
-            )
-            self.assertTrue(
-                api(
-                    "settings",
-                    settings | {"receive_directory": str(self.root / "next folder")},
-                    "PUT",
-                )[1]["server_restart_required"]
-            )
-
-            security = profile / "security"
-            context = ssl.create_default_context(cafile=str(security / "ca.pem"))
-            context.load_cert_chain(security / "device.pem", security / "device.key")
-            with (
-                socket.create_connection(("127.0.0.1", 7878), timeout=5) as raw,
-                context.wrap_socket(raw, server_hostname="onyx.invalid") as peer,
-            ):
-                peer.sendall(b"ONB4" + struct.pack(">H", 1))
-                self.assertEqual(peer.recv(1), b"\x01")
-                self.assertEqual(api("server/restart", method="POST")[0], 409)
-                self.assertEqual(listening()["id"], original["id"])
-                self.assertTrue(api("settings")[1]["server_restart_required"])
-
-            def restart():
-                code, result = api("server/restart", method="POST")
-                return result if code == 202 else None
-
-            replacement = wait_for(restart)
-            self.assertNotEqual(replacement["job_id"], original["id"])
-            self.assertEqual(wait_for(listening)["id"], replacement["job_id"])
-            self.assertFalse(api("settings")[1]["server_restart_required"])
-            self.assertEqual(api("server/restart", method="POST")[0], 409)

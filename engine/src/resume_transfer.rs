@@ -341,7 +341,8 @@ pub fn receive_file(
             peer_id,
             &header.filename,
             header.filesize,
-            saved.as_ref().map(|metadata| metadata.location.as_path()),
+            saved.as_ref().map_or(directory, |metadata| metadata.location.as_path()),
+            saved.is_some(),
         )?;
         approved = true;
         session.check()?;

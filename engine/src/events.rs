@@ -142,8 +142,8 @@ pub enum Event<'a> {
         peer_id: &'a str,
         filename: &'a str,
         total_bytes: u64,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        resume_directory: Option<&'a std::path::Path>,
+        receive_directory: &'a std::path::Path,
+        resuming: bool,
     },
 
     RequestClosed {

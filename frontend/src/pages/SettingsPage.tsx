@@ -7,13 +7,19 @@ import { useTheme } from "../context/ThemeProvider";
 import { useBackend } from "../context/BackendProvider";
 import { backendApi, describeError } from "../services/backend";
 import type { Theme } from "../context/ThemeProvider";
-import type { Settings, SettingsResult } from "../types/backend";
+import { backendStatusLabels, receiverStatusLabels } from "../types/backend";
+import type { NotificationPermission, Settings } from "../types/backend";
 
 const themes: ReadonlyArray<{ id: Theme; label: string }> = [
   { id: "onyx", label: "ONYX" },
   { id: "dark", label: "Dark" },
   { id: "light", label: "Light" },
 ];
+
+const permissionNotes: Record<Exclude<NotificationPermission, "allowed">, string> = {
+  blocked: "Notifications for ONYX Transfer are turned off in your system settings.",
+  unavailable: "Notifications are not available on this system.",
+};
 
 type Draft = Omit<Settings, "max_outgoing_sessions"> & { max_outgoing_sessions: string };
 
@@ -25,27 +31,28 @@ function settingsKey(settings: Settings | undefined): string {
   return settings ? JSON.stringify([
     settings.device_name, settings.receive_directory, settings.max_outgoing_sessions,
     settings.automatic_discovery, settings.incoming_pairing, settings.incoming_transfers,
+    settings.notifications,
   ]) : "";
 }
 
 export function SettingsPage() {
   const { theme, setTheme } = useTheme();
-  const { view, busy, restartReceiver } = useBackend();
+  const { view } = useBackend();
   const snapshot = view.snapshot;
   const snapshotKey = settingsKey(snapshot?.settings);
   const [draft, setDraft] = useState<Draft | null>(null);
-  const [saved, setSaved] = useState<{ connection: number; before: string; result: SettingsResult } | null>(null);
+  const [saved, setSaved] = useState<{ connection: number; before: string; settings: Settings } | null>(null);
   const [notice, setNotice] = useState<{ kind: "success" | "error"; text: string } | null>(null);
+  const [permission, setPermission] = useState<NotificationPermission | null>(null);
   const operation = useRef(false);
-  const [pending, setPending] = useState<"choose" | "save" | "restart" | null>(null);
+  const [pending, setPending] = useState<"choose" | "save" | null>(null);
 
   // The PUT response can reach React before the matching WebSocket settings.
   const acknowledged = saved?.connection === view.connection
     && saved.before === snapshotKey
-    && settingsKey(saved.result.settings) !== snapshotKey ? saved.result : null;
-  const settings = acknowledged?.settings ?? snapshot?.settings;
-  const needsRestart = acknowledged?.server_restart_required ?? snapshot?.server_restart_required;
-  const receiver = snapshot?.jobs.find((job) => job.kind === "server" && job.status === "running" && job.ready);
+    && settingsKey(saved.settings) !== snapshotKey ? saved.settings : null;
+  const settings = acknowledged ?? snapshot?.settings;
+  const receiver = view.status === "connected" ? snapshot?.receiver : undefined;
   const baseline = settings && toDraft(settings);
   const values = draft ?? baseline;
   const dirty = values && baseline && (
@@ -54,13 +61,31 @@ export function SettingsPage() {
     values.max_outgoing_sessions !== baseline.max_outgoing_sessions ||
     values.automatic_discovery !== baseline.automatic_discovery ||
     values.incoming_pairing !== baseline.incoming_pairing ||
-    values.incoming_transfers !== baseline.incoming_transfers
+    values.incoming_transfers !== baseline.incoming_transfers ||
+    values.notifications !== baseline.notifications
   );
   const online = view.status === "connected" && !!settings;
 
   useEffect(() => {
     if (saved && !acknowledged) setSaved(null);
   }, [saved, acknowledged]);
+
+  // The permission can change in the system settings while this page is open.
+  useEffect(() => {
+    let current = true;
+    function check() {
+      backendApi.notificationPermission().then(
+        (value) => { if (current) setPermission(value); },
+        () => undefined,
+      );
+    }
+    check();
+    window.addEventListener("focus", check);
+    return () => {
+      current = false;
+      window.removeEventListener("focus", check);
+    };
+  }, []);
 
   function edit(changes: Partial<Draft>) {
     if (!values) return;
@@ -110,16 +135,14 @@ export function SettingsPage() {
         throw new Error("Maximum outgoing sessions must be a whole number from 1 to 16.");
       }
       const result = await backendApi.updateSettings({ ...values, max_outgoing_sessions: sessions });
-      setSaved({ connection: view.connection, before: snapshotKey, result });
+      const moved = result.settings.receive_directory !== baseline?.receive_directory
+        && snapshot?.sessions.some((session) => session.direction === "receive");
+      setSaved({ connection: view.connection, before: snapshotKey, settings: result.settings });
       setDraft(null);
-      setNotice({ kind: "success", text: "Settings saved." });
-    });
-  }
-
-  function applyReceiverSettings() {
-    void run("restart", async () => {
-      await restartReceiver();
-      setNotice({ kind: "success", text: "Receiver restart requested." });
+      setNotice({
+        kind: "success",
+        text: moved ? "Settings saved. Transfers in progress keep their original folder." : "Settings saved.",
+      });
     });
   }
 
@@ -147,6 +170,16 @@ export function SettingsPage() {
               checked={values?.incoming_pairing ?? false} disabled={!online || pending !== null}
               onChange={(event) => edit({ incoming_pairing: event.currentTarget.checked })} />
           </div>
+          <div className="settings-row">
+            <label htmlFor="notifications">Notify me about incoming requests</label>
+            <input id="notifications" className="settings-checkbox" type="checkbox" aria-describedby="notifications-note"
+              checked={values?.notifications ?? false} disabled={!online || pending !== null}
+              onChange={(event) => edit({ notifications: event.currentTarget.checked })} />
+          </div>
+          <p className="field-note" id="notifications-note">
+            {values?.notifications && permission && permission !== "allowed" ? permissionNotes[permission]
+              : "Shown while the window is minimized or in the background. You still answer every request in the app."}
+          </p>
           {snapshot?.pairing.listener_error && <p className="error-text" role="status">{snapshot.pairing.listener_error}</p>}
         </section>
         <section className="page-section separated" aria-labelledby="transfer-settings-heading">
@@ -172,13 +205,6 @@ export function SettingsPage() {
               value={values?.max_outgoing_sessions ?? ""} placeholder="Unavailable offline" disabled={!online || pending !== null}
               onChange={(event) => edit({ max_outgoing_sessions: event.currentTarget.value })} />
           </div>
-          {needsRestart && (
-            <div className="settings-restart">
-              <p className="field-note">Restart the receiver to apply the saved device name or receive directory. Active connections must finish first.</p>
-              <button className="button" type="button" disabled={!online || !receiver || pending !== null || busy !== null}
-                onClick={applyReceiverSettings}>{pending === "restart" ? "Restarting\u2026" : "Restart receiver"}</button>
-            </div>
-          )}
           <div className="settings-actions">
             {notice && <span className={notice.kind === "error" ? "error-text" : "field-note"}
               role={notice.kind === "error" ? "alert" : "status"}>{notice.text}</span>}
@@ -222,6 +248,11 @@ export function SettingsPage() {
       <section className="page-section separated" aria-labelledby="about-heading">
         <div className="section-heading"><h2 id="about-heading">About</h2></div>
         <div className="settings-about"><strong>{productName}</strong><span>Version {version}</span></div>
+        <dl className="about-status">
+          <dt>Local backend</dt><dd>{backendStatusLabels[view.status]}</dd>
+          <dt>File receiver</dt><dd>{receiver ? receiverStatusLabels[receiver.status] : "Unavailable"}
+            {receiver?.error && <span className="error-text">{receiver.error}</span>}</dd>
+        </dl>
       </section>
     </>
   );

@@ -54,6 +54,8 @@ class Receiver:
     def listening(self):
         self.ready_at = asyncio.get_running_loop().time()
         self.error = None
+        # The settings can have changed since the process started.
+        self.wake()
 
     def failed(self, error):
         now = asyncio.get_running_loop().time()
@@ -131,4 +133,10 @@ class Receiver:
                     manager.processes[job["id"]].kill()
                 except ProcessLookupError:
                     pass
+            elif job["effective_settings"] != manager.receiver_settings():
+                try:
+                    await manager.configure_receiver(job)
+                except OSError:
+                    logger.warning("Unable to update the file receiver", exc_info=True)
+                    return 5
             return None

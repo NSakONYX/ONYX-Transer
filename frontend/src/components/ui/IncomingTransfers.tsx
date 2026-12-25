@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { PropsWithChildren } from "react";
 import { X } from "lucide-react";
 import { useBackend } from "../../context/BackendProvider";
+import { requestElementId } from "../../hooks/useNotificationFocus";
 import { backendApi, describeError } from "../../services/backend";
 import { formatBytes } from "../../services/format";
 import type { IncomingRequest, RequestResult } from "../../types/backend";
@@ -97,7 +98,7 @@ export function IncomingTransfers() {
             const unavailable = view.status !== "connected" || session?.cancel_requested
               || decision?.state === "sending" || decision?.state === "closed";
             return (
-              <li className="live-row" key={request.id}>
+              <li className="live-row" key={request.id} id={requestElementId(request.id)} tabIndex={-1}>
                 <div className="file-details">
                   <strong title={request.filename}>{request.filename}</strong>
                   {request.resuming && <span>Resume requested</span>}

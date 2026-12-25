@@ -93,7 +93,7 @@ class EngineManager:
         }
 
         if kind == "server":
-            self.jobs[job_id]["effective_settings"] = deepcopy(self.settings)
+            self.jobs[job_id]["effective_settings"] = self.receiver_settings()
         elif kind == "send":
             self.jobs[job_id].update(
                 address=arguments[1],
@@ -310,9 +310,8 @@ class EngineManager:
                     "filename": event["filename"],
                     "total_bytes": event["total_bytes"],
                     "status": "pending",
-                    "resuming": "resume_directory" in event,
-                    "receive_directory": event.get("resume_directory")
-                    or job["effective_settings"]["receive_directory"],
+                    "resuming": event["resuming"],
+                    "receive_directory": event["receive_directory"],
                 }
 
             case "request_closed":
@@ -425,12 +424,11 @@ class EngineManager:
                 self.settings = merged
                 if receiver_changed:
                     self.receiver.reset()
+                else:
+                    self.receiver.wake()
                 await self.pairing.configure()
                 self.notify()
-                return {
-                    "settings": deepcopy(self.settings),
-                    "server_restart_required": self.server_restart_required(),
-                }
+                return {"settings": deepcopy(self.settings)}
 
             return await self._finish_operation(commit())
 
@@ -453,17 +451,15 @@ class EngineManager:
             None,
         )
 
-    def server_restart_required(self):
-        job = self.server_job()
-        # A stopping receiver is replaced by one that reads the new settings.
-        return (
-            job is not None
-            and not job["stop_requested"]
-            and any(
-                job["effective_settings"][key] != self.settings[key]
-                for key in ("device_name", "receive_directory")
-            )
-        )
+    def receiver_settings(self):
+        return {key: self.settings[key] for key in ("device_name", "receive_directory")}
+
+    async def configure_receiver(self, job):
+        settings = self.receiver_settings()
+        async with asyncio.timeout(5):
+            await self.bridge.configure(self.processes[job["id"]], **settings)
+        # Sessions that have already started keep their own directory.
+        job["effective_settings"] = settings
 
     async def start_receiver(self):
         self.receiver.starting()
@@ -489,11 +485,10 @@ class EngineManager:
                 raise RuntimeError("Engine manager is shutting down")
             if not self.settings["incoming_transfers"]:
                 raise RuntimeError("Incoming transfers are turned off.")
-            if self.server_job() is not None and not self.server_restart_required():
-                raise RuntimeError("The receiver has no pending settings to apply.")
+            if self.server_job() is not None:
+                raise RuntimeError("The receiver is already running.")
 
             async def restart():
-                await self._stop_server()
                 self.receiver.reset()
                 return await self.start_receiver()
 
@@ -645,7 +640,7 @@ class EngineManager:
                         raise OSError("Server exited before answering the stop request")
                     if not response.result():
                         raise RuntimeError(
-                            "Wait for active incoming connections and transfers to finish."
+                            "Wait for active incoming transfers to finish."
                         )
 
                     await asyncio.shield(watcher)
@@ -714,7 +709,6 @@ class EngineManager:
             ],
             "resume_error": self.resume_error,
             "settings": deepcopy(self.settings),
-            "server_restart_required": (self.server_restart_required()),
             "pending_requests": deepcopy(list(self.pending_requests.values())),
             "request_results": deepcopy(list(self.request_results)),
         }

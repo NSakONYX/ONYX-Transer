@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Link2, ShieldCheck, X } from "lucide-react";
 import { useBackend } from "../../context/BackendProvider";
+import { requestElementId } from "../../hooks/useNotificationFocus";
 import { backendApi, describeError } from "../../services/backend";
 import type { PairingAction, PairingOutcome, PairingSession } from "../../types/backend";
 
@@ -74,7 +75,7 @@ function PairingCard({ session, now }: { session: PairingSession; now: number })
   }
 
   return (
-    <article className="pairing-card" aria-labelledby={`pairing-title-${id}`}>
+    <article className="pairing-card" id={requestElementId(id)} tabIndex={-1} aria-labelledby={`pairing-title-${id}`}>
       <div className="pairing-heading">
         <Link2 size={17} aria-hidden="true" />
         <h2 id={`pairing-title-${id}`}>{title}</h2>

@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use if_addrs::{IfAddr, get_if_addrs};
 
+use crate::configuration;
 use crate::events::{Event, emit};
 
 pub const DISCOVERY_PORT: u16 = 7879;
@@ -47,12 +48,8 @@ impl DiscoveredDevice {
 }
 
 fn get_device_name() -> String {
-    let name = env::var("ONYX_DEVICE_NAME")
-        .or_else(|_| env::var("COMPUTERNAME"))
-        .or_else(|_| env::var("HOSTNAME"))
-        .unwrap_or_else(|_| String::from("ONYX-Device"));
-
-    let name: String = name
+    let name: String = configuration::current()
+        .device_name
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
         .take(64)
@@ -71,14 +68,7 @@ pub fn start_discovery_responder(
 ) -> io::Result<JoinHandle<()>> {
     let socket = UdpSocket::bind(("0.0.0.0", DISCOVERY_PORT))?;
 
-    let device_name = get_device_name();
-
     let peer_id = local_identity()?;
-
-    let response = format!(
-        "{}|{}|{}|{}",
-        RESPONSE_PREFIX, device_name, tcp_port, peer_id,
-    );
 
     thread::Builder::new()
         .name(String::from("onyx-discovery"))
@@ -93,6 +83,11 @@ pub fn start_discovery_responder(
                         {
                             continue;
                         }
+                        // The device name can change while the receiver runs.
+                        let response = format!(
+                            "{RESPONSE_PREFIX}|{}|{tcp_port}|{peer_id}",
+                            get_device_name(),
+                        );
                         if let Err(error) = socket.send_to(response.as_bytes(), address) {
                             eprintln!("Discovery response error: {}", error);
                         }

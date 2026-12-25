@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
+use crate::configuration::{self, Configuration};
 use crate::events::{Event, emit};
 use crate::session::{self, Session};
 use crate::tls::ServerTls;
@@ -46,6 +47,7 @@ pub struct StopRequest {
 enum ControlCommand {
     Stop(StopRequest),
     CancelSession { session_id: u64 },
+    Configure(Configuration),
 }
 
 #[derive(Deserialize)]
@@ -68,6 +70,9 @@ pub fn start_reader(stop_sender: Sender<StopRequest>, managed: bool) -> io::Resu
                     }
                     Ok(Command::Control(ControlCommand::CancelSession { session_id })) => {
                         session::cancel(session_id);
+                    }
+                    Ok(Command::Control(ControlCommand::Configure(settings))) => {
+                        configuration::replace(settings);
                     }
                     Ok(Command::Approval(command)) => {
                         let Ok(requests) = pending().lock() else {
@@ -95,7 +100,8 @@ pub fn request(
     peer_id: &str,
     filename: &str,
     filesize: u64,
-    resume_directory: Option<&Path>,
+    receive_directory: &Path,
+    resuming: bool,
 ) -> io::Result<()> {
     session.check()?;
     let request_id = NEXT_REQUEST_ID.fetch_add(
@@ -116,7 +122,8 @@ pub fn request(
         peer_id,
         filename,
         total_bytes: filesize,
-        resume_directory,
+        receive_directory,
+        resuming,
     });
 
     let read_timeout = stream.sock.replace_read_timeout(Duration::from_millis(100));

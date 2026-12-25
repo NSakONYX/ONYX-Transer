@@ -1,15 +1,16 @@
 use std::io;
-use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::net::{IpAddr, TcpListener};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
     mpsc::Receiver,
 };
-use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
+use crate::admission::{AUTHENTICATION_DEADLINE, Admission, MAX_TRANSFERS, Ticket};
 use crate::approval::StopRequest;
+use crate::configuration;
 use crate::discovery::{DISCOVERY_PORT, start_discovery_responder};
 use crate::events::{Direction, Event, emit};
 
@@ -26,26 +27,32 @@ use crate::resume_transfer::{self, NEGOTIATION_TIMEOUT};
 use crate::tls::ReceiverSecurity;
 use crate::transfer::receive_file;
 
-const MAX_CONNECTIONS: usize = 4;
 pub const TCP_PORT: u16 = 7878;
+const IO_TIMEOUT: Duration = Duration::from_secs(30);
+const POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+fn bind_error(error: io::Error) -> io::Error {
+    let reason = match error.kind() {
+        io::ErrorKind::AddrInUse => {
+            "Another application is using this port. Close it, then try again.".to_owned()
+        }
+        // Windows reports a reserved or exclusively held port this way.
+        io::ErrorKind::PermissionDenied => {
+            "The system or another application has reserved this port.".to_owned()
+        }
+        _ => error.to_string(),
+    };
+    io::Error::new(
+        error.kind(),
+        format!("Could not listen for incoming transfers on TCP {TCP_PORT}. {reason}"),
+    )
+}
 
 pub fn start_server(stop_requests: Receiver<StopRequest>) -> io::Result<()> {
     let security = Arc::new(ReceiverSecurity::new()?);
 
-    let listener = TcpListener::bind(
-        ("0.0.0.0", TCP_PORT),
-    )
-    .map_err(|error| {
-        let reason = if error.kind() == io::ErrorKind::AddrInUse {
-            String::from("Another application is using the port.")
-        } else {
-            error.to_string()
-        };
-        io::Error::new(
-            error.kind(),
-            format!("Could not listen for incoming transfers on TCP {TCP_PORT}. {reason}"),
-        )
-    })?;
+    // The standard library caps the system's queue of unaccepted connections.
+    let listener = TcpListener::bind(("0.0.0.0", TCP_PORT)).map_err(bind_error)?;
 
     listener.set_nonblocking(true)?;
     let mut listener = Some(listener);
@@ -55,26 +62,27 @@ pub fn start_server(stop_requests: Receiver<StopRequest>) -> io::Result<()> {
         eprintln!("Legacy discovery unavailable: {error}");
     }
 
-    let mut workers: Vec<JoinHandle<()>> = Vec::new();
+    let admission = Arc::new(Admission::default());
+    // At most one accepted connection waits for a place. Others stay in the
+    // system's queue.
+    let mut next = None;
 
     emit(Event::ServerStarted {
         tcp_port: TCP_PORT,
         discovery_port: DISCOVERY_PORT,
-        max_connections: MAX_CONNECTIONS,
+        max_connections: MAX_TRANSFERS,
     });
 
     eprintln!("Secure TLS server started on port {}.", TCP_PORT);
 
     loop {
-        cleanup_workers(&mut workers);
-
         if let Ok(request) = stop_requests.try_recv() {
-            // Only this loop accepts connections, so no worker can start after
-            // an accepted stop request.
-            let idle = workers.is_empty();
+            // An accepted stop also rules out handshakes that are under way.
+            let idle = admission.close(request.drain);
             if request.drain {
                 accepting.store(false, Ordering::Relaxed);
                 listener = None;
+                next = None;
             }
             emit(Event::ServerStopResult {
                 request_id: &request.request_id,
@@ -86,106 +94,90 @@ pub fn start_server(stop_requests: Receiver<StopRequest>) -> io::Result<()> {
         }
 
         let Some(listener) = &listener else {
-            if workers.is_empty() {
+            if admission.idle() {
                 return Ok(());
             }
-            thread::sleep(Duration::from_millis(20));
+            thread::sleep(POLL_INTERVAL);
             continue;
         };
 
-        match listener.accept() {
-            Ok((socket, address)) => {
-                if workers.len() >= MAX_CONNECTIONS {
-                    eprintln!(
-                        "Connection rejected: server busy"
-                    );
-
-                    continue;
-                }
-
-                let security = Arc::clone(&security);
-
-                let worker = thread::Builder::new()
-                    .name(format!("recv-{}", address))
-                    .spawn(move || {
-                        if let Err(error) =
-                            handle_client(socket, &security)
-                        {
-                            emit(Event::Error {
-                                context: "receive_session",
-                                message: &error.to_string(),
-                            });
-
-                            eprintln!(
-                                "[{}] Client error: {}",
-                                address,
-                                error
-                            );
-                        }
-
-                        eprintln!(
-                            "[{}] Device disconnected.",
-                            address
-                        );
-                    });
-
-                match worker {
-                    Ok(handle) => {
-                        workers.push(handle);
+        if next.is_none() {
+            match accept(listener, &admission) {
+                Ok(connection) => next = connection,
+                Err(error) => {
+                    if error.kind() != io::ErrorKind::WouldBlock {
+                        eprintln!("Connection error: {}", error);
                     }
-
-                    Err(error) => {
-                        eprintln!(
-                            "Worker creation failed: {}",
-                            error
-                        );
-                    }
+                    thread::sleep(POLL_INTERVAL);
                 }
             }
-
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => {
-                if error.kind() != io::ErrorKind::WouldBlock {
-                    eprintln!("Connection error: {}", error);
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
+        }
+        let Some((socket, source)) = next.take() else {
+            continue;
+        };
+        if !admission.has_room(source) {
+            // An evicted connection leaves within moments.
+            next = Some((socket, source));
+            thread::sleep(Duration::from_millis(2));
+            continue;
+        }
+        if let Err(error) = start_worker(socket, source, &admission, &security) {
+            eprintln!("Worker creation failed: {}", error);
         }
     }
 }
 
-fn cleanup_workers(workers: &mut Vec<JoinHandle<()>>) {
-    let mut index = 0;
-
-    while index < workers.len() {
-        if workers[index].is_finished() {
-            let worker = workers.swap_remove(index);
-
-            if worker.join().is_err() {
-                eprintln!("Worker terminated unexpectedly.");
-            }
-        } else {
-            index += 1;
-        }
+fn accept(
+    listener: &TcpListener,
+    admission: &Admission,
+) -> io::Result<Option<(Transport, IpAddr)>> {
+    let (socket, address) = listener.accept()?;
+    let source = address.ip();
+    if admission.refuses(source) {
+        return Ok(None);
     }
+    let mut socket = Transport::new(socket, IO_TIMEOUT, IO_TIMEOUT)?;
+    socket.set_deadline(Some(Instant::now() + AUTHENTICATION_DEADLINE));
+    Ok(Some((socket, source)))
+}
+
+fn start_worker(
+    socket: Transport,
+    source: IpAddr,
+    admission: &Arc<Admission>,
+    security: &Arc<ReceiverSecurity>,
+) -> io::Result<()> {
+    let mut ticket = admission.admit(source, socket.interrupt()?);
+    let security = Arc::clone(security);
+    thread::Builder::new()
+        .name(format!("recv-{source}"))
+        .spawn(move || {
+            if let Err(error) = handle_client(socket, &security, &mut ticket) {
+                // Anyone on the network can cause errors before authentication.
+                // They must not reach the backend as events.
+                if ticket.is_authenticated() {
+                    emit(Event::Error {
+                        context: "receive_session",
+                        message: &error.to_string(),
+                    });
+                }
+                eprintln!("[{source}] Client error: {error}");
+            }
+            eprintln!("[{source}] Device disconnected.");
+        })
+        .map(drop)
 }
 
 fn handle_client(
-    socket: TcpStream,
+    socket: Transport,
     security: &ReceiverSecurity,
+    ticket: &mut Ticket,
 ) -> io::Result<()> {
-    let timeout = Duration::from_secs(30);
-    let socket = Transport::new(socket, timeout, timeout)?;
     let (mut stream, peer_id) =
         security.accept(socket)?;
+    ticket.authenticated()?;
 
     eprintln!("Authenticated peer: {}", peer_id);
-
-    let receive_directory = std::env::var_os(
-        "ONYX_RECEIVE_DIRECTORY",
-    )
-    .map(PathBuf::from)
-    .unwrap_or_else(|| PathBuf::from("received"));
 
     let (version, file_count) = match receive_session_header(
         &mut stream,
@@ -206,6 +198,11 @@ fn handle_client(
         }
     };
 
+    security.require_trusted(&peer_id)?;
+    stream.sock.set_deadline(None);
+
+    // A session keeps its directory when the setting changes later.
+    let receive_directory = configuration::current().receive_directory;
     let peer = stream.sock.peer_addr()?.to_string();
     let session = Session::register(&mut stream.sock)?;
     session.execute(Direction::Receive, file_count, &peer, move |session| {

@@ -39,7 +39,6 @@ pub struct Snapshot {
     pub resume_entries: Vec<ResumeEntry>,
     pub resume_error: Option<String>,
     pub settings: Settings,
-    pub server_restart_required: bool,
     pub pending_requests: Vec<IncomingRequest>,
     #[serde(default)]
     pub request_results: Vec<RequestResult>,
@@ -87,6 +86,8 @@ pub struct Settings {
     pub incoming_pairing: bool,
     #[serde(default = "enabled")]
     pub incoming_transfers: bool,
+    #[serde(default = "enabled")]
+    pub notifications: bool,
 }
 
 fn enabled() -> bool {
@@ -318,7 +319,6 @@ pub enum HistoryOrder {
 #[derive(Deserialize, Serialize)]
 pub struct SettingsResult {
     pub settings: Settings,
-    pub server_restart_required: bool,
 }
 
 #[derive(Deserialize)]

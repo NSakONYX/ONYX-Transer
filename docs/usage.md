@@ -15,6 +15,8 @@ The pairing panel appears on every tab. **Allow incoming LAN pairing requests** 
 
 The app receives files from paired devices while it is open. **Transfer** and **Devices** show the current status under **Incoming transfers**. Unpaired devices are refused before a request appears, and nothing is saved without your approval. A request expires after 60 seconds.
 
+While the window is minimized or in the background, a system notification announces each transfer or pairing request. It does not name the file or the device. Click it to open the request, then answer it in the app. Turn off **Notify me about incoming requests** in **Settings** to stop these notifications. A note under the setting tells you if your system blocks them.
+
 Turn off **Allow incoming transfers** in **Settings** to stop receiving. New connections are refused at once and transfers in progress can finish. The setting is saved in the profile.
 
 If the receiver stops unexpectedly, the app restarts it up to three times. If it still cannot run, for example because another application uses TCP 7878, a notice on every tab shows the reason with a **Try again** button.
@@ -39,4 +41,4 @@ Turn off **Automatic LAN discovery** in **Settings** to stop background discover
 
 An open History page refreshes after a terminal record is committed or the WebSocket reconnects. It keeps the selected filters and page number and returns to the last available page if the result count shrinks. New matching records can move individual rows between pages as the result set changes.
 
-Use **Settings** to edit the device name, receive directory and maximum concurrent outgoing sessions (1–16). **Browse** opens the system directory picker on Windows and Linux. You can also enter an absolute path. On save, the backend creates missing directories and checks that it can create a temporary file there. **Cancel** discards the draft. Changes to the device name or receive directory apply to a running receiver after **Restart receiver**. A receiver with an active connection refuses to stop. The outgoing session limit applies to subsequent sends. The ONYX, Dark and Light themes take effect immediately and persist locally in the desktop interface. About shows the version from the Tauri configuration.
+Use **Settings** to edit the device name, receive directory and maximum concurrent outgoing sessions (1–16). **Browse** opens the system directory picker on Windows and Linux. You can also enter an absolute path. On save, the backend creates missing directories and checks that it can create a temporary file there. **Cancel** discards the draft. Changes to the device name or receive directory apply at once. Transfers in progress keep their original folder. The outgoing session limit applies to subsequent sends. The ONYX, Dark and Light themes take effect immediately and persist locally in the desktop interface. About shows the version from the Tauri configuration.

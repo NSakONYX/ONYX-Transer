@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { connectionNotice } from "./src/services/connection.ts";
 import { formatBytes, formatEta, formatProgress, formatSpeed, progressValue } from "./src/services/format.ts";
 import { authenticatedPeers, findDestination, groupDiscovered, mergeFiles, removeFile, sendBlocker, transferStatus } from "./src/services/transfers.ts";
 
@@ -94,4 +95,16 @@ test("only live authenticated transfer activity confirms a peer", () => {
     ],
   })], ["incoming-request", "outgoing", "incoming-file"]);
   assert.equal(authenticatedPeers({ jobs, pending_requests: [], transfers: [] }).size, 0);
+});
+
+test("the connection status is hidden while connected and offers a restart after a failure", () => {
+  assert.equal(connectionNotice({ status: "connected", message: null }), null);
+  for (const status of ["starting", "reconnecting", "disconnected"]) {
+    const notice = connectionNotice({ status, message: null });
+    assert.ok(notice.text);
+    assert.equal(notice.failed, false);
+  }
+  const reason = "The local backend exited. You can restart it.";
+  assert.deepEqual(connectionNotice({ status: "error", message: reason }), { text: reason, failed: true });
+  assert.ok(connectionNotice({ status: "error", message: null }).text);
 });

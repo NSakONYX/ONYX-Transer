@@ -22,6 +22,7 @@
     "allow-remove-peer",
     "allow-get-history",
     "allow-update-settings",
+    "allow-get-notification-permission",
     "allow-restart-receiver",
     "allow-discover-devices",
     "allow-decide-request",

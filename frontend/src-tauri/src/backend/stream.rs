@@ -143,11 +143,11 @@ mod tests {
                             "status": if name == "first" { "listening" } else { "failed" },
                             "error": if name == "first" { None } else { Some("Port in use") }
                         },
-                        "server_restart_required": false,
                         "settings": {
                             "device_name": name, "receive_directory": "/tmp",
                             "max_outgoing_sessions": 4, "automatic_discovery": true,
-                            "incoming_transfers": name == "first"
+                            "incoming_transfers": name == "first",
+                            "notifications": name == "first"
                         }
                     }
                 });
@@ -181,6 +181,7 @@ mod tests {
                 assert_eq!(snapshot.settings.device_name, "first");
                 assert!(snapshot.settings.automatic_discovery);
                 assert!(snapshot.settings.incoming_transfers);
+                assert!(snapshot.settings.notifications);
                 assert_eq!(snapshot.receiver.status, ReceiverStatus::Listening);
                 assert!(!snapshot.devices[0].receiver_available);
             }
@@ -200,6 +201,7 @@ mod tests {
             Update::Snapshot(snapshot) => {
                 assert_eq!(snapshot.settings.device_name, "second");
                 assert!(!snapshot.settings.incoming_transfers);
+                assert!(!snapshot.settings.notifications);
                 assert_eq!(snapshot.receiver.status, ReceiverStatus::Failed);
                 assert_eq!(snapshot.receiver.error.as_deref(), Some("Port in use"));
                 assert!(snapshot.devices[0].receiver_available);

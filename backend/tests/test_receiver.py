@@ -1,9 +1,12 @@
 import asyncio
+import ctypes
 import hashlib
 import os
 import socket
 import ssl
+import time
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -37,6 +40,20 @@ def port_is_free():
         except OSError:
             return False
         return True
+
+
+def open_handles(pid):
+    if os.name != "nt":
+        return len(os.listdir(f"/proc/{pid}/fd")) if os.path.isdir("/proc") else 0
+    kernel = ctypes.WinDLL("kernel32")
+    kernel.OpenProcess.restype = ctypes.c_void_p
+    process = ctypes.c_void_p(kernel.OpenProcess(0x1000, False, pid))
+    count = ctypes.c_ulong()
+    try:
+        assert kernel.GetProcessHandleCount(process, ctypes.byref(count))
+    finally:
+        kernel.CloseHandle(process)
+    return count.value
 
 
 def client_context(profile, identity):
@@ -202,6 +219,210 @@ class AutomaticReceiverTests(unittest.TestCase):
             self.assertEqual(process.wait(timeout=10), 0)
         self.assertTrue(port_is_free())
 
+    def test_settings_apply_to_the_running_receiver_and_spare_active_sessions(self):
+        first, second = self.root / "first", self.root / "second"
+        body = b"keeps its folder"
+        with desktop(self.profile) as (_, token, events):
+            api = self.connect_api(events, token)
+            initial = api("settings")[1]["settings"]
+
+            def save(**changes):
+                code, result = api("settings", initial | changes, method="PUT")
+                self.assertEqual(code, 200)
+                self.assertEqual(result["settings"], initial | changes)
+
+            def receive(peer, name, expected):
+                send_header(peer, name, len(body))
+                pending = wait_for(lambda: api("requests")[1])[0]
+                self.assertEqual(pending["receive_directory"], str(expected))
+                api(f"requests/{pending['id']}/decision", {"accept": True})
+                self.assertEqual(read_exact(peer, 1), b"\x01")
+                peer.sendall(body + hashlib.sha256(body).digest())
+                self.assertEqual(read_exact(peer, 1), b"\x02")
+                self.assertEqual((expected / name).read_bytes(), body)
+
+            def applied(name, directory):
+                return receiver_job(api)["effective_settings"] == {
+                    "device_name": name,
+                    "receive_directory": str(directory),
+                }
+
+            save(incoming_transfers=True, receive_directory=str(first), device_name="First")
+            # A change can also arrive while the receiver is still starting.
+            save(incoming_transfers=True, receive_directory=str(first), device_name="Early")
+            job = wait_for(lambda: receiver_job(api))
+            wait_for(lambda: applied("Early", first))
+
+            with self.trusted_peer(files=2) as peer:
+                receive(peer, "one.txt", first)
+                save(incoming_transfers=True, receive_directory=str(second), device_name="Second")
+                wait_for(lambda: applied("Second", second))
+                receive(peer, "two.txt", first)
+            with self.trusted_peer() as peer:
+                receive(peer, "three.txt", second)
+            self.assertEqual(receiver_job(api)["id"], job["id"])
+            self.assertEqual(api("server/restart", method="POST")[0], 409)
+
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                probe.settimeout(3)
+                probe.sendto(b"ONX4_DISCOVER", ("127.0.0.1", 7879))
+                self.assertTrue(probe.recv(1024).startswith(b"ONX4_DEVICE|Second|7878|"))
+
+    @contextmanager
+    def trusted_peer(self, files=1):
+        security = DeviceSecurity(self.profile / "security")
+        with (
+            socket.create_connection(ADDRESS, timeout=5) as raw,
+            client_context(self.profile, security).wrap_socket(
+                raw, server_hostname="onyx.invalid"
+            ) as peer,
+        ):
+            peer.sendall(b"ONB4" + files.to_bytes(2, "big"))
+            self.assertEqual(read_exact(peer, 1), b"\x01")
+            yield peer
+
+    def stall(self, source, data=b"\x16\x03\x01"):
+        """Open a connection that never completes its TLS handshake."""
+        try:
+            peer = socket.create_connection(ADDRESS, timeout=5, source_address=(source, 0))
+        except OSError:
+            self.skipTest("This system has only one loopback address")
+        self.addCleanup(peer.close)
+        peer.sendall(data)
+        return peer
+
+    @staticmethod
+    def closed(peer, seconds=0.0):
+        peer.settimeout(seconds)
+        try:
+            return peer.recv(1) == b""
+        except (BlockingIOError, TimeoutError):
+            return False
+        except OSError:
+            return True
+
+    def test_stalled_connections_leave_room_for_trusted_devices_and_lifecycle(self):
+        with desktop(self.profile) as (process, token, events):
+            api = self.connect_api(events, token)
+            _, identity = identity_at(self.root / "other")
+            self.assertEqual(api("peers", pair_request(identity))[0], 200)
+            allow_incoming(api)
+
+            # Four sources fill all sixteen places without finishing a handshake.
+            stalled = [self.stall(f"127.0.0.{2 + index % 4}") for index in range(16)]
+            time.sleep(0.3)
+            self.assertFalse(any(self.closed(peer) for peer in stalled))
+            state = api("state")[1]
+            self.assertEqual(state["sessions"], [])
+            self.assertNotIn("last_error", receiver_job(api))
+
+            # A source over its limit loses its own oldest connection.
+            extra = self.stall("127.0.0.2")
+            self.assertTrue(self.closed(stalled[0], 3))
+            self.assertFalse(self.closed(extra))
+
+            with self.trusted_peer() as peer:
+                send_header(peer, "trusted.txt", 1)
+                pending = wait_for(lambda: api("requests")[1])[0]
+                # Only the authenticated session protects the receiver.
+                self.assertEqual(
+                    api(f"peers/{identity['fingerprint']}", method="DELETE")[0], 409
+                )
+                api(f"requests/{pending['id']}/decision", {"accept": False})
+                self.assertEqual(read_exact(peer, 1), b"\x00")
+            wait_for(lambda: not api("state")[1]["sessions"])
+
+            job = receiver_job(api)
+            survivors = [peer for peer in stalled if not self.closed(peer)]
+            self.assertGreaterEqual(len(survivors), 10)
+            started = time.monotonic()
+            self.assertEqual(
+                api(f"peers/{identity['fingerprint']}", method="DELETE")[0], 200
+            )
+            self.assertLess(time.monotonic() - started, 3)
+            self.assertTrue(all(self.closed(peer, 3) for peer in survivors))
+            wait_for(lambda: (receiver_job(api) or job)["id"] != job["id"])
+
+            for index in range(8):
+                self.stall(f"127.0.0.{2 + index % 4}")
+            started = time.monotonic()
+            self.assertEqual(api("desktop/shutdown", {"force": False})[0], 200)
+            self.assertEqual(process.wait(timeout=10), 0)
+            self.assertLess(time.monotonic() - started, 8)
+        self.assertTrue(port_is_free())
+
+    def test_handshake_deadline_and_failure_limit(self):
+        with desktop(self.profile) as (_, token, events):
+            job = allow_incoming(self.connect_api(events, token))
+
+            # Connections that are dropped to make room release their handles.
+            before = open_handles(job["pid"])
+            for index in range(80):
+                self.stall(f"127.0.1.{1 + index}")
+            wait_for(lambda: open_handles(job["pid"]) < before + 20, 15)
+
+            # An announced 512-byte record that arrives one byte at a time.
+            started = time.monotonic()
+            slow = self.stall("127.0.0.2", b"\x16\x03\x01\x02\x00\x01")
+            while not self.closed(slow, 0.25):
+                self.assertLess(time.monotonic() - started, 14)
+                try:
+                    slow.sendall(b"\x00")
+                except OSError:
+                    break
+            self.assertGreater(time.monotonic() - started, 8)
+
+            for _ in range(30):
+                self.stall("127.0.0.3", b"not TLS").close()
+            time.sleep(0.5)
+            self.assertTrue(self.closed(self.stall("127.0.0.3", b""), 2))
+            self.assertFalse(self.closed(self.stall("127.0.0.4", b""), 0.5))
+            with self.trusted_peer():
+                pass
+
+    def test_peer_revoked_during_its_handshake_is_refused(self):
+        other, identity = identity_at(self.root / "other")
+        with desktop(self.profile) as (_, token, events):
+            api = self.connect_api(events, token)
+            self.assertEqual(api("peers", pair_request(identity))[0], 200)
+            allow_incoming(api)
+            trusted = DeviceSecurity(self.profile / "security")
+
+            def handshake(before_finish):
+                incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+                tls = client_context(self.profile, other).wrap_bio(
+                    incoming, outgoing, server_hostname="onyx.invalid"
+                )
+                with socket.create_connection(ADDRESS, timeout=5) as raw:
+                    while True:
+                        try:
+                            tls.do_handshake()
+                            break
+                        except ssl.SSLWantReadError:
+                            raw.sendall(outgoing.read())
+                            incoming.write(raw.recv(65536))
+                    # The server has not seen the client's certificate yet.
+                    before_finish()
+                    tls.write(b"ONB4\0\x01")
+                    raw.sendall(outgoing.read())
+                    while True:
+                        try:
+                            return tls.read(1)
+                        except ssl.SSLWantReadError:
+                            data = raw.recv(65536)
+                            if not data:
+                                return b""
+                            incoming.write(data)
+
+            self.assertEqual(handshake(lambda: None), b"\x01")
+            wait_for(lambda: not api("state")[1]["sessions"])
+            try:
+                answer = handshake(lambda: trusted.remove_peer(identity["fingerprint"]))
+            except OSError:
+                answer = b""
+            self.assertEqual(answer, b"")
+            self.assertEqual(api("state")[1]["sessions"], [])
+
 
 @unittest.skipUnless(ENGINE_PATH.is_file(), "Build the Rust transfer engine first")
 class ReceiverRecoveryTests(unittest.IsolatedAsyncioTestCase):
@@ -233,12 +454,15 @@ class ReceiverRecoveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_occupied_port_stops_after_bounded_retries_until_restarted(self):
         with socket.socket() as occupied:
+            if os.name != "nt":
+                occupied.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             occupied.bind(("0.0.0.0", ADDRESS[1]))
             occupied.listen()
             self.manager.receiver.start()
             await self.reach("failed")
             self.assertEqual(len(self.attempts()), len(RETRY_DELAYS) + 1)
-            self.assertIn("TCP 7878", self.manager.receiver.snapshot()["error"])
+            error = self.manager.receiver.snapshot()["error"]
+            self.assertRegex(error, "TCP 7878.*Another application is using this port")
             self.assertFalse(self.manager.discovery_configuration()[1])
             await asyncio.sleep(0.5)
             self.assertEqual(len(self.attempts()), len(RETRY_DELAYS) + 1)

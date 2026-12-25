@@ -92,6 +92,17 @@ class EngineBridge:
         )
 
     @staticmethod
+    async def configure(process, device_name, receive_directory):
+        await EngineBridge.send_command(
+            process,
+            {
+                "command": "configure",
+                "device_name": device_name,
+                "receive_directory": receive_directory,
+            },
+        )
+
+    @staticmethod
     async def cancel_session(process, session_id):
         await EngineBridge.send_command(
             process, {"command": "cancel_session", "session_id": session_id}

@@ -150,6 +150,24 @@ impl ReceiverSecurity {
         ServerSecurity::with_trust(roots, allowed_peers)
     }
 
+    /// Check a peer again after its handshake. Its trust can be removed while
+    /// the connection is being established.
+    pub fn require_trusted(&self, peer_id: &str) -> io::Result<()> {
+        match self {
+            Self::Live {
+                directory,
+                local_id,
+                ..
+            } if peer_id != local_id && !directory.join(format!("{peer_id}.json")).is_file() => {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Peer is no longer paired",
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub fn accept(&self, socket: Transport) -> io::Result<(ServerTls, String)> {
         match self {
             Self::Static(security) => security.accept(socket),

@@ -2005,7 +2005,10 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9df9128cbbfef73cda168416ccf7f837b62737d748333bfe9ab71c245d76613e"
 dependencies = [
+ "bitflags",
+ "block2",
  "objc2",
+ "objc2-core-location",
  "objc2-foundation",
 ]
 
@@ -2033,9 +2036,14 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 name = "onyx-transfer-desktop"
 version = "0.1.0"
 dependencies = [
+ "block2",
  "futures-util",
  "getrandom 0.4.4",
+ "gio",
  "libc",
+ "objc2",
+ "objc2-foundation",
+ "objc2-user-notifications",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -2044,6 +2052,7 @@ dependencies = [
  "tauri-plugin-dialog",
  "tokio",
  "tokio-tungstenite",
+ "windows",
 ]
 
 [[package]]

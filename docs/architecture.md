@@ -6,7 +6,7 @@ See the [component diagram](../README.md#architecture) for the application bound
 
 React uses named Tauri IPC commands. Rust supervises the Python child, verifies its stdout readiness announcement with an authenticated REST request, then subscribes to the existing WebSocket stream. The managed backend binds an OS-assigned port on `127.0.0.1`. Rust supplies a fresh token through `ONYX_API_TOKEN` and uses it for the Bearer header and the WebSocket subprotocol handshake. The token stays outside the WebView. The REST client bypasses proxies and rejects redirects.
 
-The WebSocket client reconnects with bounded backoff. React applies versioned snapshots and clears live data during disconnection. The backend badge and receiver indicator represent separate states.
+The WebSocket client reconnects with bounded backoff. React applies versioned snapshots and clears live data during disconnection. A notice above every page reports startup, a lost connection or a failure, and offers **Restart backend** after a failure. A working connection shows no status there. **Settings → About** always shows the state of the backend and of the file receiver.
 
 During normal exit, the backend asks the engine to stop accepting work. If the receiver has a connection or a transfer is in progress, the desktop prompts before interrupting it. Closing the ownership pipe also stops Python if Tauri disappears. The engine already exits when it loses its Python owner's pipe. Tauri waits for cleanup and terminates its own child if the timeout expires.
 
@@ -18,7 +18,21 @@ Development builds can use an absolute `ONYX_BACKEND_EXECUTABLE` for testing the
 
 The backend starts the engine's receiver when it becomes ready and keeps it in the state of the `incoming_transfers` setting. After a failed start or an unexpected exit it retries after 1, 5 and 15 seconds and then stays stopped. A receiver that listened for 60 seconds earns a new set of retries. `POST /api/server/restart` or turning the setting on again starts over. The `receiver` object in the state messages carries a `status` of `starting`, `listening`, `stopping`, `disabled`, `retrying` or `failed` and the last `error`. Discovery announces the receiver as available only while it is listening.
 
-Turning the setting off sends the engine a draining stop. It closes the listener at once and exits after its active connections finish. Adding a trusted peer leaves the receiver running, because it reads the saved peers for each connection. Removing a peer requires an idle receiver, stops it for the change and starts it again. Lifecycle, trust and shutdown operations share the backend lock.
+Turning the setting off sends the engine a draining stop. It closes the listener at once and exits after its active connections finish. Adding a trusted peer leaves the receiver running, because it reads the saved peers for each connection. Removing a peer is refused while a paired device is connected. Otherwise it stops the receiver for the change and starts it again. Connections that have not authenticated never delay a stop. The receiver checks the saved record again after the handshake, so a peer removed in the meantime is refused. Lifecycle, trust and shutdown operations share the backend lock.
+
+The backend sends a changed device name or receive directory to the running receiver as a `configure` command, so no restart is needed. A transfer keeps the directory that was set when its session began. If the command cannot be sent, the backend tries again after five seconds.
+
+### Admission limits
+
+A connection has 10 seconds to complete the mutual TLS handshake and send the session header. Partial traffic does not extend this deadline. Until then it counts against a separate limit of 16 connections, at most 4 from one address, and cannot occupy one of the 4 transfer slots. When the limit is reached, the oldest waiting connection of the address with the most connections is closed in favor of the new one. An address with 30 failed attempts within 60 seconds is refused until that window ends, and a successful authentication clears its count. Further connections wait in the operating system's bounded queue.
+
+An authenticated peer takes a transfer slot. If all 4 are in use, its connection is closed.
+
+## Request notifications
+
+The desktop shows a system notification when a transfer or pairing request arrives while its window is minimized or unfocused. The text is fixed and contains no file or device name. Clicking it opens the window and focuses the request. The notification has no action that answers the request. It is withdrawn when the request is answered or expires, when the window gains focus and when the `notifications` setting is turned off.
+
+Windows uses toast notifications, macOS the UserNotifications framework and Linux the `org.freedesktop.Notifications` service. The settings page shows a note if the system blocks them. Windows needs the Start menu shortcut that the installer creates, and macOS needs the application bundle. A Wayland compositor may highlight the window instead of raising it.
 
 ## LAN discovery
 
@@ -34,7 +48,7 @@ The Python backend runs a dedicated pairing listener on TCP 7881 when incoming p
 
 The authenticated `GET /api/history` endpoint retains the `items`, `total`, `limit` and `offset` response and the 50-record default. It accepts `limit` from 1 to 200, a nonnegative `offset`, `search` up to 128 characters, `direction=send|receive`, `status=active|completed|failed|interrupted` and `order=desc|asc`. SQLite reads the total and the page in one transaction. The index on `(started_at DESC, id DESC)` preserves a deterministic order for equal timestamps in either direction.
 
-`PUT /api/settings` persists the configuration and reports `server_restart_required`. `POST /api/server/restart` applies a pending device name or receive directory once the receiver is idle, and restarts a failed receiver. It returns 202 when the replacement process is accepted. The next state updates report when the receiver is listening.
+`PUT /api/settings` persists the configuration and returns the saved `settings`. The receiver applies them on its own. `POST /api/server/restart` starts a receiver that has stopped or failed. It returns 202 when the new process is accepted and 409 if the receiver is already running. The next state updates report when the receiver is listening.
 
 Live state and the current transfer list retain all active transfers, pending requests and running jobs plus 64 committed terminal transfers and 32 finished jobs. The job limit reserves the most recent finished receiver and discovery entries if present. Terminal database writes retry while the backend is running. During a persistent storage failure, the affected watcher waits for SQLite before consuming further events. Successfully committed terminal records increment `history_revision` in the existing WebSocket state message. SQLite retains the full history across restarts.
 

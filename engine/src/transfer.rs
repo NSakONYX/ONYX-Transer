@@ -58,7 +58,7 @@ pub fn receive_file(
     let path = directory.join(&header.filename);
     let mut approved = false;
     let result = (|| -> io::Result<[u8; 32]> {
-        approval::request(session, stream, peer_id, &header.filename, header.filesize, None)?;
+        approval::request(session, stream, peer_id, &header.filename, header.filesize, directory, false)?;
         approved = true;
         session.check()?;
 

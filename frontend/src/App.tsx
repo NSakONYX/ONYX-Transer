@@ -7,10 +7,12 @@ import { Sidebar } from "./components/layout/Sidebar";
 import type { Destination } from "./types/backend";
 import type { Page } from "./components/layout/Sidebar";
 import { useFileSelection } from "./hooks/useFileSelection";
+import { useNotificationFocus } from "./hooks/useNotificationFocus";
 import { DevicesPage } from "./pages/DevicesPage";
 import { HistoryPage } from "./pages/HistoryPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { TransferPage } from "./pages/TransferPage";
+import { connectionNotice } from "./services/connection";
 
 export function App() {
   const [page, setPage] = useState<Page>("transfer");
@@ -19,6 +21,9 @@ export function App() {
   const selection = useFileSelection(page === "transfer");
   const { view, peers, busy, actionError, clearActionError, act } = useBackend();
 
+  useNotificationFocus();
+
+  const connection = connectionNotice(view);
   const receiver = view.status === "connected" ? view.snapshot?.receiver : undefined;
   const trusted = peers?.data;
   useEffect(() => {
@@ -41,10 +46,10 @@ export function App() {
       <Sidebar page={page} onNavigate={setPage} />
       <main className="workspace" ref={content}>
         <div className="page-content">
-          {view.message && (
-            <div className="connection-notice" role="status">
-              <span>{view.message}</span>
-              {view.status === "error" && (
+          {connection && (
+            <div className="connection-notice" role={connection.failed ? "alert" : "status"}>
+              <span>{connection.text}</span>
+              {connection.failed && (
                 <button className="button" type="button" onClick={() => void act("restart")} disabled={busy !== null}>
                   {busy === "restart" ? "Restarting…" : "Restart backend"}
                 </button>

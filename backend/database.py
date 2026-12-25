@@ -30,6 +30,14 @@ TRANSFER_COLUMNS = (
     "resume_key",
 )
 
+# Boolean settings that are on by default, also in profiles from older versions.
+SWITCHES = (
+    "automatic_discovery",
+    "incoming_pairing",
+    "incoming_transfers",
+    "notifications",
+)
+
 
 class Database:
     def __init__(self, path=DATABASE_PATH):
@@ -86,7 +94,9 @@ class Database:
                     incoming_pairing INTEGER NOT NULL DEFAULT 1
                         CHECK(incoming_pairing IN (0, 1)),
                     incoming_transfers INTEGER NOT NULL DEFAULT 1
-                        CHECK(incoming_transfers IN (0, 1))
+                        CHECK(incoming_transfers IN (0, 1)),
+                    notifications INTEGER NOT NULL DEFAULT 1
+                        CHECK(notifications IN (0, 1))
                 );
             """)
 
@@ -103,21 +113,12 @@ class Database:
             settings_columns = {
                 row["name"] for row in connection.execute("PRAGMA table_info(settings)")
             }
-            if "automatic_discovery" not in settings_columns:
-                connection.execute("""
-                    ALTER TABLE settings ADD COLUMN automatic_discovery
-                    INTEGER NOT NULL DEFAULT 1 CHECK(automatic_discovery IN (0, 1))
-                """)
-            if "incoming_pairing" not in settings_columns:
-                connection.execute("""
-                    ALTER TABLE settings ADD COLUMN incoming_pairing
-                    INTEGER NOT NULL DEFAULT 1 CHECK(incoming_pairing IN (0, 1))
-                """)
-            if "incoming_transfers" not in settings_columns:
-                connection.execute("""
-                    ALTER TABLE settings ADD COLUMN incoming_transfers
-                    INTEGER NOT NULL DEFAULT 1 CHECK(incoming_transfers IN (0, 1))
-                """)
+            for column in SWITCHES:
+                if column not in settings_columns:
+                    connection.execute(f"""
+                        ALTER TABLE settings ADD COLUMN {column}
+                        INTEGER NOT NULL DEFAULT 1 CHECK({column} IN (0, 1))
+                    """)
 
             connection.execute(
                 """
@@ -267,16 +268,13 @@ class Database:
                     max_outgoing_sessions,
                     automatic_discovery,
                     incoming_pairing,
-                    incoming_transfers
+                    incoming_transfers,
+                    notifications
                 FROM settings
                 WHERE id = 1
             """).fetchone()
 
-            return dict(row) | {
-                "automatic_discovery": bool(row["automatic_discovery"]),
-                "incoming_pairing": bool(row["incoming_pairing"]),
-                "incoming_transfers": bool(row["incoming_transfers"]),
-            }
+            return dict(row) | {column: bool(row[column]) for column in SWITCHES}
 
     def update_settings(self, settings):
         with closing(self.connect()) as connection, connection:
@@ -288,7 +286,8 @@ class Database:
                     max_outgoing_sessions = ?,
                     automatic_discovery = ?,
                     incoming_pairing = ?,
-                    incoming_transfers = ?
+                    incoming_transfers = ?,
+                    notifications = ?
                 WHERE id = 1
             """,
                 (
@@ -298,5 +297,6 @@ class Database:
                     settings["automatic_discovery"],
                     settings["incoming_pairing"],
                     settings["incoming_transfers"],
+                    settings["notifications"],
                 ),
             )

@@ -29,7 +29,6 @@ interface BackendContextValue {
   actionError: string | null;
   clearActionError: () => void;
   act: (action: ReceiverAction) => Promise<void>;
-  restartReceiver: () => Promise<void>;
   pair: (id: number, expected: string) => Promise<void>;
   removePeer: (fingerprint: string) => Promise<void>;
 }
@@ -115,8 +114,6 @@ export function BackendProvider({ children }: PropsWithChildren) {
   const act = useCallback((action: ReceiverAction) => run(action, backendApi[action])
     .catch((error: unknown) => setActionError(describeError(error))), [run]);
 
-  const restartReceiver = useCallback(() => run("restartReceiver", backendApi.restartReceiver), [run]);
-
   const changeTrust = useCallback((action: TrustAction, request: () => Promise<unknown>) =>
     run(action, async () => {
       try {
@@ -139,10 +136,9 @@ export function BackendProvider({ children }: PropsWithChildren) {
     actionError,
     clearActionError,
     act,
-    restartReceiver,
     pair,
     removePeer,
-  }), [view, peers, connection, trustRevision, peerRefresh, busy, actionError, clearActionError, act, restartReceiver, pair, removePeer]);
+  }), [view, peers, connection, trustRevision, peerRefresh, busy, actionError, clearActionError, act, pair, removePeer]);
 
   return <BackendContext.Provider value={value}>{children}</BackendContext.Provider>;
 }

@@ -164,10 +164,6 @@ async def restart_server(request: Request):
         return {"job_id": job_id, "status": "accepted"}
     except RuntimeError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
-    except TimeoutError as error:
-        raise HTTPException(
-            status_code=503, detail="Receiver stop request timed out"
-        ) from error
     except OSError as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
 
@@ -276,10 +272,7 @@ async def get_history(
 async def get_settings(request: Request):
     manager = request.app.state.manager
 
-    return {
-        "settings": dict(manager.settings),
-        "server_restart_required": (manager.server_restart_required()),
-    }
+    return {"settings": dict(manager.settings)}
 
 
 def prepare_receive_directory(value):

@@ -21,6 +21,8 @@ use self::{
     stream::Update,
 };
 
+use crate::notifications::Notifications;
+
 pub const STATE_EVENT: &str = "backend-state";
 
 struct ChildTask {
@@ -96,7 +98,8 @@ impl Backend {
             view.snapshot = snapshot;
             view.clone()
         };
-        let _ = app.emit_to("main", STATE_EVENT, view);
+        let _ = app.emit_to("main", STATE_EVENT, &view);
+        app.state::<Notifications>().update(app, &view);
     }
 
     pub async fn start(self: &Arc<Self>, app: AppHandle) -> Result<(), ApiError> {

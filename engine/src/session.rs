@@ -19,9 +19,21 @@ enum State {
     Finished,
 }
 
-struct Control {
+/// Ends the connection of a transport that another thread may be waiting on.
+pub struct Interrupt {
     socket: TcpStream,
     poller: Arc<Poller>,
+}
+
+impl Interrupt {
+    pub fn shut_down(&self) {
+        let _ = self.socket.shutdown(Shutdown::Both);
+        let _ = self.poller.notify();
+    }
+}
+
+struct Control {
+    interrupt: Interrupt,
     state: Mutex<State>,
 }
 
@@ -35,8 +47,7 @@ impl Session {
         let session = Self {
             id: next_id(),
             control: Arc::new(Control {
-                socket: transport.socket.try_clone()?,
-                poller: Arc::clone(&transport.poller),
+                interrupt: transport.interrupt()?,
                 state: Mutex::new(State::Active),
             }),
         };
@@ -122,8 +133,7 @@ pub fn cancel(id: u64) {
         let mut state = control.state.lock().unwrap();
         if *state == State::Active {
             *state = State::Cancelled;
-            let _ = control.socket.shutdown(Shutdown::Both);
-            let _ = control.poller.notify();
+            control.interrupt.shut_down();
         }
     }
 }
@@ -137,6 +147,7 @@ pub struct Transport {
     control: Option<Arc<Control>>,
     read_timeout: Duration,
     write_timeout: Duration,
+    deadline: Option<Instant>,
 }
 
 impl Transport {
@@ -157,7 +168,21 @@ impl Transport {
             control: None,
             read_timeout,
             write_timeout,
+            deadline: None,
         })
+    }
+
+    pub fn interrupt(&self) -> io::Result<Interrupt> {
+        Ok(Interrupt {
+            socket: self.socket.try_clone()?,
+            poller: Arc::clone(&self.poller),
+        })
+    }
+
+    /// Limit all reads and writes together. Unlike the timeouts, traffic does
+    /// not extend this deadline.
+    pub fn set_deadline(&mut self, deadline: Option<Instant>) {
+        self.deadline = deadline;
     }
 
     pub fn peer_addr(&self) -> io::Result<SocketAddr> {
@@ -174,7 +199,15 @@ impl Transport {
         timeout: Duration,
         mut operation: impl FnMut(&TcpStream) -> io::Result<T>,
     ) -> io::Result<T> {
-        let deadline = Instant::now() + timeout;
+        let now = Instant::now();
+        let mut deadline = now + timeout;
+        if let Some(limit) = self.deadline {
+            // Data that is always ready would otherwise never reach the wait.
+            if now >= limit {
+                return Err(io::Error::from(io::ErrorKind::TimedOut));
+            }
+            deadline = deadline.min(limit);
+        }
         loop {
             if let Some(control) = &self.control {
                 check_state(*control.state.lock().unwrap())?;
@@ -197,6 +230,10 @@ impl Transport {
 impl Drop for Transport {
     fn drop(&mut self) {
         let _ = self.poller.delete(&self.socket);
+        // On Windows, deleting a socket that is being polled only cancels the
+        // poll. Its handle leaks unless the poller sees the cancellation.
+        self.events.clear();
+        let _ = self.poller.wait(&mut self.events, Some(Duration::ZERO));
     }
 }
 
@@ -266,6 +303,31 @@ mod tests {
         });
         assert_eq!(&byte, b"x");
         assert_eq!(transport.read(&mut byte).unwrap(), 0);
+    }
+
+    #[test]
+    fn partial_traffic_does_not_extend_the_deadline() {
+        let (mut transport, mut peer) = connected_transport(Duration::from_secs(5));
+        let limit = Duration::from_millis(200);
+        let start = Instant::now();
+        transport.set_deadline(Some(start + limit));
+        let sender = thread::spawn(move || {
+            while start.elapsed() < limit * 3 && peer.write_all(b"x").is_ok() {
+                thread::sleep(Duration::from_millis(10));
+            }
+            peer
+        });
+        let error = (0..)
+            .find_map(|_| transport.read(&mut [0]).err())
+            .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() >= limit);
+        assert!(start.elapsed() < limit * 3);
+        assert!(transport.write(b"x").is_err());
+
+        transport.set_deadline(None);
+        let _peer = sender.join().unwrap();
+        transport.read_exact(&mut [0]).unwrap();
     }
 
     #[test]

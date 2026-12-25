@@ -13,6 +13,7 @@ fn main() {
         "remove_peer",
         "get_history",
         "update_settings",
+        "get_notification_permission",
         "restart_receiver",
         "discover_devices",
         "decide_request",
