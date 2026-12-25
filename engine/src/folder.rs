@@ -15,6 +15,8 @@ use crate::file_limits::{
     MAX_FILE_SIZE, MAX_FILENAME_LENGTH, is_bidi_control, is_reserved_name, validate_filesize,
 };
 
+// The desktop app includes this file by its path as well.
+#[path = "folder/scan.rs"]
 pub mod scan;
 
 pub const MAX_ENTRIES: usize = 100_000;
@@ -43,6 +45,14 @@ pub enum Kind {
 pub struct Entry {
     pub path: String,
     pub kind: Kind,
+}
+
+/// A file of a manifest.
+#[derive(Clone, Copy, Debug)]
+pub struct File<'a> {
+    pub path: &'a str,
+    pub size: u64,
+    pub modified: i64,
 }
 
 /// Every existing value has passed all checks.
@@ -107,12 +117,33 @@ impl Manifest {
         &self.root
     }
 
+    #[cfg(test)]
     pub fn entries(&self) -> &[Entry] {
         &self.entries
     }
 
     pub fn total_bytes(&self) -> u64 {
         self.total_bytes
+    }
+
+    /// The files in the order in which they are sent.
+    pub fn files(&self) -> impl Iterator<Item = File<'_>> {
+        self.entries.iter().filter_map(|entry| match entry.kind {
+            Kind::Directory => None,
+            Kind::File { size, modified } => Some(File {
+                path: &entry.path,
+                size,
+                modified,
+            }),
+        })
+    }
+
+    /// Every directory comes after its parent.
+    pub fn directories(&self) -> impl Iterator<Item = &str> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.kind == Kind::Directory)
+            .map(|entry| entry.path.as_str())
     }
 
     /// Pairs of paths that differ only in letter case. A disk that ignores case
@@ -227,7 +258,8 @@ pub fn check_path(path: &str) -> Result<(), &'static str> {
     path.split('/').try_for_each(check_name)
 }
 
-fn check_root(name: &str) -> Result<(), &'static str> {
+/// Check the name of the folder itself.
+pub fn check_root(name: &str) -> Result<(), &'static str> {
     check_name(name)?;
     if name
         .get(..PRIVATE_PREFIX.len())

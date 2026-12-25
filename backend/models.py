@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class PairRequest(BaseModel):
@@ -34,7 +34,15 @@ class SendRequest(BaseModel):
 
     peer_id: str = Field(pattern=r"^[a-f0-9]{64}$")
 
-    files: list[str] = Field(min_length=1, max_length=256)
+    files: list[str] = Field(default=[], max_length=256)
+
+    folders: list[str] = Field(default=[], max_length=16)
+
+    @model_validator(mode="after")
+    def require_selection(self):
+        if not self.files and not self.folders:
+            raise ValueError("Select a file or a folder")
+        return self
 
 
 class SettingsUpdate(BaseModel):

@@ -12,9 +12,9 @@ mod events;
 mod tls;
 mod approval;
 mod file_limits;
-// The ONB6 session will use this module. Nothing in the engine calls it yet.
-#[allow(dead_code)]
 mod folder;
+mod folder_staging;
+mod folder_transfer;
 mod session;
 mod resume_store;
 mod resume_transfer;
@@ -84,13 +84,21 @@ fn run() -> io::Result<()> {
             )
         }
 
+        "client-folder" if args.len() == 4 => client::send_folder(&args[2], &args[3]),
+
         "resume" if args.len() == 4 => client::resume(&args[2], &args[3]),
 
         "resume-list" => {
             for metadata in &resume_store::Store::open()?.list() {
+                let location = &metadata.location;
+                let exists = if metadata.folder.is_some() {
+                    location.is_dir()
+                } else {
+                    location.is_file()
+                };
                 emit(Event::ResumeEntry {
                     metadata,
-                    source_available: metadata.address.is_some() && metadata.location.is_file(),
+                    source_available: metadata.address.is_some() && exists,
                 });
             }
             Ok(())
@@ -101,8 +109,13 @@ fn run() -> io::Result<()> {
             for key in &args[2..] {
                 let entry = store.wait_for_entry(key)?;
                 let metadata = entry.load()?;
-                entry.remove(&metadata)?;
+                entry.discard(&metadata)?;
             }
+            Ok(())
+        }
+
+        "resume-clean" => {
+            resume_store::Store::open()?.clean();
             Ok(())
         }
 

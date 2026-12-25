@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 
 use crate::configuration::{self, Configuration};
-use crate::events::{Event, emit};
+use crate::events::{Event, FolderOffer, emit};
 use crate::session::{self, Session};
 use crate::tls::ServerTls;
 
@@ -96,15 +96,17 @@ pub fn start_reader(stop_sender: Sender<StopRequest>, managed: bool) -> io::Resu
         .map(drop)
 }
 
-pub fn request(
-    session: &Session,
-    stream: &mut ServerTls,
-    peer_id: &str,
-    filename: &str,
-    filesize: u64,
-    receive_directory: &Path,
-    resuming: bool,
-) -> io::Result<()> {
+/// What the user decides about.
+pub struct Offer<'a> {
+    pub peer_id: &'a str,
+    pub filename: &'a str,
+    pub total_bytes: u64,
+    pub receive_directory: &'a Path,
+    pub resuming: bool,
+    pub folder: Option<FolderOffer<'a>>,
+}
+
+pub fn request(session: &Session, stream: &mut ServerTls, offer: &Offer<'_>) -> io::Result<()> {
     session.check()?;
     let request_id = NEXT_REQUEST_ID.fetch_add(
         1,
@@ -121,11 +123,12 @@ pub fn request(
     emit(Event::IncomingRequest {
         request_id,
         session_id: session.id,
-        peer_id,
-        filename,
-        total_bytes: filesize,
-        receive_directory,
-        resuming,
+        peer_id: offer.peer_id,
+        filename: offer.filename,
+        total_bytes: offer.total_bytes,
+        receive_directory: offer.receive_directory,
+        resuming: offer.resuming,
+        folder: offer.folder,
     });
 
     let read_timeout = stream.sock.replace_read_timeout(DECISION_POLL);

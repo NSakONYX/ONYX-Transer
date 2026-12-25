@@ -13,6 +13,7 @@ use crate::approval::StopRequest;
 use crate::configuration;
 use crate::discovery::{DISCOVERY_PORT, start_discovery_responder};
 use crate::events::{Direction, Event, emit};
+use crate::folder_transfer;
 
 use crate::protocol::{
     TransferStatus,
@@ -24,7 +25,7 @@ use crate::protocol::{
 use crate::session::{Session, Transport};
 use crate::resume_store::Store;
 use crate::resume_transfer::{self, NEGOTIATION_TIMEOUT};
-use crate::tls::ReceiverSecurity;
+use crate::tls::{FOLDER_ALPN, ReceiverSecurity};
 use crate::transfer::receive_file;
 
 pub const TCP_PORT: u16 = 7878;
@@ -179,9 +180,16 @@ fn handle_client(
 
     eprintln!("Authenticated peer: {}", peer_id);
 
-    let (version, file_count) = match receive_session_header(
-        &mut stream,
-    ) {
+    let negotiated = stream.conn.alpn_protocol() == Some(FOLDER_ALPN);
+    let (version, file_count) = match receive_session_header(&mut stream).and_then(|session| {
+        if session.0 == Version::V6 && !negotiated {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Peer did not negotiate folder transfers",
+            ));
+        }
+        Ok(session)
+    }) {
         Ok(count) => count,
 
         Err(error) => {
@@ -207,6 +215,13 @@ fn handle_client(
     let session = Session::register(&mut stream.sock)?;
     session.execute(Direction::Receive, file_count, &peer, move |session| {
         send_status(&mut stream, TransferStatus::Ready)?;
+
+        if version == Version::V6 {
+            stream.sock.replace_read_timeout(NEGOTIATION_TIMEOUT);
+            return folder_transfer::receive_folder(
+                &mut stream, &receive_directory, &peer_id, &Store::open()?, session,
+            );
+        }
 
         if version == Version::V5 {
             let store = Store::open()?;

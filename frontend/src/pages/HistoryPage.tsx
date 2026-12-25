@@ -3,7 +3,7 @@ import { ChevronLeft, ChevronRight, History as HistoryIcon } from "lucide-react"
 import { EmptyState } from "../components/ui/EmptyState";
 import { useBackend } from "../context/BackendProvider";
 import { backendApi, describeError } from "../services/backend";
-import { formatBytes, formatDate } from "../services/format";
+import { formatBytes, formatDate, formatFiles, formatFilesDone } from "../services/format";
 import type { History, HistoryItem, HistoryQuery } from "../types/backend";
 
 const initialQuery: HistoryQuery = {
@@ -43,16 +43,18 @@ function HistoryDetails({ item, close }: { item: HistoryItem; close: () => void 
       <form method="dialog">
         <h2 id="history-details-heading">Transfer details</h2>
         <dl>
-          <dt>File</dt><dd>{item.filename}</dd>
+          <dt>{item.file_count === null ? "File" : "Folder"}</dt><dd>{item.filename}</dd>
           <dt>Device</dt><dd>{item.peer_name ?? item.peer}</dd>
           {item.peer_name && item.peer_name !== item.peer && <><dt>Address</dt><dd>{item.peer}</dd></>}
           <dt>Direction</dt><dd>{directionLabel(item)}</dd>
           <dt>Size</dt><dd>{formatBytes(item.total_bytes)}</dd>
+          {item.file_count !== null && <><dt>Files</dt><dd>{formatFilesDone(item.files_done, item.file_count)}</dd></>}
           <dt>Status</dt><dd>{statuses[item.status]}</dd>
           <dt>Started</dt><dd>{formatDate(item.started_at, true)}</dd>
           {item.finished_at && <><dt>Finished</dt><dd>{formatDate(item.finished_at, true)}</dd></>}
           {elapsed && <><dt>Duration</dt><dd>{elapsed}</dd></>}
           {item.error && <><dt>Error</dt><dd>{item.error}</dd></>}
+          {item.file_count !== null && item.status === "completed" && <><dt>SHA-256</dt><dd>Verified for every file</dd></>}
           {item.sha256 && <><dt>SHA-256</dt><dd><code>{item.sha256}</code></dd></>}
         </dl>
         <div className="button-group"><button className="button" type="submit">Close</button></div>
@@ -188,7 +190,7 @@ export function HistoryPage({ active }: { active: boolean }) {
                 </td>
                 <td>{row.peer_name ?? row.peer}</td>
                 <td>{directionLabel(row)}</td>
-                <td>{formatBytes(row.total_bytes)}</td>
+                <td>{formatBytes(row.total_bytes)}{row.file_count !== null && ` · ${formatFiles(row.file_count)}`}</td>
                 <td>
                   {statuses[row.status]}
                   {row.error && <span className="history-row-error" title={row.error}>{row.error}</span>}

@@ -41,6 +41,8 @@ def row(number, **changes):
         "started_at": "2026-01-01T10:00:00+00:00",
         "finished_at": "2026-01-01T10:00:02+00:00",
         "resume_key": None,
+        "file_count": None,
+        "files_done": None,
     } | changes
 
 

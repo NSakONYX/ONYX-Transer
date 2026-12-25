@@ -144,7 +144,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
     async def transfer(self, sender, receiver_id, name):
         source = self.root / name
         source.write_bytes(bytes(range(251)) * 8192)
-        job = await sender.send_files(ADDRESS, [str(source)], receiver_id)
+        job, = await sender.send_files(ADDRESS, [str(source)], [], receiver_id)
         return source, job
 
     async def approve_transfer(self, filename, fingerprint):

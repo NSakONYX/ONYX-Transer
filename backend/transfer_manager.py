@@ -42,6 +42,9 @@ class TransferManager:
                 "resume_key": info.get("resume_key"),
                 "peer_name": None,
                 "total_bytes": info["total_bytes"],
+                # Only folders have these counts.
+                "file_count": info.get("file_count"),
+                "files_done": 0 if "file_count" in info else None,
                 "transferred_bytes": 0,
                 "percentage": 0.0,
                 "speed_bps": 0.0,
@@ -57,6 +60,9 @@ class TransferManager:
         transfer = self.transfers[transfer_id]
         if transfer["status"] != "active":
             return None
+
+        if event.get("files_done") is not None:
+            transfer["files_done"] = event["files_done"]
 
         match event_type:
             case "transfer_started":
@@ -78,6 +84,9 @@ class TransferManager:
                 transfer["awaiting_receiver"] = False
                 transfer["status"] = "completed"
                 transfer["percentage"] = 100.0
+                transfer["files_done"] = transfer["file_count"]
+                # A received folder can get another name if its own was taken.
+                transfer["filename"] = info["filename"]
 
                 transfer["transferred_bytes"] = transfer["total_bytes"]
 

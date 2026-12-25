@@ -2,10 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { connectionNotice } from "./src/services/connection.ts";
-import { formatBytes, formatEta, formatProgress, formatSpeed, progressValue } from "./src/services/format.ts";
-import { authenticatedPeers, findDestination, groupDiscovered, mergeFiles, removeFile, sendBlocker, transferStatus } from "./src/services/transfers.ts";
+import { formatBytes, formatEta, formatFiles, formatFilesDone, formatProgress, formatSpeed, progressValue } from "./src/services/format.ts";
+import { authenticatedPeers, findDestination, groupDiscovered, mergeFiles, removeFile, sendBlocker, skipsMore, transferStatus } from "./src/services/transfers.ts";
 
-const file = (id, path, bytes = 0) => ({ id, path, name: "Zażółć.txt", bytes, error: null });
+const file = (id, path, bytes = 0) => ({ id, path, name: "Zażółć.txt", bytes, error: null, folder: null });
+const folder = (id, skipped = 0) => ({ ...file(id, id, 10), folder: { files: 3, skipped, skipped_paths: [] } });
 
 test("adds one or multiple files, deduplicates aliases and removes by ID", () => {
   const first = file("first", "C:\\A folder\\Zażółć.txt");
@@ -37,6 +38,24 @@ test("only paired identities with a local address are selectable", () => {
   assert.match(sendBlocker("connected", [{ ...file("first", "/first"), error: "Missing" }], device), /file errors/);
 });
 
+test("folders are sent beside files, each in its own session", () => {
+  const device = { peer_id: "paired", name: "UDP label", address: "192.168.1.1:7878", receiver_available: true };
+  const mixed = mergeFiles([file("first", "/first")], [folder("a"), folder("b")]);
+  assert.equal(mixed.length, 3);
+  assert.equal(sendBlocker("connected", mixed, device, 3), null);
+  assert.equal(sendBlocker("connected", mixed.slice(1), device, 2), null);
+  assert.match(sendBlocker("connected", mixed, device, 2), /the limit is 2/);
+  // The number of files in a folder does not count towards a session of files.
+  assert.equal(sendBlocker("connected", [...Array(256).fill(file("first", "/first")), folder("a")], device, 2), null);
+
+  assert.equal(skipsMore([folder("a", 1)], [folder("a", 1)]), false);
+  assert.equal(skipsMore([folder("a", 1)], [folder("a", 2)]), true);
+  assert.equal(skipsMore(mixed, mixed), false);
+  assert.equal(formatFiles(1), "1 file");
+  assert.equal(formatFiles(12000), "12,000 files");
+  assert.equal(formatFilesDone(1500, 12000), "1,500 / 12,000 files");
+});
+
 test("formats zero, large files and invalid progress measurements", () => {
   assert.equal(formatBytes(0), "0 B");
   assert.equal(formatBytes(5 * 1024 ** 3), "5 GiB");
@@ -55,9 +74,10 @@ test("formats zero, large files and invalid progress measurements", () => {
 });
 
 test("100 percent remains active until the terminal backend event", () => {
-  const transfer = { status: "active", awaiting_receiver: true, percentage: 0 };
+  const transfer = { status: "active", awaiting_receiver: true, percentage: 0, file_count: null };
   assert.equal(transferStatus(transfer), "Waiting for receiver");
   assert.equal(transferStatus({ ...transfer, awaiting_receiver: false, percentage: 100 }), "Transferring");
+  assert.equal(transferStatus({ ...transfer, awaiting_receiver: false, percentage: 100, file_count: 3 }), "Verifying");
   assert.equal(transferStatus({ ...transfer, status: "completed" }), "Completed");
   assert.equal(transferStatus({ ...transfer, status: "failed", error: "Transfer rejected by receiver" }), "Rejected by receiver");
   assert.equal(transferStatus({ ...transfer, status: "interrupted" }), "Interrupted");

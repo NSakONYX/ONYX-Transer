@@ -47,25 +47,39 @@ def validate_address(address):
         raise ValueError("Invalid port")
     return f"{ip}:{port}"
 
+def validate_source(value):
+    path = Path(value)
+
+    if not path.is_absolute():
+        raise ValueError(f"Absolute path required: {value}")
+
+    return path.resolve(strict=True)
+
+
 def validate_send_request(data):
     try:
         address = validate_address(data.address)
         files = []
+        folders = []
 
         for filepath in data.files:
-            path = Path(filepath)
-
-            if not path.is_absolute():
-                raise ValueError(f"Absolute path required: {filepath}")
-
-            path = path.resolve(strict=True)
+            path = validate_source(filepath)
 
             if not path.is_file():
                 raise ValueError(f"Not a regular file: {filepath}")
 
             files.append(str(path))
 
-        return address, files
+        for folder in data.folders:
+            path = validate_source(folder)
+
+            if not path.is_dir():
+                raise ValueError(f"Not a folder: {folder}")
+
+            if str(path) not in folders:
+                folders.append(str(path))
+
+        return address, files, folders
 
     except (ValueError, OSError, RuntimeError) as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
@@ -172,12 +186,12 @@ async def restart_server(request: Request):
 async def send_files(data: SendRequest, request: Request):
     manager = request.app.state.manager
 
-    address, files = await asyncio.to_thread(validate_send_request, data)
+    address, files, folders = await asyncio.to_thread(validate_send_request, data)
 
     try:
-        job_id = await manager.send_files(address, files, data.peer_id)
+        job_ids = await manager.send_files(address, files, folders, data.peer_id)
 
-        return {"job_id": job_id, "status": "accepted"}
+        return {"job_id": job_ids[0], "job_ids": job_ids, "status": "accepted"}
 
     except RuntimeError as error:
         raise HTTPException(status_code=409, detail=str(error))

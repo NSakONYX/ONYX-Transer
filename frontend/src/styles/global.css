@@ -129,9 +129,8 @@ svg { flex-shrink: 0; }
   border-radius: var(--radius);
 }
 
-.file-picker:hover:not(:disabled) { background: var(--surface-hover); border-color: var(--accent); }
 .file-picker strong { color: var(--text); font-weight: 650; }
-.file-picker > span:last-child { font-size: 12px; }
+.file-picker > .button-group { justify-content: center; margin-top: 8px; }
 
 .picker-icon {
   display: grid;
@@ -408,6 +407,7 @@ td .empty-state { min-width: 320px; }
 
 
 .file-picker[data-dragging="true"] { border-color: var(--accent); background: var(--accent-soft); }
+.file-details .skipped-note { color: var(--text); white-space: normal; overflow-wrap: anywhere; }
 .file-details .error-text { margin-top: 2px; color: var(--error); white-space: normal; overflow-wrap: anywhere; }
 .file-row > .field-note { margin: 0; white-space: nowrap; }
 .icon-button:disabled, .text-button:disabled { opacity: 0.6; }

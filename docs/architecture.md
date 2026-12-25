@@ -14,6 +14,20 @@ If startup fails in development, check the selected interpreter, its dependencie
 
 Development builds can use an absolute `ONYX_BACKEND_EXECUTABLE` for testing the managed backend. The installed desktop locates the packaged backend relative to Tauri's resource directory. The backend resolves the engine beside its own executable.
 
+## Folder transfers
+
+A folder uses an `ONB6` session, which the engine negotiates through the TLS application protocol `onyx-folders/1`. Sessions with files keep using `ONB5` and `onyx-receipts/1`, so they work with older versions. A sender that finds no folder support on the other device stops before it sends anything.
+
+The sender scans the folder and builds a manifest with the path, size and modification time of every entry. The receiver compares it with the digest from the offer, applies the same name and path rules as the sender, checks the free disk space and then asks the user once. File contents follow as one stream without an archive. Every file ends with its SHA-256 digest. The sender compares each source file with the manifest before and after reading it.
+
+The receiver puts the folder together in a private `.onyx-*.part` directory inside the receive directory. It creates every file and directory itself, never opens links there and refuses a folder with names that the disk treats as equal. Another thread makes the files durable and then saves the progress in the resume store. At the end the receiver reads everything again, compares it with the saved digests and moves the folder to its name in one step that cannot replace an existing entry.
+
+The resume store treats a folder as one transfer with the usual limits, locks, receipts and expiry. Its state is bound to the peer's certificate fingerprint, the transfer ID and the manifest digest. When a transfer is resumed, the receiver checks the complete files and the saved part of the next one, and continues at the first file that is missing or damaged. If the final confirmation is lost, the receipt answers the next attempt without another copy.
+
+Deleting the data of a large folder can take longer than the API waits. `resume-discard` therefore only marks it, and the backend runs the engine's `resume-clean` command in the background after a discard, at startup and every 15 minutes.
+
+`POST /api/transfers/send` accepts `files` and `folders`. It starts one job for the files and one for every folder, or none if they exceed the session limit. Transfers, requests, partial transfers and history records of a folder carry `file_count`, and those with progress `files_done`. Both are `null` for a file.
+
 ## File receiver
 
 The backend starts the engine's receiver when it becomes ready and keeps it in the state of the `incoming_transfers` setting. After a failed start or an unexpected exit it retries after 1, 5 and 15 seconds and then stays stopped. A receiver that listened for 60 seconds earns a new set of retries. `POST /api/server/restart` or turning the setting on again starts over. The `receiver` object in the state messages carries a `status` of `starting`, `listening`, `stopping`, `disabled`, `retrying` or `failed` and the last `error`. Discovery announces the receiver as available only while it is listening.

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
-use crate::approval;
+use crate::approval::{self, Offer};
 use crate::diagnostics::{self, Recording, Stage, timed};
 use crate::events::{Direction, Event, TransferInfo, emit};
 use crate::file_limits::{validate_filename, validate_filesize};
@@ -22,7 +22,7 @@ use crate::transfer::{BUFFER_SIZE, copy_range, emit_failure, hash_to_hex, is_int
 
 pub const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(600);
 const DATA_TIMEOUT: Duration = Duration::from_secs(30);
-const CHECKPOINT_INTERVAL: u64 = 8 * 1024 * 1024;
+pub const CHECKPOINT_INTERVAL: u64 = 8 * 1024 * 1024;
 /// The most data that may follow a checkpoint before it has been saved.
 const CHECKPOINT_LIMIT: u64 = 64 * 1024 * 1024;
 const FAST_CHECKPOINT: Duration = Duration::from_secs(1);
@@ -44,21 +44,7 @@ pub fn send_new(
     let path = path.canonicalize()?;
     let size = fs::metadata(&path)?.len();
     validate_filesize(size)?;
-    let mut attempts = 0;
-    let (key, entry) = loop {
-        let mut id = [0; 16];
-        crate::tls::tls_provider()
-            .secure_random
-            .fill(&mut id)
-            .map_err(|_| io::Error::other("Could not generate transfer ID"))?;
-        let key = format!("s-{}", hex(&id));
-        attempts += 1;
-        match store.entry(&key) {
-            // Another process sends a transfer that shares the lock file of this ID.
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock && attempts < 16 => {}
-            entry => break (key, entry?),
-        }
-    };
+    let (key, entry) = new_entry(store)?;
     let metadata = Metadata::new(
         key,
         filename.to_owned(),
@@ -69,6 +55,25 @@ pub fn send_new(
         Some(stream.sock.peer_addr()?.to_string()),
     );
     send_file(stream, session, &entry, metadata, false, last)
+}
+
+/// Lock an unused ID for a transfer that this device starts.
+pub fn new_entry(store: &Store) -> io::Result<(String, Entry<'_>)> {
+    let mut attempts = 0;
+    loop {
+        let mut id = [0; 16];
+        crate::tls::tls_provider()
+            .secure_random
+            .fill(&mut id)
+            .map_err(|_| io::Error::other("Could not generate transfer ID"))?;
+        let key = format!("s-{}", hex(&id));
+        attempts += 1;
+        match store.entry(&key) {
+            // Another process sends a transfer that shares the lock file of this ID.
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock && attempts < 16 => {}
+            entry => return Ok((key, entry?)),
+        }
+    }
 }
 
 pub fn send_file(
@@ -146,6 +151,7 @@ pub fn send_file(
         emit(Event::TransferStarted {
             transfer: &info,
             offset,
+            files_done: None,
         });
         diagnostics::copy_started(&stream.sock);
         let copied = copy_range(&mut file, stream, &info, &mut hasher, offset, |_, _| {
@@ -195,7 +201,7 @@ pub fn report_acknowledged_send(entry: &Entry<'_>, metadata: &Metadata, peer: &s
     sender_completed(entry, metadata, &info);
 }
 
-fn sender_completed(entry: &Entry<'_>, metadata: &Metadata, info: &TransferInfo) {
+pub fn sender_completed(entry: &Entry<'_>, metadata: &Metadata, info: &TransferInfo) {
     // The desktop backend removes this only after committing history.
     let stored = if std::env::var("ONYX_MANAGED_ENGINE").is_ok_and(|value| value == "1") {
         entry.record_acknowledgement()
@@ -356,11 +362,16 @@ pub fn receive_file(
         approval::request(
             session,
             stream,
-            peer_id,
-            &header.filename,
-            header.filesize,
-            saved.as_ref().map_or(directory, |metadata| metadata.location.as_path()),
-            saved.is_some(),
+            &Offer {
+                peer_id,
+                filename: &header.filename,
+                total_bytes: header.filesize,
+                receive_directory: saved
+                    .as_ref()
+                    .map_or(directory, |metadata| metadata.location.as_path()),
+                resuming: saved.is_some(),
+                folder: None,
+            },
         )?;
         approved = true;
         session.check()?;
@@ -408,7 +419,7 @@ pub fn receive_file(
         let destination = metadata.location.join(&metadata.filename);
         ensure_destination_available(&destination)?;
         let offset = metadata.offset;
-        let mut hasher = hash_prefix(&mut file, offset, session)?;
+        let mut hasher = hash_prefix(&mut file, offset, || session.check())?;
         if digest(&hasher) != metadata.prefix_sha256 {
             failure_status = TransferStatus::InvalidPartial;
             return Err(invalid_partial());
@@ -426,6 +437,7 @@ pub fn receive_file(
         emit(Event::TransferStarted {
             transfer: &info,
             offset,
+            files_done: None,
         });
         let mut written = offset;
         diagnostics::copy_started(&stream.sock);
@@ -469,14 +481,15 @@ pub fn receive_file(
         }
         timed(Stage::DataSync, || file.sync_all())?;
         file.rewind()?;
-        let verified = hash_prefix(&mut file, metadata.total_bytes, session).map_err(|error| {
-            if error.kind() == io::ErrorKind::UnexpectedEof {
-                failure_status = TransferStatus::InvalidPartial;
-                invalid_partial()
-            } else {
-                error
-            }
-        })?;
+        let verified =
+            hash_prefix(&mut file, metadata.total_bytes, || session.check()).map_err(|error| {
+                if error.kind() == io::ErrorKind::UnexpectedEof {
+                    failure_status = TransferStatus::InvalidPartial;
+                    invalid_partial()
+                } else {
+                    error
+                }
+            })?;
         if digest(&verified) != calculated || file.read(&mut [0_u8; 1])? != 0 {
             failure_status = TransferStatus::InvalidPartial;
             return Err(invalid_partial());
@@ -560,9 +573,8 @@ fn recover_publication(
     if file_identity(&published)? != witness {
         return Err(invalid_partial());
     }
-    if digest(&hash_prefix(&mut file, metadata.total_bytes, session)?) != metadata.sha256
-        || file.read(&mut [0_u8; 1])? != 0
-    {
+    let calculated = hash_prefix(&mut file, metadata.total_bytes, || session.check())?;
+    if digest(&calculated) != metadata.sha256 || file.read(&mut [0_u8; 1])? != 0 {
         return Err(invalid_partial());
     }
     session.commit(last, || {
@@ -578,7 +590,7 @@ fn recover_publication(
     Ok(true)
 }
 
-fn cleanup_published_part(entry: &Entry<'_>, metadata: &Metadata) {
+pub fn cleanup_published_part(entry: &Entry<'_>, metadata: &Metadata) {
     if let Err(error) = entry.cleanup_published_part(metadata) {
         eprintln!("Failed to clean up completed partial transfer: {error}");
     }
@@ -662,7 +674,7 @@ fn joined(checkpoint: Checkpoint<'_>) -> io::Result<(Metadata, Duration)> {
 
 /// More data per checkpoint helps when each flush has a fixed cost. When writing
 /// itself is slow, waiting for a large flush could exceed the peer's timeout.
-fn next_limit(limit: u64, time: Duration) -> u64 {
+pub fn next_limit(limit: u64, time: Duration) -> u64 {
     let limit = if time < FAST_CHECKPOINT {
         limit * 2
     } else {
@@ -704,7 +716,7 @@ fn open_part(path: &Path, metadata: &Metadata) -> io::Result<File> {
     Ok(file)
 }
 
-fn open_incoming_file(path: &Path, writable: bool) -> io::Result<File> {
+pub fn open_incoming_file(path: &Path, writable: bool) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true).write(writable);
     #[cfg(unix)]
@@ -726,14 +738,20 @@ fn open_incoming_file(path: &Path, writable: bool) -> io::Result<File> {
 }
 
 #[cfg(unix)]
-fn file_identity(file: &File) -> io::Result<(u64, u64)> {
+pub type FileId = u64;
+#[cfg(windows)]
+pub type FileId = [u8; 16];
+
+/// The volume and the number of a file or folder on it.
+#[cfg(unix)]
+pub fn file_identity(file: &File) -> io::Result<(u64, FileId)> {
     use std::os::unix::fs::MetadataExt;
     let metadata = file.metadata()?;
     Ok((metadata.dev(), metadata.ino()))
 }
 
 #[cfg(windows)]
-fn file_identity(file: &File) -> io::Result<(u64, [u8; 16])> {
+pub fn file_identity(file: &File) -> io::Result<(u64, FileId)> {
     use windows_sys::Win32::Storage::FileSystem::{FILE_ID_INFO, FileIdInfo};
     // SAFETY: FileIdInfo fills a FILE_ID_INFO structure.
     let info = unsafe { windows_file_info::<FILE_ID_INFO>(file, FileIdInfo)? };
@@ -778,11 +796,16 @@ fn ensure_destination_available(path: &Path) -> io::Result<()> {
     }
 }
 
-fn hash_prefix(file: &mut File, mut size: u64, session: &Session) -> io::Result<Sha256> {
+/// Hash the next bytes of a file. The check runs before every part of them.
+pub fn hash_prefix(
+    file: &mut File,
+    mut size: u64,
+    mut check: impl FnMut() -> io::Result<()>,
+) -> io::Result<Sha256> {
     let mut hash = Sha256::new();
-    let mut buffer = vec![0; BUFFER_SIZE];
+    let mut buffer = vec![0; size.min(BUFFER_SIZE as u64) as usize];
     while size != 0 {
-        session.check()?;
+        check()?;
         let wanted = size.min(BUFFER_SIZE as u64) as usize;
         timed(Stage::DiskRead, || file.read_exact(&mut buffer[..wanted]))?;
         timed(Stage::Hash, || hash.update(&buffer[..wanted]));
@@ -792,7 +815,7 @@ fn hash_prefix(file: &mut File, mut size: u64, session: &Session) -> io::Result<
 }
 
 fn hash_source_prefix(file: &mut File, size: u64, session: &Session) -> io::Result<Sha256> {
-    hash_prefix(file, size, session).map_err(|error| {
+    hash_prefix(file, size, || session.check()).map_err(|error| {
         if error.kind() == io::ErrorKind::UnexpectedEof {
             source_changed()
         } else {
@@ -801,7 +824,7 @@ fn hash_source_prefix(file: &mut File, size: u64, session: &Session) -> io::Resu
     })
 }
 
-fn digest(hash: &Sha256) -> [u8; 32] {
+pub fn digest(hash: &Sha256) -> [u8; 32] {
     hash.clone().finalize().into()
 }
 
@@ -816,7 +839,7 @@ fn invalid_partial() -> io::Error {
     )
 }
 
-fn transfer_info(
+pub fn transfer_info(
     session_id: u64,
     metadata: &Metadata,
     direction: Direction,
@@ -831,13 +854,15 @@ fn transfer_info(
     );
     info.resume_key = Some(metadata.key.clone());
     info.peer_id = Some(metadata.peer_id.clone());
+    info.file_count = metadata.folder.as_ref().map(|folder| folder.files);
     info
 }
 
-fn completed(info: &TransferInfo, hash: &[u8; 32]) {
+pub fn completed(info: &TransferInfo, hash: &[u8; 32]) {
+    let sha256 = info.file_count.is_none().then(|| hash_to_hex(hash));
     emit(Event::TransferCompleted {
         transfer: info,
-        sha256: &hash_to_hex(hash),
+        sha256: sha256.as_deref(),
     });
 }
 

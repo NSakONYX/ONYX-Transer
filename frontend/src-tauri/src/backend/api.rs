@@ -282,7 +282,7 @@ impl BackendApi {
             {
                 return ApiError::new(
                     "send_unconfirmed",
-                    "Could not confirm submission. Check Transfers before sending these files again.",
+                    "Could not confirm submission. Check Transfers before sending again.",
                 );
             }
             error
@@ -471,6 +471,7 @@ mod tests {
                         "address": "127.0.0.1:7878",
                         "peer_id": "b".repeat(64),
                         "files": ["C:\\files\\Zażółć.txt"],
+                        "folders": ["C:\\files\\Folder"],
                     })
                 );
                 let response = json!({ "status": "accepted", "job_id": id }).to_string();
@@ -485,6 +486,7 @@ mod tests {
             address: "127.0.0.1:7878".into(),
             peer_id: "b".repeat(64),
             files: vec!["C:\\files\\Zażółć.txt".into()],
+            folders: vec!["C:\\files\\Folder".into()],
         };
         assert_eq!(api.send(data()).await.unwrap().job_id, "a".repeat(32));
         assert_eq!(

@@ -3,6 +3,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::events::Direction;
+use crate::folder_transfer;
 use crate::protocol::{TransferStatus, Version, expect_status, send_session_header};
 use crate::resume_store::Store;
 use crate::resume_transfer::{self, NEGOTIATION_TIMEOUT};
@@ -14,6 +15,7 @@ pub fn start_client(address: &str, filepaths: &[String]) -> std::io::Result<()> 
     in_session(
         address,
         filepaths.len(),
+        Version::V5,
         || Ok(()),
         |stream, session| {
             for (index, filepath) in filepaths.iter().enumerate() {
@@ -27,6 +29,17 @@ pub fn start_client(address: &str, filepaths: &[String]) -> std::io::Result<()> 
             }
             Ok(())
         },
+    )
+}
+
+pub fn send_folder(address: &str, path: &str) -> std::io::Result<()> {
+    let store = Store::open()?;
+    in_session(
+        address,
+        1,
+        Version::V6,
+        || Ok(()),
+        |stream, session| folder_transfer::send_new(stream, session, &store, Path::new(path)),
     )
 }
 
@@ -45,11 +58,20 @@ pub fn resume(address: &str, key: &str) -> std::io::Result<()> {
         resume_transfer::report_acknowledged_send(&entry, &metadata, address);
         return Ok(());
     }
+    let version = if metadata.folder.is_some() {
+        Version::V6
+    } else {
+        Version::V5
+    };
     in_session(
         address,
         1,
+        version,
         || entry.remove(&metadata),
         |stream, session| {
+            if version == Version::V6 {
+                return folder_transfer::resume(stream, session, &entry, metadata.clone());
+            }
             resume_transfer::send_file(stream, session, &entry, metadata.clone(), true, true)
         },
     )
@@ -58,6 +80,7 @@ pub fn resume(address: &str, key: &str) -> std::io::Result<()> {
 fn in_session(
     address: &str,
     count: usize,
+    version: Version,
     cancel_cleanup: impl FnOnce() -> std::io::Result<()>,
     send: impl FnOnce(&mut tls::ClientTls, &Session) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
@@ -76,10 +99,16 @@ fn in_session(
     let session = Session::register(&mut socket)?;
     session.execute(Direction::Send, count, &peer, |session| {
         let result = (|| {
-            let mut stream = tls::connect(socket)?;
+            let mut stream = tls::connect(socket, version == Version::V6)?;
             eprintln!("Encrypted connection established: {}", address);
 
-            send_session_header(&mut stream, count, Version::V5)?;
+            if version == Version::V6 && stream.conn.alpn_protocol() != Some(tls::FOLDER_ALPN) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "The other device cannot receive folders. Update ONYX Transfer there.",
+                ));
+            }
+            send_session_header(&mut stream, count, version)?;
             expect_status(&mut stream, TransferStatus::Ready).map_err(|error| {
                 if error.kind() == std::io::ErrorKind::Other {
                     std::io::Error::new(

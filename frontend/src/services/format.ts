@@ -15,6 +15,15 @@ export function formatBytes(bytes: number | null | undefined): string {
   return decimal.format(bytes) + " B";
 }
 
+export function formatFiles(count: number): string {
+  return decimal.format(count) + (count === 1 ? " file" : " files");
+}
+
+/** Complete files of a folder. */
+export function formatFilesDone(done: number | null, count: number): string {
+  return decimal.format(done ?? 0) + " / " + formatFiles(count);
+}
+
 export function formatSpeed(bytesPerSecond: number | null | undefined): string {
   return valid(bytesPerSecond) ? formatBytes(bytesPerSecond) + "/s" : "—";
 }

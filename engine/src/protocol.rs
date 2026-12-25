@@ -3,6 +3,7 @@ use std::io::{self, Read, Write};
 const MAGIC_BYTES: &[u8; 4] = b"ONX4";
 const SESSION_MAGIC: &[u8; 4] = b"ONB4";
 const RESUME_SESSION_MAGIC: &[u8; 4] = b"ONB5";
+const FOLDER_SESSION_MAGIC: &[u8; 4] = b"ONB6";
 use crate::file_limits::MAX_FILENAME_LENGTH;
 const FILE_HEADER_SIZE: usize = 14;
 const MAX_FILES_PER_SESSION: usize = 256;
@@ -17,6 +18,8 @@ pub struct FileHeader {
 pub enum Version {
     V4,
     V5,
+    /// One folder instead of a number of files.
+    V6,
 }
 
 pub struct ResumeHeader {
@@ -65,6 +68,31 @@ pub fn receive_offset(
         return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid resume offset"));
     }
     Ok((offset, buffer[8..].try_into().unwrap()))
+}
+
+/// Where a folder transfer continues. The files before it are complete.
+pub struct FolderPosition {
+    pub files_done: u32,
+    /// Bytes of the next file that the receiver already has, and their digest.
+    pub offset: u64,
+    pub prefix_sha256: [u8; 32],
+}
+
+pub fn send_position(stream: &mut impl Write, position: &FolderPosition) -> io::Result<()> {
+    stream.write_all(&position.files_done.to_be_bytes())?;
+    send_offset(stream, position.offset, &position.prefix_sha256)
+}
+
+/// The caller must compare the position with its manifest.
+pub fn receive_position(stream: &mut impl Read) -> io::Result<FolderPosition> {
+    let mut files_done = [0; 4];
+    stream.read_exact(&mut files_done)?;
+    let (offset, prefix_sha256) = receive_offset(stream, u64::MAX, true)?;
+    Ok(FolderPosition {
+        files_done: u32::from_be_bytes(files_done),
+        offset,
+        prefix_sha256,
+    })
 }
 
 pub fn send_header(
@@ -176,6 +204,11 @@ pub enum TransferStatus {
     ResumeUnavailable = 4,
     InvalidPartial = 5,
     StorageLimit = 6,
+    // Only ONB6 receivers send these.
+    NameCollision = 7,
+    DiskFull = 8,
+    /// The receiver is still checking data. Another status follows.
+    Working = 9,
 }
 
 pub fn send_status(
@@ -206,32 +239,54 @@ fn read_status(
 
     stream.read_exact(&mut buffer)?;
 
-    if buffer[0] == TransferStatus::Rejected as u8 {
-        return Err(io::Error::other("Transfer rejected by receiver"));
-    }
-    if buffer[0] == TransferStatus::Incompatible as u8 {
-        return Err(io::Error::new(io::ErrorKind::Unsupported, "Incompatible transfer protocol version"));
-    }
-    if buffer[0] == TransferStatus::ResumeUnavailable as u8 {
-        return Err(io::Error::new(io::ErrorKind::NotFound, "Receiver has no matching resumable transfer"));
-    }
-    if buffer[0] == TransferStatus::InvalidPartial as u8 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "Receiver rejected partial transfer integrity"));
-    }
-    if buffer[0] == TransferStatus::StorageLimit as u8 {
-        return Err(io::Error::new(io::ErrorKind::StorageFull, "Receiver partial transfer storage limit reached"));
-    }
-
     if allow_receipt && buffer[0] == TransferStatus::Complete as u8 {
         return Ok(true);
     }
     if buffer[0] != expected as u8 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Unexpected transfer status",
-        ));
+        return Err(refusal(buffer[0]));
     }
 
+    Ok(false)
+}
+
+/// The error for a status that ends a transfer.
+pub fn refusal(status: u8) -> io::Error {
+    const REJECTED: u8 = TransferStatus::Rejected as u8;
+    const INCOMPATIBLE: u8 = TransferStatus::Incompatible as u8;
+    const RESUME_UNAVAILABLE: u8 = TransferStatus::ResumeUnavailable as u8;
+    const INVALID_PARTIAL: u8 = TransferStatus::InvalidPartial as u8;
+    const STORAGE_LIMIT: u8 = TransferStatus::StorageLimit as u8;
+    const NAME_COLLISION: u8 = TransferStatus::NameCollision as u8;
+    const DISK_FULL: u8 = TransferStatus::DiskFull as u8;
+    let (kind, message) = match status {
+        REJECTED => (io::ErrorKind::Other, "Transfer rejected by receiver"),
+        INCOMPATIBLE => (io::ErrorKind::Unsupported, "Incompatible transfer protocol version"),
+        RESUME_UNAVAILABLE => (io::ErrorKind::NotFound, "Receiver has no matching resumable transfer"),
+        INVALID_PARTIAL => (io::ErrorKind::InvalidData, "Receiver rejected partial transfer integrity"),
+        STORAGE_LIMIT => (io::ErrorKind::StorageFull, "Receiver partial transfer storage limit reached"),
+        NAME_COLLISION => (
+            io::ErrorKind::Unsupported,
+            "The receiver's disk cannot store two names in this folder side by side",
+        ),
+        DISK_FULL => (io::ErrorKind::StorageFull, "The receiver does not have enough free disk space"),
+        _ => (io::ErrorKind::InvalidData, "Unexpected transfer status"),
+    };
+    io::Error::new(kind, message)
+}
+
+/// Wait until an ONB6 receiver is ready to continue. Returns true if it already
+/// has the whole folder.
+pub fn folder_confirmed(stream: &mut impl Read) -> io::Result<bool> {
+    let mut status = [TransferStatus::Working as u8];
+    while status[0] == TransferStatus::Working as u8 {
+        stream.read_exact(&mut status)?;
+    }
+    if status[0] == TransferStatus::Complete as u8 {
+        return Ok(true);
+    }
+    if status[0] != TransferStatus::Ready as u8 {
+        return Err(refusal(status[0]));
+    }
     Ok(false)
 }
 
@@ -253,6 +308,7 @@ pub fn send_session_header(
     buffer[..4].copy_from_slice(match version {
         Version::V4 => SESSION_MAGIC,
         Version::V5 => RESUME_SESSION_MAGIC,
+        Version::V6 => FOLDER_SESSION_MAGIC,
     });
     buffer[4..].copy_from_slice(&(file_count as u16).to_be_bytes());
 
@@ -270,6 +326,7 @@ pub fn receive_session_header(
     let version = match &magic {
         SESSION_MAGIC => Version::V4,
         RESUME_SESSION_MAGIC => Version::V5,
+        FOLDER_SESSION_MAGIC => Version::V6,
         _ => return Err(io::Error::new(io::ErrorKind::Unsupported, "Incompatible transfer protocol version")),
     };
 
@@ -280,6 +337,7 @@ pub fn receive_session_header(
 
     if file_count == 0
         || file_count > MAX_FILES_PER_SESSION
+        || (version == Version::V6 && file_count != 1)
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -339,7 +397,13 @@ mod session_tests {
         let mut buffer = Vec::new();
         send_session_header(&mut buffer, 1, Version::V5).unwrap();
         assert!(matches!(receive_session_header(&mut &buffer[..]), Ok((Version::V5, 1))));
-        for signature in [b"ONB3", b"ONB6"] {
+        buffer.clear();
+        send_session_header(&mut buffer, 1, Version::V6).unwrap();
+        assert_eq!(buffer, b"ONB6\0\x01");
+        assert!(matches!(receive_session_header(&mut &buffer[..]), Ok((Version::V6, 1))));
+        // One session holds one folder.
+        assert!(receive_session_header(&mut &b"ONB6\0\x02"[..]).is_err());
+        for signature in [b"ONB3", b"ONB7"] {
             let error = receive_session_header(&mut &signature[..]).err().unwrap();
             assert_eq!(error.kind(), io::ErrorKind::Unsupported);
         }
@@ -355,5 +419,31 @@ mod session_tests {
         assert_eq!(receive_offset(&mut &data[..], offset, true).unwrap(), (offset, digest));
         assert!(receive_offset(&mut &data[..], offset - 1, true).is_err());
         assert!(receive_offset(&mut &data[..], offset, false).is_err());
+    }
+
+    #[test]
+    fn a_folder_sender_waits_through_long_steps_and_understands_refusals() {
+        let position = FolderPosition {
+            files_done: 70_000,
+            offset: 3,
+            prefix_sha256: [9; 32],
+        };
+        let mut data = vec![TransferStatus::Working as u8, 9, TransferStatus::Ready as u8];
+        send_position(&mut data, &position).unwrap();
+        let mut data = &data[..];
+        assert!(!folder_confirmed(&mut data).unwrap());
+        let received = receive_position(&mut data).unwrap();
+        assert_eq!((received.files_done, received.offset), (70_000, 3));
+        assert_eq!(received.prefix_sha256, position.prefix_sha256);
+
+        assert!(folder_confirmed(&mut &[9, 2][..]).unwrap());
+        for (status, kind) in [
+            (TransferStatus::NameCollision, io::ErrorKind::Unsupported),
+            (TransferStatus::DiskFull, io::ErrorKind::StorageFull),
+            (TransferStatus::ResumeUnavailable, io::ErrorKind::NotFound),
+        ] {
+            let error = folder_confirmed(&mut &[status as u8][..]).unwrap_err();
+            assert_eq!(error.kind(), kind);
+        }
     }
 }

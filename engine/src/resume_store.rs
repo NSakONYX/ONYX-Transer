@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::file_limits::{validate_filename, validate_filesize};
+use crate::folder::check_root;
+use crate::resume_transfer::FileId;
 
 const RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const MAX_INCOMING: usize = 64;
@@ -48,6 +50,23 @@ pub struct Metadata {
     pub verified: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub awaiting_receipt: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<FolderState>,
+}
+
+/// What the metadata of a folder adds. Its `sha256` is the manifest digest, its
+/// `offset` counts the bytes of all files and `prefix_sha256` covers the received
+/// part of the file that follows the complete ones.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FolderState {
+    pub files: u32,
+    pub files_done: u32,
+    /// Bytes of the next file.
+    pub file_offset: u64,
+    /// Recognizes the published folder if its receipt was not saved in time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<FileId>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -78,7 +97,13 @@ impl Metadata {
             discarded: false,
             verified: false,
             awaiting_receipt: false,
+            folder: None,
         }
+    }
+
+    /// Deleting the data of a large folder takes too long for a listing.
+    fn is_incoming_folder(&self) -> bool {
+        self.address.is_none() && self.folder.is_some()
     }
 
     fn validate(&self, key: &str) -> io::Result<()> {
@@ -99,13 +124,24 @@ impl Metadata {
                     || self.offset != self.total_bytes
                     || self.prefix_sha256 != self.sha256))
             || (self.awaiting_receipt && self.address.is_none())
+            || self.folder.as_ref().is_some_and(|folder| {
+                folder.files_done > folder.files
+                    || folder.file_offset > self.offset
+                    || (folder.files_done == folder.files && folder.file_offset != 0)
+                    || (self.verified && folder.files_done != folder.files)
+            })
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Invalid partial transfer metadata",
             ));
         }
-        validate_filename(&self.filename)?;
+        if self.folder.is_some() {
+            check_root(&self.filename)
+                .map_err(|reason| io::Error::new(io::ErrorKind::InvalidData, reason))?;
+        } else {
+            validate_filename(&self.filename)?;
+        }
         validate_filesize(self.total_bytes)
     }
 }
@@ -245,14 +281,10 @@ impl Store {
             .filter_map(|(key, item)| {
                 let entry = self.entry(&key).ok()?;
                 let metadata = entry.load().ok()?;
-                let expired = item
-                    .metadata()
-                    .ok()?
-                    .modified()
-                    .ok()?
-                    .elapsed()
-                    .is_ok_and(|age| age >= RETENTION);
-                if expired || metadata.discarded {
+                if metadata.discarded || is_expired(&item.path()).ok()? {
+                    if metadata.is_incoming_folder() {
+                        return None;
+                    }
                     if let Err(error) = entry.remove(&metadata) {
                         eprintln!("Failed to expire partial transfer: {error}");
                     }
@@ -260,13 +292,41 @@ impl Store {
                 }
                 if metadata.address.is_none() {
                     let part = fs::symlink_metadata(entry.part_path(&metadata)).ok()?;
-                    if !part.is_file() {
+                    let usable = if metadata.folder.is_some() {
+                        part.is_dir()
+                    } else {
+                        part.is_file()
+                    };
+                    if !usable {
                         return None;
                     }
                 }
                 Some(metadata)
             })
             .collect()
+    }
+
+    /// Delete the data of discarded and expired folders. This can take minutes.
+    pub fn clean(&self) {
+        for (key, item) in self.keys_with_suffix(".json") {
+            let Ok(entry) = self.entry(&key) else {
+                continue;
+            };
+            if let Ok(metadata) = entry.load()
+                && metadata.is_incoming_folder()
+                && (metadata.discarded || is_expired(&item.path()).unwrap_or(false))
+                && let Err(error) = entry.remove(&metadata)
+            {
+                eprintln!("Failed to remove partial folder: {error}");
+            }
+        }
+        for (key, item) in self.keys_with_suffix(".hashes") {
+            if let Ok(entry) = self.entry(&key)
+                && entry.path().try_exists().is_ok_and(|exists| !exists)
+            {
+                let _ = remove_file(&item.path());
+            }
+        }
     }
 
     fn expire_checkpoints(&self) {
@@ -299,6 +359,15 @@ impl Entry<'_> {
         self.store.root.join(format!("{}.receipt", self.key))
     }
 
+    fn hashes_path(&self) -> PathBuf {
+        self.store.root.join(format!("{}.hashes", self.key))
+    }
+
+    /// The digests of the complete files of an incoming folder, in their order.
+    pub fn open_hashes(&self) -> io::Result<File> {
+        self.store.lock_file(&format!("{}.hashes", self.key))
+    }
+
     fn acknowledged_path(&self) -> PathBuf {
         self.store.root.join(format!("{}.acknowledged", self.key))
     }
@@ -327,7 +396,7 @@ impl Entry<'_> {
     pub fn receipt(&self) -> io::Result<Metadata> {
         let path = self.receipt_path();
         let metadata = self.read_verified(&path)?;
-        if receipt_expired(&path)? {
+        if is_expired(&path)? {
             self.remove_receipt(&metadata)?;
             return Err(io::Error::new(io::ErrorKind::NotFound, "Receipt expired"));
         }
@@ -369,6 +438,7 @@ impl Entry<'_> {
         }
         // The verified manifest becomes the receipt only after publication is durable.
         fs::rename(self.path(), self.receipt_path())?;
+        let _ = fs::remove_file(self.hashes_path());
         self.sync_receipts()
     }
 
@@ -378,7 +448,13 @@ impl Entry<'_> {
     }
 
     pub fn cleanup_published_part(&self, metadata: &Metadata) -> io::Result<()> {
-        match fs::remove_file(self.part_path(metadata)) {
+        let part = self.part_path(metadata);
+        let removed = if metadata.folder.is_some() {
+            fs::remove_dir_all(part)
+        } else {
+            fs::remove_file(part)
+        };
+        match removed {
             Ok(()) => sync_directory(&metadata.location),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error),
@@ -394,7 +470,7 @@ impl Entry<'_> {
 
     fn maintain_receipt(&self, path: &Path) -> io::Result<()> {
         let metadata = self.read_verified(path)?;
-        if receipt_expired(path)? {
+        if is_expired(path)? {
             self.remove_receipt(&metadata)?;
         } else if self.part_path(&metadata).try_exists()? {
             self.sync_receipts()?;
@@ -503,6 +579,16 @@ impl Entry<'_> {
         sync_directory(&self.store.root)
     }
 
+    /// Forget a transfer. The data of a folder stays until the next cleaning.
+    pub fn discard(&self, metadata: &Metadata) -> io::Result<()> {
+        if !metadata.is_incoming_folder() {
+            return self.remove(metadata);
+        }
+        let mut discarded = metadata.clone();
+        discarded.discarded = true;
+        self.save(&discarded)
+    }
+
     pub fn remove(&self, metadata: &Metadata) -> io::Result<()> {
         metadata.validate(&self.key)?;
         if metadata.address.is_some() {
@@ -519,7 +605,16 @@ impl Entry<'_> {
             discarded.discarded = true;
             self.save(&discarded)?;
         }
-        remove_file(&self.part_path(metadata))?;
+        let part = self.part_path(metadata);
+        if metadata.folder.is_some() {
+            // This removes links inside the folder without following them.
+            match fs::remove_dir_all(part) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                result => result?,
+            }
+        } else {
+            remove_file(&part)?;
+        }
         match sync_directory(&metadata.location) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             result => result?,
@@ -529,11 +624,12 @@ impl Entry<'_> {
 
     pub fn forget(&self) -> io::Result<()> {
         remove_file(&self.path())?;
+        remove_file(&self.hashes_path())?;
         sync_directory(&self.store.root)
     }
 }
 
-fn receipt_expired(path: &Path) -> io::Result<bool> {
+fn is_expired(path: &Path) -> io::Result<bool> {
     Ok(path
         .metadata()?
         .modified()?

@@ -5,6 +5,10 @@ mod commands;
 #[path = "../../../engine/src/file_limits.rs"]
 mod file_limits;
 mod files;
+// Only the scanner is needed here. The engine also encodes and decodes manifests.
+#[allow(dead_code)]
+#[path = "../../../engine/src/folder.rs"]
+mod folder;
 mod identity;
 mod notifications;
 

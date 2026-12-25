@@ -1,6 +1,6 @@
 import { useRef, useState } from "react";
 import { backendApi, describeError } from "../../services/backend";
-import { formatBytes } from "../../services/format";
+import { formatBytes, formatFiles, formatFilesDone } from "../../services/format";
 import type { BackendView, Peer, ResumeEntry } from "../../types/backend";
 
 function PartialTransfer({ item, peer, online }: { item: ResumeEntry; peer: string; online: boolean }) {
@@ -9,6 +9,9 @@ function PartialTransfer({ item, peer, online }: { item: ResumeEntry; peer: stri
   const [error, setError] = useState<string>();
   const locked = useRef(false);
   const disabled = !online || item.busy || working !== null;
+  const kind = item.file_count === null ? "file" : "folder";
+  const files = item.file_count === null ? "" : `${formatFiles(item.file_count)} · `;
+  const saved = item.file_count === null ? "" : `${formatFilesDone(item.files_done, item.file_count)} · `;
 
   async function act(action: "resume" | "discard") {
     if (locked.current || disabled) return;
@@ -35,10 +38,10 @@ function PartialTransfer({ item, peer, online }: { item: ResumeEntry; peer: stri
       </div>
       <span className="field-note">
         {item.direction === "receive"
-          ? `${formatBytes(item.offset)} / ${formatBytes(item.total_bytes)} saved. The sender can request to resume.`
-          : item.source_available ? formatBytes(item.total_bytes)
-            : item.awaiting_receipt ? "The receiver may already have the file."
-              : "Source file is missing or unavailable."}
+          ? `${saved}${formatBytes(item.offset)} / ${formatBytes(item.total_bytes)} saved. The sender can request to resume.`
+          : item.source_available ? files + formatBytes(item.total_bytes)
+            : item.awaiting_receipt ? `The receiver may already have the ${kind}.`
+              : `Source ${kind} is missing or unavailable.`}
       </span>
       {confirming && <span className="field-note">Discard the saved transfer data on this device?</span>}
       <div className="button-group">

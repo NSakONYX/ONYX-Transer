@@ -6,7 +6,13 @@ use std::{
 
 use serde::Serialize;
 
-use crate::file_limits::{validate_filename, validate_filesize};
+use crate::{
+    file_limits::{validate_filename, validate_filesize},
+    folder::scan,
+};
+
+/// The names of skipped entries that the interface can list.
+const LISTED_ENTRIES: usize = 20;
 
 #[derive(Serialize)]
 pub struct SelectedFile {
@@ -15,6 +21,15 @@ pub struct SelectedFile {
     name: String,
     bytes: Option<u64>,
     error: Option<String>,
+    folder: Option<SelectedFolder>,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+pub struct SelectedFolder {
+    files: usize,
+    skipped: usize,
+    /// The first skipped entries.
+    skipped_paths: Vec<String>,
 }
 
 pub fn inspect(path: String) -> SelectedFile {
@@ -29,6 +44,7 @@ pub fn inspect(path: String) -> SelectedFile {
         path: path.clone(),
         bytes: None,
         error: None,
+        folder: None,
     };
     if let Err(message) = read_metadata(source, &mut selected) {
         selected.error = Some(message);
@@ -52,7 +68,7 @@ fn read_metadata(source: &Path, selected: &mut SelectedFile) -> Result<(), Strin
     selected.name = name.to_owned();
     let metadata = fs::metadata(&canonical).map_err(file_error)?;
     if metadata.is_dir() {
-        return Err("Folders cannot be sent. Select the files inside the folder.".into());
+        return read_folder(&canonical, selected);
     }
     if !metadata.is_file() {
         return Err("Select a regular file.".into());
@@ -61,6 +77,46 @@ fn read_metadata(source: &Path, selected: &mut SelectedFile) -> Result<(), Strin
     open_regular(&canonical).map_err(file_error)?;
     validate_filename(name).map_err(|error| error.to_string())?;
     validate_filesize(metadata.len()).map_err(|error| error.to_string())
+}
+
+fn read_folder(path: &Path, selected: &mut SelectedFile) -> Result<(), String> {
+    let scan = scan::scan(path, || Ok(())).map_err(folder_error)?;
+    let (skipped, problems): (Vec<_>, Vec<_>) = scan
+        .issues
+        .into_iter()
+        .partition(|issue| issue.problem.is_skipped());
+    selected.folder = Some(SelectedFolder {
+        files: scan
+            .manifest
+            .as_ref()
+            .map_or(0, |manifest| manifest.files().count()),
+        skipped: skipped.len(),
+        skipped_paths: skipped
+            .into_iter()
+            .take(LISTED_ENTRIES)
+            .map(|issue| issue.path)
+            .collect(),
+    });
+    if let Some(manifest) = scan.manifest {
+        selected.bytes = Some(manifest.total_bytes());
+        return Ok(());
+    }
+    let more = match problems.len() {
+        0 | 1 => String::new(),
+        count => format!(" {} more entries have problems.", count - 1),
+    };
+    Err(problems.first().map_or_else(
+        || "This folder cannot be sent.".into(),
+        |issue| format!("“{}” cannot be sent. {}.{more}", issue.path, issue.problem),
+    ))
+}
+
+fn folder_error(error: io::Error) -> String {
+    match error.kind() {
+        // The scanner explains why it refuses a folder.
+        io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput => format!("{error}."),
+        _ => file_error(error),
+    }
 }
 
 pub(crate) fn open_regular(path: &Path) -> io::Result<File> {
@@ -96,7 +152,7 @@ mod tests {
     };
 
     #[test]
-    fn inspects_unicode_empty_files_and_reports_directories_and_missing_paths() {
+    fn inspects_unicode_empty_files_folders_and_missing_paths() {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -130,12 +186,30 @@ mod tests {
             eprintln!("Sparse files are unavailable; skipping the large metadata assertion.");
         }
 
-        assert!(
-            inspect(directory.to_str().unwrap().into())
-                .error
-                .unwrap()
-                .contains("Folders")
+        file.set_len(3).unwrap();
+        fs::create_dir(directory.join("empty")).unwrap();
+        let folder = inspect(directory.to_str().unwrap().into());
+        assert_eq!(folder.error, None);
+        assert_eq!(folder.bytes, Some(3));
+        assert_eq!(
+            folder.folder,
+            Some(SelectedFolder {
+                files: 1,
+                skipped: 0,
+                skipped_paths: Vec::new(),
+            })
         );
+        // The verbatim path lets Windows create a name that it reserves.
+        let reserved = directory.canonicalize().unwrap().join("empty").join("nul");
+        fs::write(&reserved, b"").unwrap();
+        let folder = inspect(directory.to_str().unwrap().into());
+        assert_eq!(
+            folder.error.unwrap(),
+            "“empty/nul” cannot be sent. Windows reserves this name."
+        );
+        assert_eq!(folder.bytes, None);
+        fs::remove_file(&reserved).unwrap();
+        fs::remove_dir(directory.join("empty")).unwrap();
         drop(file);
         fs::remove_file(&path).unwrap();
         assert!(

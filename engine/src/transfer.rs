@@ -1,10 +1,11 @@
 use std::fs;
 use std::io::{self, Read, Write};
-use crate::approval;
+use crate::approval::{self, Offer};
 use crate::diagnostics::{Stage, timed};
 use crate::file_limits::{validate_filename, validate_filesize};
 use crate::session::Session;
 use crate::tls::ServerTls;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
@@ -62,7 +63,14 @@ pub fn receive_file(
     let path = directory.join(&header.filename);
     let mut approved = false;
     let result = (|| -> io::Result<[u8; 32]> {
-        approval::request(session, stream, peer_id, &header.filename, header.filesize, directory, false)?;
+        approval::request(session, stream, &Offer {
+            peer_id,
+            filename: &header.filename,
+            total_bytes: header.filesize,
+            receive_directory: directory,
+            resuming: false,
+            folder: None,
+        })?;
         approved = true;
         session.check()?;
 
@@ -81,7 +89,7 @@ pub fn receive_file(
             .suffix(".part")
             .tempfile_in(directory)?;
 
-        emit(Event::TransferStarted { transfer: &info, offset: 0 });
+        emit(Event::TransferStarted { transfer: &info, offset: 0, files_done: None });
         send_status(stream, TransferStatus::Ready)?;
 
         let calculated_hash = copy_with_progress(stream, &mut file, &info, || session.check())?;
@@ -111,7 +119,7 @@ pub fn receive_file(
             let acknowledgement = send_status(stream, TransferStatus::Complete);
             emit(Event::TransferCompleted {
                 transfer: &info,
-                sha256: &hash_to_hex(&hash),
+                sha256: Some(&hash_to_hex(&hash)),
             });
             acknowledgement?;
             Ok(path)
@@ -197,23 +205,39 @@ pub fn copy_range(
     info: &TransferInfo,
     hasher: &mut Sha256,
     offset: u64,
+    checkpoint: impl FnMut(u64, &Sha256) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut progress = TransferProgress::new(info, offset);
+    copy_file(reader, writer, &mut progress, hasher, offset..info.total_bytes, checkpoint)?;
+    progress.finish();
+    Ok(())
+}
+
+/// Copy the given range of one file. Its progress can be a part of a folder.
+pub fn copy_file(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    progress: &mut TransferProgress<'_>,
+    hasher: &mut Sha256,
+    range: Range<u64>,
     mut checkpoint: impl FnMut(u64, &Sha256) -> io::Result<()>,
 ) -> io::Result<()> {
-    let (reading, writing) = match info.direction {
+    let direction = progress.direction();
+    let (reading, writing) = match direction {
         Direction::Send => (Stage::DiskRead, Stage::TlsWrite),
         Direction::Receive => (Stage::TlsRead, Stage::DiskWrite),
     };
-    let mut buffer = vec![0u8; BUFFER_SIZE];
-    let mut transferred = offset;
-    let mut progress = TransferProgress::new(info, offset);
+    let size = range.end - range.start;
+    let mut buffer = vec![0u8; size.min(BUFFER_SIZE as u64) as usize];
+    let mut transferred = range.start;
     let mut failure = None;
 
-    while transferred < info.total_bytes {
+    while transferred < range.end {
         checkpoint(transferred, hasher)?;
         if let Some(error) = failure {
             return Err(error);
         }
-        let remaining = info.total_bytes - transferred;
+        let remaining = range.end - transferred;
 
         let bytes_to_read =
             remaining.min(BUFFER_SIZE as u64) as usize;
@@ -222,7 +246,7 @@ pub fn copy_range(
 
         if bytes_read == 0 {
             return Err(error.unwrap_or_else(|| io::Error::new(
-                match info.direction {
+                match direction {
                     Direction::Send => io::ErrorKind::InvalidData,
                     Direction::Receive => io::ErrorKind::UnexpectedEof,
                 },
@@ -242,9 +266,7 @@ pub fn copy_range(
         progress.update(bytes_read as u64);
     }
 
-    checkpoint(transferred, hasher)?;
-    progress.finish();
-    Ok(())
+    checkpoint(transferred, hasher)
 }
 
 pub fn hash_to_hex(hash: &[u8; 32]) -> String {

@@ -1,4 +1,5 @@
 //! Build a manifest from a folder on the disk without following any links.
+use std::fmt;
 use std::fs::{self, Metadata};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -28,6 +29,17 @@ impl Problem {
     }
 }
 
+impl fmt::Display for Problem {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Link => "Links are not followed",
+            Self::SpecialFile => "Only files and folders can be sent",
+            Self::Unsupported(reason) => reason,
+            Self::Unreadable(error) => error,
+        })
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Issue {
     pub path: String,
@@ -45,7 +57,8 @@ pub struct Scan {
     pub issues: Vec<Issue>,
 }
 
-pub fn scan(path: &Path) -> io::Result<Scan> {
+/// The check runs before every entry. Its error ends the scan.
+pub fn scan(path: &Path, mut check: impl FnMut() -> io::Result<()>) -> io::Result<Scan> {
     let location = path.canonicalize()?;
     if !location.is_dir() {
         return Err(io::Error::new(
@@ -81,6 +94,7 @@ pub fn scan(path: &Path) -> io::Result<Scan> {
             }
         };
         for item in items {
+            check()?;
             let item = match item {
                 Ok(item) => item,
                 Err(error) if parent.is_empty() => return Err(error),
@@ -162,7 +176,7 @@ fn classify(metadata: &Metadata, supported: Result<(), &'static str>) -> Result<
 }
 
 /// Milliseconds since the Unix epoch, or zero if the disk stores no usable time.
-fn modified(metadata: &Metadata) -> i64 {
+pub fn modified(metadata: &Metadata) -> i64 {
     let Ok(time) = metadata.modified() else {
         return 0;
     };
@@ -183,14 +197,32 @@ fn unreadable(path: String, error: &io::Error) -> Issue {
 mod tests {
     use super::super::MAX_DEPTH;
     use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn scan(path: &Path) -> io::Result<Scan> {
+        super::scan(path, || Ok(()))
+    }
+
+    /// The desktop app runs these tests as well and has no crate for this.
+    struct Temporary(PathBuf);
+
+    impl Drop for Temporary {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     /// A folder in a temporary directory. The resolved path lets Windows create
     /// names that it normally refuses.
-    fn folder() -> (tempfile::TempDir, PathBuf) {
-        let temporary = tempfile::tempdir().unwrap();
-        let root = temporary.path().canonicalize().unwrap().join("My folder");
+    fn folder() -> (Temporary, PathBuf) {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("onyx-scan-{}-{number}", std::process::id());
+        let path = std::env::temp_dir().canonicalize().unwrap().join(name);
+        fs::create_dir(&path).unwrap();
+        let root = path.join("My folder");
         fs::create_dir(&root).unwrap();
-        (temporary, root)
+        (Temporary(path), root)
     }
 
     #[cfg(unix)]
@@ -255,7 +287,7 @@ mod tests {
     #[test]
     fn links_are_skipped_and_reported_without_reading_their_target() {
         let (temporary, root) = folder();
-        let outside = temporary.path().canonicalize().unwrap().join("outside");
+        let outside = temporary.0.join("outside");
         fs::create_dir(&outside).unwrap();
         fs::write(outside.join("secret.txt"), b"secret").unwrap();
         fs::write(root.join("kept.txt"), b"kept").unwrap();

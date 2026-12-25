@@ -29,6 +29,9 @@ pub struct TransferInfo {
     pub peer_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resume_key: Option<String>,
+    /// The number of files in a folder. Missing for a single file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_count: Option<u32>,
 }
 
 fn no_session(id: &u64) -> bool {
@@ -52,8 +55,17 @@ impl TransferInfo {
             peer: peer.to_string(),
             peer_id: None,
             resume_key: None,
+            file_count: None,
         }
     }
+}
+
+/// What an incoming request adds for a folder.
+#[derive(Clone, Copy, Serialize)]
+pub struct FolderOffer<'a> {
+    pub file_count: u32,
+    /// Differs from the offered name if that one is already taken.
+    pub saved_name: &'a str,
 }
 
 #[derive(Serialize)]
@@ -102,6 +114,8 @@ pub enum Event<'a> {
     TransferStarted {
         transfer: &'a TransferInfo,
         offset: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        files_done: Option<u32>,
     },
 
     TransferProgress {
@@ -110,11 +124,14 @@ pub enum Event<'a> {
         percentage: f64,
         speed_bps: f64,
         eta_seconds: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        files_done: Option<u32>,
     },
 
     TransferCompleted {
         transfer: &'a TransferInfo,
-        sha256: &'a str,
+        // A folder has a digest for every file instead.
+        sha256: Option<&'a str>,
     },
 
     TransferFailed {
@@ -153,6 +170,8 @@ pub enum Event<'a> {
         total_bytes: u64,
         receive_directory: &'a std::path::Path,
         resuming: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        folder: Option<FolderOffer<'a>>,
     },
 
     RequestClosed {

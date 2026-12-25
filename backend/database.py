@@ -28,7 +28,17 @@ TRANSFER_COLUMNS = (
     "started_at",
     "finished_at",
     "resume_key",
+    "file_count",
+    "files_done",
 )
+
+# Columns that older profiles do not have.
+ADDED_COLUMNS = {
+    "peer_name": "TEXT",
+    "resume_key": "TEXT",
+    "file_count": "INTEGER",
+    "files_done": "INTEGER",
+}
 
 # Boolean settings that are on by default, also in profiles from older versions.
 SWITCHES = (
@@ -86,7 +96,9 @@ class Database:
                     error TEXT,
                     started_at TEXT NOT NULL,
                     finished_at TEXT,
-                    resume_key TEXT
+                    resume_key TEXT,
+                    file_count INTEGER,
+                    files_done INTEGER
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_transfers_started_at_id
@@ -112,10 +124,9 @@ class Database:
             """)
 
             columns = {row["name"] for row in connection.execute("PRAGMA table_info(transfers)")}
-            if "peer_name" not in columns:
-                connection.execute("ALTER TABLE transfers ADD COLUMN peer_name TEXT")
-            if "resume_key" not in columns:
-                connection.execute("ALTER TABLE transfers ADD COLUMN resume_key TEXT")
+            for column, kind in ADDED_COLUMNS.items():
+                if column not in columns:
+                    connection.execute(f"ALTER TABLE transfers ADD COLUMN {column} {kind}")
             connection.execute("""
                 CREATE INDEX IF NOT EXISTS idx_transfers_resume_key
                 ON transfers(resume_key) WHERE resume_key IS NOT NULL
@@ -171,7 +182,7 @@ class Database:
         )
 
         values = tuple(
-            transfer.get(column) if column in ("peer_name", "resume_key") else transfer[column]
+            transfer.get(column) if column in ADDED_COLUMNS else transfer[column]
             for column in TRANSFER_COLUMNS
         )
         key = transfer.get("resume_key")

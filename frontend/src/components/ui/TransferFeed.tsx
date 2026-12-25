@@ -1,7 +1,7 @@
 import { ArrowDownLeft, ArrowLeftRight, ArrowUpRight } from "lucide-react";
 import { EmptyState } from "./EmptyState";
 import { SessionCancel } from "./SessionCancel";
-import { formatBytes, formatEta, formatProgress, formatSpeed, progressValue } from "../../services/format";
+import { formatBytes, formatEta, formatFilesDone, formatProgress, formatSpeed, progressValue } from "../../services/format";
 import { transferStatus } from "../../services/transfers";
 import type { BackendView, Peer } from "../../types/backend";
 
@@ -60,7 +60,7 @@ export function TransferFeed({ view, peers }: { view: BackendView; peers: Peer[]
                 <span>{session.peer}</span>
               </div>
               <span className="field-note">
-                {session.direction === "receive" ? "Waiting for file" : "Preparing transfer"}
+                {session.direction === "receive" ? "Waiting for data" : "Preparing transfer"}
               </span>
               <SessionCancel session={session} online={online} />
             </li>
@@ -71,7 +71,8 @@ export function TransferFeed({ view, peers }: { view: BackendView; peers: Peer[]
             const fingerprint = transfer.peer_id ?? job?.peer_id;
             const name = fingerprint && names.get(fingerprint);
             const progress = progressValue(transfer.percentage);
-            const moving = transfer.status === "active" && !transfer.awaiting_receiver;
+            const status = transferStatus(transfer);
+            const moving = status === "Transferring";
             const session = transfer.status === "active" && transfer.session_id
               ? sessions.get(transfer.session_id) : undefined;
             const Icon = receiving ? ArrowDownLeft : ArrowUpRight;
@@ -79,7 +80,7 @@ export function TransferFeed({ view, peers }: { view: BackendView; peers: Peer[]
               <li className="live-row transfer-row" key={transfer.id}>
                 <div className="transfer-heading">
                   <strong title={transfer.filename}>{transfer.filename}</strong>
-                  <span>{transferStatus(transfer)}</span>
+                  <span>{status}</span>
                 </div>
                 {progress !== undefined && !transfer.awaiting_receiver && (
                   <progress aria-label={`Progress for ${transfer.filename}`} max={100} value={progress} />
@@ -88,7 +89,7 @@ export function TransferFeed({ view, peers }: { view: BackendView; peers: Peer[]
                   <span title={transfer.peer}>
                     <Icon size={13} aria-hidden="true" /> {receiving ? "From " : "To "}{name || transfer.peer}
                   </span>
-                  <span>{formatBytes(transfer.transferred_bytes)} / {formatBytes(transfer.total_bytes)} · {formatProgress(progress)}</span>
+                  <span>{transfer.file_count !== null && `${formatFilesDone(transfer.files_done, transfer.file_count)} · `}{formatBytes(transfer.transferred_bytes)} / {formatBytes(transfer.total_bytes)} · {formatProgress(progress)}</span>
                 </div>
                 {moving && <span className="field-note">{formatSpeed(transfer.speed_bps)} · ETA {formatEta(transfer.eta_seconds, transfer.speed_bps)}</span>}
                 {transfer.error && <p className="error-text">{transfer.error}</p>}

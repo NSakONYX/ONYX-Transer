@@ -47,6 +47,7 @@ async def finish_on_cancellation(coroutine):
 
 async def maintain_resume_store(manager):
     while True:
+        manager.clean_partial_folders()
         await asyncio.sleep(15 * 60)
         await manager.refresh_resume_entries()
 

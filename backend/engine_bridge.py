@@ -58,10 +58,10 @@ class EngineBridge:
 
             yield event
 
-    async def storage(self, arguments, directory):
+    async def storage(self, arguments, directory, timeout=8):
         process = await self.start(arguments, {"ONYX_RESUME_DIRECTORY": str(directory)})
         try:
-            async with asyncio.timeout(8):
+            async with asyncio.timeout(timeout):
                 events = [event async for event in self.read_events(process)]
                 code = await process.wait()
         finally:

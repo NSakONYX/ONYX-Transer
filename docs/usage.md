@@ -11,6 +11,16 @@ Install the desktop application using the [installation guide](installation.md),
 
 The pairing panel appears on every tab. **Allow incoming LAN pairing requests** in **Settings** controls the pairing listener. The file receiver and incoming pairing have separate settings.
 
+## Send files and folders
+
+In **Transfer**, drop files and folders on the window or use **Select files** and **Select folders**. Both can be combined in one selection. Selected files share one session with up to 256 files. Every folder is sent in a session of its own, which counts towards the outgoing session limit in **Settings**.
+
+A folder is scanned when you add it and again when you send it. The list shows its size, the number of files and the links and special files that will be skipped, because links are never followed. A folder cannot be sent if it contains a name that Windows, Linux and macOS cannot all store, or an entry that cannot be read. The list names the first such entry. Empty folders and modification times of files are kept. File permissions and other attributes are not. A folder can hold up to 100,000 entries and 1 TiB in at most 64 levels.
+
+The recipient accepts a folder once. If its name is already taken in the receive directory, the folder is saved with a number after the name. Nothing is ever merged or replaced. Both devices need a version of ONYX Transfer that supports folders.
+
+An interrupted transfer stays under **Partial transfers** for seven days. The sender can resume it, also after both apps have been restarted, and the recipient must accept it again. Saved data is checked before the transfer continues. A folder can be resumed only while its contents are unchanged. **Discard** deletes the saved data.
+
 ## Receive files
 
 The app receives files from paired devices while it is open. **Transfer** and **Devices** show the current status under **Incoming transfers**. Unpaired devices are refused before a request appears, and nothing is saved without your approval. A request expires after 60 seconds.

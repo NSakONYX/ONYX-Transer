@@ -4,7 +4,7 @@ import { X } from "lucide-react";
 import { useBackend } from "../../context/BackendProvider";
 import { requestElementId } from "../../hooks/useNotificationFocus";
 import { backendApi, describeError } from "../../services/backend";
-import { formatBytes } from "../../services/format";
+import { formatBytes, formatFiles } from "../../services/format";
 import type { IncomingRequest, RequestResult } from "../../types/backend";
 import { SessionCancel } from "./SessionCancel";
 
@@ -102,8 +102,12 @@ export function IncomingTransfers() {
                 <div className="file-details">
                   <strong title={request.filename}>{request.filename}</strong>
                   {request.resuming && <span>Resume requested</span>}
-                  <span title={request.peer_id}>{sender?.name ?? identity} · Verified TLS identity · {formatBytes(request.total_bytes)}</span>
+                  <span title={request.peer_id}>{sender?.name ?? identity} · Verified TLS identity · {
+                    request.file_count !== null && `Folder with ${formatFiles(request.file_count)} · `}{formatBytes(request.total_bytes)}</span>
                   {request.receive_directory && <span title={request.receive_directory}>Save to {request.receive_directory}</span>}
+                  {request.saved_name && request.saved_name !== request.filename && (
+                    <span title={request.saved_name}>The name is taken. The folder will be saved as {request.saved_name}</span>
+                  )}
                   {decision?.error && <span className="error-text" role="alert">{decision.error}</span>}
                 </div>
                 <div className="button-group">

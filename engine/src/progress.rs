@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use crate::events::{
+    Direction,
     Event,
     TransferInfo,
     emit,
@@ -18,6 +19,8 @@ pub struct TransferProgress<'a> {
     start_time: Instant,
     last_update: Instant,
     recent: VecDeque<(Instant, u64)>,
+    /// Complete files of a folder.
+    files_done: Option<u32>,
 }
 
 impl<'a> TransferProgress<'a> {
@@ -31,7 +34,25 @@ impl<'a> TransferProgress<'a> {
             start_time: now,
             last_update: now,
             recent: VecDeque::from([(now, offset)]),
+            files_done: None,
         }
+    }
+
+    /// Progress of a folder, whose files share one total.
+    pub fn of_folder(info: &'a TransferInfo, offset: u64, files_done: u32) -> Self {
+        Self {
+            files_done: Some(files_done),
+            ..Self::new(info, offset)
+        }
+    }
+
+    pub fn direction(&self) -> Direction {
+        self.info.direction
+    }
+
+    pub fn file_done(&mut self) {
+        self.files_done = self.files_done.map(|files| files + 1);
+        self.update(0);
     }
 
     pub fn update(&mut self, bytes: u64) {
@@ -89,6 +110,7 @@ impl<'a> TransferProgress<'a> {
             percentage: self.percentage(),
             speed_bps: speed,
             eta_seconds: self.eta(speed),
+            files_done: self.files_done,
         });
     }
 
@@ -111,7 +133,6 @@ fn speed(bytes: u64, time: Duration) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::events::Direction;
 
     #[test]
     fn speed_and_eta_follow_a_change() {

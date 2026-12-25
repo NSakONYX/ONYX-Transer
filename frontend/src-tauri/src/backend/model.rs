@@ -177,6 +177,9 @@ pub struct Transfer {
     pub error: Option<String>,
     #[serde(default)]
     pub awaiting_receiver: bool,
+    /// Only folders have these counts.
+    pub file_count: Option<u32>,
+    pub files_done: Option<u32>,
 }
 
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
@@ -218,6 +221,8 @@ pub struct ResumeEntry {
     pub source_available: bool,
     #[serde(default)]
     pub awaiting_receipt: bool,
+    pub file_count: Option<u32>,
+    pub files_done: Option<u32>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -243,6 +248,8 @@ pub struct IncomingRequest {
     pub receive_directory: Option<String>,
     #[serde(default)]
     pub resuming: bool,
+    pub file_count: Option<u32>,
+    pub saved_name: Option<String>,
 }
 
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
@@ -266,6 +273,7 @@ pub struct SendRequest {
     pub address: String,
     pub peer_id: String,
     pub files: Vec<String>,
+    pub folders: Vec<String>,
 }
 
 #[derive(Deserialize, Serialize)]

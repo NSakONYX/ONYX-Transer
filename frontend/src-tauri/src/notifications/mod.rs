@@ -45,7 +45,7 @@ impl Kind {
         match self {
             Self::Transfer => (
                 "Incoming transfer request",
-                "A paired device wants to send you a file. Open ONYX Transfer to review it.",
+                "A paired device wants to send you a file or folder. Open ONYX Transfer to review it.",
             ),
             Self::Pairing => (
                 "Pairing request",

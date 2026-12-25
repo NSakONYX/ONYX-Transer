@@ -32,6 +32,8 @@ class EngineManager:
         self.resume_entries = {}
         self.resume_error = None
         self.resume_scan_lock = asyncio.Lock()
+        self.cleaning = None
+        self.clean_requested = False
 
         self.bridge = EngineBridge()
         self.transfer_manager = TransferManager()
@@ -57,7 +59,7 @@ class EngineManager:
         async with self.lock:
             return await self._start_job(kind, arguments, peer_id)
 
-    async def _start_job(self, kind, arguments, peer_id=None, resume_entry=None):
+    async def _start_job(self, kind, arguments, peer_id=None, resume_entry=None, sessions=1):
         if self.closing:
             raise RuntimeError("Engine manager is shutting down")
 
@@ -71,8 +73,13 @@ class EngineManager:
         if kind == "send":
             active_sends = sum(job["kind"] == "send" for job in active_jobs)
 
-            if active_sends >= self.settings["max_outgoing_sessions"]:
-                raise RuntimeError("Maximum outgoing sessions reached")
+            if active_sends + sessions > self.settings["max_outgoing_sessions"]:
+                raise RuntimeError(
+                    "Maximum outgoing sessions reached"
+                    if sessions == 1
+                    else f"This selection needs {sessions} outgoing sessions, one for "
+                    "every folder. Send fewer folders at once or raise the limit in Settings."
+                )
 
         job_id = uuid4().hex
 
@@ -312,6 +319,9 @@ class EngineManager:
                     "status": "pending",
                     "resuming": event["resuming"],
                     "receive_directory": event["receive_directory"],
+                    "file_count": None,
+                    "saved_name": None,
+                    **event.get("folder", {}),
                 }
 
             case "request_closed":
@@ -504,10 +514,45 @@ class EngineManager:
         receiver_available = job is not None and job["ready"]
         return self.settings["device_name"], receiver_available, self.pairing.available
 
-    async def send_files(self, address, files, peer_id):
-        return await self.start_job(
-            "send", ["client", address, *files], peer_id=peer_id
-        )
+    async def send_files(self, address, files, folders, peer_id):
+        """Send the files in one session and every folder in its own."""
+        commands = [["client", address, *files]] if files else []
+        commands += [["client-folder", address, folder] for folder in folders]
+
+        async def start():
+            job_ids = []
+            try:
+                for index, command in enumerate(commands):
+                    job_ids.append(
+                        await self._start_job(
+                            "send", command, peer_id, sessions=len(commands) - index
+                        )
+                    )
+            except Exception:
+                # Do not send only a part of the selection.
+                await asyncio.gather(*(self.stop_job(job_id) for job_id in job_ids))
+                raise
+            return job_ids
+
+        async with self.lock:
+            return await self._finish_operation(start())
+
+    def clean_partial_folders(self):
+        """Delete discarded and expired folders in the background.
+
+        A large folder takes longer than the user interface waits for an answer.
+        """
+        self.clean_requested = True
+        if not self.closing and (self.cleaning is None or self.cleaning.done()):
+            self.cleaning = asyncio.create_task(self._clean_partial_folders())
+
+    async def _clean_partial_folders(self):
+        while self.clean_requested:
+            self.clean_requested = False
+            try:
+                await self.bridge.storage(["resume-clean"], self.resume_directory, timeout=None)
+            except (OSError, RuntimeError):
+                logger.warning("Could not clean up partial folders", exc_info=True)
 
     async def refresh_resume_entries(self):
         async with self.resume_scan_lock:
@@ -554,10 +599,13 @@ class EngineManager:
             entry = self.resume_entries.get(key)
             if entry is None or entry["address"] is None:
                 raise LookupError("No outgoing partial transfer is available")
+            source = Path(entry["location"])
+            is_folder = entry.get("folder") is not None
             if not entry.get("awaiting_receipt") and not await asyncio.to_thread(
-                Path(entry["location"]).is_file
+                source.is_dir if is_folder else source.is_file
             ):
-                raise ValueError("Source file is missing or unavailable")
+                kind = "folder" if is_folder else "file"
+                raise ValueError(f"Source {kind} is missing or unavailable")
             peer_id = entry["peer_id"]
             address = validate_address(entry["address"])
             for device in self.get_devices():
@@ -587,6 +635,7 @@ class EngineManager:
                     await self.bridge.storage(["resume-discard", key], self.resume_directory)
                 finally:
                     await self.refresh_resume_entries()
+                    self.clean_partial_folders()
 
             await self._finish_operation(discard())
 
@@ -704,6 +753,8 @@ class EngineManager:
                     "busy": self.resume_busy(item["key"]),
                     "source_available": item["source_available"],
                     "awaiting_receipt": item.get("awaiting_receipt", False),
+                    "file_count": (item.get("folder") or {}).get("files"),
+                    "files_done": (item.get("folder") or {}).get("files_done"),
                 }
                 for item in self.resume_entries.values()
             ],
@@ -748,6 +799,9 @@ class EngineManager:
     async def close(self):
         async with self.lock:
             self.closing = True
+            if self.cleaning is not None:
+                # The rest is deleted after the next start.
+                self.cleaning.cancel()
             job_ids = list(self.processes)
             finishing = [
                 task for job_id, task in self.tasks.items() if job_id not in self.processes
@@ -760,6 +814,8 @@ class EngineManager:
             *finishing,
             *(self.stop_job(job_id) for job_id in job_ids),
         )
+        if self.cleaning is not None:
+            await asyncio.gather(self.cleaning, return_exceptions=True)
 
     async def cancel_session(self, session_key):
         async with self.lock:

@@ -94,6 +94,9 @@ export interface Transfer {
   finished_at: string | null;
   error: string | null;
   awaiting_receiver: boolean;
+  /** Only folders have these counts. */
+  file_count: number | null;
+  files_done: number | null;
 }
 
 export interface TransferSession {
@@ -115,6 +118,8 @@ export interface ResumeEntry {
   busy: boolean;
   source_available: boolean;
   awaiting_receipt: boolean;
+  file_count: number | null;
+  files_done: number | null;
 }
 
 export interface CancelReceipt {
@@ -130,6 +135,9 @@ export interface IncomingRequest {
   status: "pending" | "responded";
   receive_directory: string | null;
   resuming: boolean;
+  file_count: number | null;
+  /** Differs from the filename of a folder if that name is already taken. */
+  saved_name: string | null;
 }
 
 export interface RequestResult {
@@ -144,12 +152,21 @@ export interface SelectedFile {
   name: string;
   bytes: number | null;
   error: string | null;
+  folder: SelectedFolder | null;
+}
+
+export interface SelectedFolder {
+  files: number;
+  skipped: number;
+  /** The first skipped entries. */
+  skipped_paths: string[];
 }
 
 export interface SendRequest {
   address: string;
   peer_id: string;
   files: string[];
+  folders: string[];
 }
 
 export interface SendReceipt {

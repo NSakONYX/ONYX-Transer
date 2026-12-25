@@ -62,18 +62,34 @@ export function authenticatedPeers(snapshot: Pick<Snapshot, "jobs" | "transfers"
   return identities;
 }
 
-export function sendBlocker(status: BackendStatus, files: SelectedFile[], device: Device | undefined) {
+/** Files are sent in one session and every folder in its own. */
+export function sendBlocker(status: BackendStatus, files: SelectedFile[], device: Device | undefined,
+  maxSessions = Infinity) {
+  const folders = files.filter((file) => file.folder).length;
+  const loose = files.length - folders;
   if (status !== "connected") return "Connect to the backend to send files.";
-  if (!files.length) return "Add files to send.";
-  if (files.length > MAX_SESSION_FILES) return "A session can contain up to 256 files. Remove files or send smaller batches.";
+  if (!files.length) return "Add files or folders to send.";
+  if (loose > MAX_SESSION_FILES) return "A session can contain up to 256 files. Remove files, send smaller batches or send their folder.";
+  if (folders && folders + (loose ? 1 : 0) > maxSessions) {
+    return `Every folder uses its own outgoing session and the limit is ${maxSessions}. Send fewer folders at once or raise the limit in Settings.`;
+  }
   if (files.some((file) => file.error || file.bytes === null)) return "Resolve the file errors before sending.";
   if (!device) return "Choose a paired device with a discovered local address.";
   return null;
 }
 
+/** Changes to a folder that the user has not seen in the queue yet. */
+export function skipsMore(shown: SelectedFile[], checked: SelectedFile[]) {
+  const known = new Map(shown.map((file) => [file.id, file.folder?.skipped ?? 0]));
+  return checked.some((file) => (file.folder?.skipped ?? 0) > (known.get(file.id) ?? 0));
+}
+
 export function transferStatus(transfer: Transfer) {
   switch (transfer.status) {
-    case "active": return transfer.awaiting_receiver ? "Waiting for receiver" : "Transferring";
+    case "active":
+      if (transfer.awaiting_receiver) return "Waiting for receiver";
+      // The receiver reads a whole folder again before it appears.
+      return transfer.file_count !== null && transfer.percentage >= 100 ? "Verifying" : "Transferring";
     case "completed": return "Completed";
     case "interrupted": return "Interrupted";
     case "cancelled": return "Cancelled";
