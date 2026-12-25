@@ -1,11 +1,13 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
 use std::path::Path;
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
 use crate::approval;
+use crate::diagnostics::{self, Recording, Stage, timed};
 use crate::events::{Direction, Event, TransferInfo, emit};
 use crate::file_limits::{validate_filename, validate_filesize};
 use crate::protocol::{
@@ -21,6 +23,9 @@ use crate::transfer::{BUFFER_SIZE, copy_range, emit_failure, hash_to_hex, is_int
 pub const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(600);
 const DATA_TIMEOUT: Duration = Duration::from_secs(30);
 const CHECKPOINT_INTERVAL: u64 = 8 * 1024 * 1024;
+/// The most data that may follow a checkpoint before it has been saved.
+const CHECKPOINT_LIMIT: u64 = 64 * 1024 * 1024;
+const FAST_CHECKPOINT: Duration = Duration::from_secs(1);
 
 pub fn send_new(
     stream: &mut ClientTls,
@@ -39,13 +44,21 @@ pub fn send_new(
     let path = path.canonicalize()?;
     let size = fs::metadata(&path)?.len();
     validate_filesize(size)?;
-    let mut id = [0; 16];
-    crate::tls::tls_provider()
-        .secure_random
-        .fill(&mut id)
-        .map_err(|_| io::Error::other("Could not generate transfer ID"))?;
-    let key = format!("s-{}", hex(&id));
-    let entry = store.entry(&key)?;
+    let mut attempts = 0;
+    let (key, entry) = loop {
+        let mut id = [0; 16];
+        crate::tls::tls_provider()
+            .secure_random
+            .fill(&mut id)
+            .map_err(|_| io::Error::other("Could not generate transfer ID"))?;
+        let key = format!("s-{}", hex(&id));
+        attempts += 1;
+        match store.entry(&key) {
+            // Another process sends a transfer that shares the lock file of this ID.
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock && attempts < 16 => {}
+            entry => break (key, entry?),
+        }
+    };
     let metadata = Metadata::new(
         key,
         filename.to_owned(),
@@ -68,6 +81,7 @@ pub fn send_file(
 ) -> io::Result<()> {
     let peer = stream.sock.peer_addr()?.to_string();
     let info = transfer_info(session.id, &metadata, Direction::Send, &peer);
+    let _recording = Recording::start(&info);
     let mut retained = resume;
     let mut unavailable = false;
     let recover = resume && stream.conn.alpn_protocol() == Some(RECEIPT_ALPN);
@@ -133,9 +147,12 @@ pub fn send_file(
             transfer: &info,
             offset,
         });
-        copy_range(&mut file, stream, &info, &mut hasher, offset, |_, _, _| {
+        diagnostics::copy_started(&stream.sock);
+        let copied = copy_range(&mut file, stream, &info, &mut hasher, offset, |_, _| {
             session.check()
-        })?;
+        });
+        diagnostics::copy_finished(&stream.sock);
+        copied?;
         if file.read(&mut [0_u8; 1])? != 0 || digest(&hasher) != actual {
             return Err(source_changed());
         }
@@ -228,7 +245,7 @@ pub fn receive_file(
     validate_filesize(header.filesize)?;
     let resume = receive_resume_header(stream)?;
     let key = format!("r-{peer_id}-{}", hex(&resume.id));
-    let entry = store.entry(&key).inspect_err(|_| {
+    let entry = store.wait_for_entry(&key).inspect_err(|_| {
         let _ = send_status(stream, TransferStatus::Rejected);
     })?;
     let matches_offer = |metadata: &Metadata| {
@@ -331,6 +348,7 @@ pub fn receive_file(
     );
     info.resume_key = Some(key.clone());
     info.peer_id = Some(peer_id.to_owned());
+    let _recording = Recording::start(&info);
     let mut approved = false;
     let mut publishing = false;
     let mut failure_status = TransferStatus::Rejected;
@@ -410,23 +428,20 @@ pub fn receive_file(
             offset,
         });
         let mut written = offset;
-        let copied = copy_range(
+        diagnostics::copy_started(&stream.sock);
+        let copied = copy_with_checkpoints(
             stream,
             &mut file,
             &info,
             &mut hasher,
-            offset,
-            |file, position, hash| {
+            &entry,
+            metadata,
+            |position| {
                 written = position;
-                session.check()?;
-                if position > metadata.offset
-                    && (metadata.offset == 0 || position - metadata.offset >= CHECKPOINT_INTERVAL)
-                {
-                    checkpoint(&entry, metadata, file, position, hash)?;
-                }
-                Ok(())
+                session.check()
             },
         );
+        diagnostics::copy_finished(&stream.sock);
         let received = copied.and_then(|()| {
             let mut trailer = [0; 32];
             stream.read_exact(&mut trailer)?;
@@ -436,7 +451,9 @@ pub fn receive_file(
         let trailer = match received {
             Err(error) => {
                 if is_interruption(&error) && written > metadata.offset && session.check().is_ok() {
-                    checkpoint(&entry, metadata, &file, written, &hasher)?;
+                    metadata.offset = written;
+                    metadata.prefix_sha256 = digest(&hasher);
+                    checkpoint(&entry, metadata, &file)?;
                 }
                 return Err(error);
             }
@@ -450,7 +467,7 @@ pub fn receive_file(
                 "SHA-256 integrity verification failed",
             ));
         }
-        file.sync_all()?;
+        timed(Stage::DataSync, || file.sync_all())?;
         file.rewind()?;
         let verified = hash_prefix(&mut file, metadata.total_bytes, session).map_err(|error| {
             if error.kind() == io::ErrorKind::UnexpectedEof {
@@ -567,17 +584,99 @@ fn cleanup_published_part(entry: &Entry<'_>, metadata: &Metadata) {
     }
 }
 
-fn checkpoint(
+/// Checkpoints are saved on another thread, because copying would otherwise stop
+/// for every disk flush. Only one runs at a time, so a disk with slow flushes gets
+/// fewer of them. A crash never loses more than twice the limit. All checkpoints
+/// have ended when this returns.
+fn copy_with_checkpoints(
+    reader: &mut impl Read,
+    file: &mut File,
+    info: &TransferInfo,
+    hasher: &mut Sha256,
     entry: &Entry<'_>,
     metadata: &mut Metadata,
-    file: &File,
-    offset: u64,
-    hash: &Sha256,
+    mut advanced: impl FnMut(u64) -> io::Result<()>,
 ) -> io::Result<()> {
-    file.sync_data()?;
-    metadata.offset = offset;
-    metadata.prefix_sha256 = digest(hash);
-    entry.save(metadata)
+    let offset = metadata.offset;
+    // Windows runs the operations of one handle in turn, so writing would still
+    // wait for a flush of the same handle.
+    let flushed = if metadata.total_bytes - offset >= CHECKPOINT_INTERVAL {
+        let flushed = open_incoming_file(&entry.part_path(metadata), true)?;
+        if file_identity(&flushed)? != file_identity(file)? {
+            return Err(invalid_partial());
+        }
+        Some(flushed)
+    } else {
+        None
+    };
+
+    thread::scope(|scope| {
+        let mut scheduled = offset;
+        let mut limit = CHECKPOINT_INTERVAL;
+        let mut running: Option<Checkpoint<'_>> = None;
+        let copied = copy_range(reader, file, info, hasher, offset, |position, hash| {
+            advanced(position)?;
+            let Some(flushed) = &flushed else {
+                return Ok(());
+            };
+            let busy = running.as_ref().is_some_and(|last| !last.is_finished());
+            if position - scheduled < if busy { limit } else { CHECKPOINT_INTERVAL } {
+                return Ok(());
+            }
+            if let Some(previous) = running.take() {
+                let (saved, time) = timed(Stage::CheckpointWait, || joined(previous))?;
+                *metadata = saved;
+                limit = next_limit(limit, time);
+            }
+            scheduled = position;
+            let mut next = metadata.clone();
+            next.offset = position;
+            next.prefix_sha256 = digest(hash);
+            let recording = diagnostics::current();
+            running = Some(thread::Builder::new().spawn_scoped(scope, move || {
+                diagnostics::adopt(recording);
+                let start = Instant::now();
+                checkpoint(entry, &next, flushed)?;
+                Ok((next, start.elapsed()))
+            })?);
+            Ok(())
+        });
+        let saved = match running {
+            Some(last) => {
+                timed(Stage::CheckpointWait, || joined(last)).map(|(saved, _)| *metadata = saved)
+            }
+            None => Ok(()),
+        };
+        copied.and(saved)
+    })
+}
+
+/// The saved metadata and how long saving took.
+type Checkpoint<'scope> = thread::ScopedJoinHandle<'scope, io::Result<(Metadata, Duration)>>;
+
+fn joined(checkpoint: Checkpoint<'_>) -> io::Result<(Metadata, Duration)> {
+    checkpoint
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+/// More data per checkpoint helps when each flush has a fixed cost. When writing
+/// itself is slow, waiting for a large flush could exceed the peer's timeout.
+fn next_limit(limit: u64, time: Duration) -> u64 {
+    let limit = if time < FAST_CHECKPOINT {
+        limit * 2
+    } else {
+        limit / 2
+    };
+    limit.clamp(CHECKPOINT_INTERVAL, CHECKPOINT_LIMIT)
+}
+
+/// The file must be durable before a manifest claims so.
+fn checkpoint(entry: &Entry<'_>, metadata: &Metadata, file: &File) -> io::Result<()> {
+    timed(Stage::Checkpoint, || {
+        timed(Stage::DataSync, || file.sync_data())?;
+        entry.save(metadata)
+    })
 }
 
 fn open_part(path: &Path, metadata: &Metadata) -> io::Result<File> {
@@ -685,8 +784,8 @@ fn hash_prefix(file: &mut File, mut size: u64, session: &Session) -> io::Result<
     while size != 0 {
         session.check()?;
         let wanted = size.min(BUFFER_SIZE as u64) as usize;
-        file.read_exact(&mut buffer[..wanted])?;
-        hash.update(&buffer[..wanted]);
+        timed(Stage::DiskRead, || file.read_exact(&mut buffer[..wanted]))?;
+        timed(Stage::Hash, || hash.update(&buffer[..wanted]));
         size -= wanted as u64;
     }
     Ok(hash)
@@ -740,4 +839,92 @@ fn completed(info: &TransferInfo, hash: &[u8; 32]) {
         transfer: info,
         sha256: &hash_to_hex(hash),
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY_ID: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    /// Copy `available` of `total` bytes. Returns the outcome, the metadata known
+    /// to the transfer and the saved one.
+    fn copy(
+        available: u64,
+        total: u64,
+        change: impl FnOnce(&mut Metadata),
+    ) -> (io::Result<()>, u64, Metadata, Metadata) {
+        let temporary = tempfile::tempdir().unwrap();
+        let store = Store::at(&temporary.path().join("resume")).unwrap();
+        let peer = "a".repeat(64);
+        let key = format!("r-{peer}-{KEY_ID}");
+        let entry = store.entry(&key).unwrap();
+        let location = temporary.path().canonicalize().unwrap();
+        let mut metadata =
+            Metadata::new(key, "file.bin".into(), peer, total, [0; 32], location, None);
+        entry.create(&metadata).unwrap();
+        let mut file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(entry.part_path(&metadata))
+            .unwrap();
+        change(&mut metadata);
+
+        let info = transfer_info(1, &metadata, Direction::Receive, "test");
+        let mut position = 0;
+        let result = copy_with_checkpoints(
+            &mut io::repeat(7).take(available),
+            &mut file,
+            &info,
+            &mut Sha256::new(),
+            &entry,
+            &mut metadata,
+            |bytes| {
+                position = bytes;
+                Ok(())
+            },
+        );
+        let saved = entry.load().unwrap();
+        file.rewind().unwrap();
+        let mut prefix = Sha256::new();
+        io::copy(&mut (&file).take(saved.offset), &mut prefix).unwrap();
+        assert_eq!(digest(&prefix), saved.prefix_sha256);
+        (result, position, metadata, saved)
+    }
+
+    #[test]
+    fn checkpoints_have_ended_when_copying_ends() {
+        let available = CHECKPOINT_LIMIT + CHECKPOINT_INTERVAL + 1000;
+        let (result, position, metadata, saved) = copy(available, 2 * available, |_| {});
+
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(position, available);
+        // Even a slow disk has started a second one by now.
+        assert!(saved.offset > CHECKPOINT_INTERVAL);
+        assert_eq!(metadata.offset, saved.offset);
+        assert_eq!(metadata.prefix_sha256, saved.prefix_sha256);
+    }
+
+    #[test]
+    fn only_a_disk_with_fast_checkpoints_gets_fewer_of_them() {
+        let mut limit = CHECKPOINT_INTERVAL;
+        for expected in [2, 4, 8, 8] {
+            limit = next_limit(limit, Duration::from_millis(400));
+            assert_eq!(limit, expected * CHECKPOINT_INTERVAL);
+        }
+        for expected in [4, 2, 1, 1] {
+            limit = next_limit(limit, Duration::from_secs(3));
+            assert_eq!(limit, expected * CHECKPOINT_INTERVAL);
+        }
+    }
+
+    #[test]
+    fn failed_checkpoint_stops_the_transfer() {
+        let total = 4 * CHECKPOINT_INTERVAL;
+        let (result, _, metadata, saved) = copy(total, total, |metadata| metadata.version = 0);
+
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!((metadata.offset, saved.offset), (0, 0));
+    }
 }

@@ -61,6 +61,7 @@ def parse_args():
         command.add_argument("--report", type=Path, required=True, help="New results JSON file")
         command.add_argument("--scenario", choices=("transfer", "cancel", "resume"), default="transfer")
         command.add_argument("--timeout", type=positive_int, default=14400, help="Maximum run time in seconds")
+        command.add_argument("--diagnostics", action="store_true", help="Record where the engine spends its time")
         if role == "receive":
             command.add_argument("destination", type=Path, help="Empty directory for this run")
             command.add_argument("--approve", action="store_true", help="Approve this peer's matching manifest files")
@@ -84,7 +85,7 @@ def run_network(args):
     from .scenarios import Measurements, check_integrity, receive, send
 
     engine = args.engine or Path(os.environ.get("ONYX_ENGINE_PATH", ENGINE))
-    with Backend(args.profile, engine) as backend:
+    with Backend(args.profile, engine, getattr(args, "diagnostics", False)) as backend:
         if args.command == "identity":
             identity = backend.api("identity")
             write_json(args.output, {"format": "onyx-identity", "version": 1, **identity})

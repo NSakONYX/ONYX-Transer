@@ -131,6 +131,15 @@ pub enum Event<'a> {
         transfer: &'a TransferInfo,
     },
 
+    TransferDiagnostics {
+        transfer: &'a TransferInfo,
+        prepare: &'a crate::diagnostics::PhaseReport,
+        copy: &'a crate::diagnostics::PhaseReport,
+        finish: &'a crate::diagnostics::PhaseReport,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tcp: Option<&'a crate::tcp_info::TcpInfo>,
+    },
+
     Error {
         context: &'a str,
         message: &'a str,

@@ -4,6 +4,8 @@ mod server;
 mod client;
 mod protocol;
 mod transfer;
+mod diagnostics;
+mod tcp_info;
 mod progress;
 mod discovery;
 mod events;
@@ -94,7 +96,7 @@ fn run() -> io::Result<()> {
         "resume-discard" if args.len() >= 3 => {
             let store = resume_store::Store::open()?;
             for key in &args[2..] {
-                let entry = store.entry(key)?;
+                let entry = store.wait_for_entry(key)?;
                 let metadata = entry.load()?;
                 entry.remove(&metadata)?;
             }

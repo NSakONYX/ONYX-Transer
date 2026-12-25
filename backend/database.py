@@ -50,6 +50,17 @@ class Database:
 
         return connection
 
+    def hold(self):
+        """Return a connection to keep open while the database is in use.
+
+        SQLite removes its write-ahead log with the last connection. Every saved
+        change would otherwise create, copy and delete the log again.
+        """
+        connection = self.connect()
+        # The log is opened by the first query.
+        connection.execute("SELECT 1 FROM settings").fetchone()
+        return connection
+
     def initialize(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
 

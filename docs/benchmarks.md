@@ -107,6 +107,24 @@ Każda próba dotyczy jednego niepustego pliku. Dobierz rozmiar tak, aby nawet p
 
 Dla małej próby technicznej można dodać u nadawcy `--relay-cut`. Lokalny przekaźnik przekazuje zaszyfrowany strumień i rozłącza pierwsze TCP, gdy przekazana liczba bajtów w kierunku odbiorcy osiąga zadany procent rozmiaru pliku. Wtedy wznowienie startuje automatycznie. Narzut TLS i nagłówków sprawia, że próg jest przybliżony. Wyniki oznacz jako próbę z przekaźnikiem. W macierzy sprzętowej użyj fizycznego przerwania i bezpośredniego połączenia.
 
+## Diagnostyka silnika
+
+Opcja `--diagnostics` w poleceniach `send` i `receive` ustawia `ONYX_DIAGNOSTICS=1` dla silnika. Każdy plik otrzymuje wtedy w raporcie pole `diagnostics` z podziałem na przygotowanie (`prepare`), kopiowanie (`copy`) i finalizację (`finish`). Bez tej opcji silnik nie mierzy tych czasów. Tabela pomiarów ma stały rozmiar i jest zgłaszana raz, na końcu transferu. W trzech próbach po 1 GiB na wariant włączenie pomiaru nie zmieniło przepustowości ponad rozrzut wyników.
+
+| Pole | Znaczenie |
+| --- | --- |
+| `network_read_wait`, `network_write_wait` | Oczekiwanie, aż gniazdo będzie gotowe do odczytu lub zapisu |
+| `socket_read`, `socket_write` | Same wywołania systemowe gniazda |
+| `tls_ms` | Szyfrowanie, obsługa rekordów i kopiowanie buforów: czas TLS bez czterech powyższych pozycji |
+| `disk_read`, `disk_write`, `hash` | Odczyt, zapis i SHA-256 |
+| `checkpoint`, `data_sync` | Cały punkt kontrolny i zawarta w nim synchronizacja danych. W fazie `copy` biegną równolegle z kopiowaniem. |
+| `checkpoint_wait` | Czas, przez który kopiowanie czekało na poprzedni punkt kontrolny |
+| `tcp` | Statystyki systemu dla połączenia w Windows i Linux: RTT, okno, retransmisje oraz czas ograniczenia przez odbiorcę, sieć i nadawcę. Opisują wysyłanie, więc czytaj je u nadawcy. |
+
+Pozycje z polami `count`, `ms` i `longest_ms` podają liczbę operacji, łączny i najdłuższy czas. Niezależnie od tej opcji `copy_rate_mib_per_second` pokazuje przebieg prędkości w czasie, w co najwyżej 512 próbkach.
+
+Gotowa procedura dla dwóch komputerów, z iperf3 i tabelą interpretacji, jest w [diagnostyce sieci lokalnej](lan-diagnostics.md).
+
 ## Odczyt wyników
 
 | Metryka | Pole i zakres |

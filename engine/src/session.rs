@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use polling::{Event as Interest, Events, Poller};
 
+use crate::diagnostics::{Stage, timed};
 use crate::events::{Direction, Event, emit, next_id};
+use crate::tcp_info::{self, TcpInfo};
 
 static ACTIVE: LazyLock<Mutex<HashMap<u64, Arc<Control>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -140,6 +142,10 @@ pub fn cancel(id: u64) {
 
 const SOCKET_KEY: usize = 0;
 
+/// The default upper limit of automatic send buffers on Linux.
+#[cfg(windows)]
+const SEND_BUFFER: usize = 4 * 1024 * 1024;
+
 pub struct Transport {
     socket: TcpStream,
     poller: Arc<Poller>,
@@ -158,6 +164,9 @@ impl Transport {
     ) -> io::Result<Self> {
         // Wait inside the transport so TLS can retain partial reads and writes.
         socket.set_nonblocking(true)?;
+        // Otherwise a message sent in two parts waits for the peer's delayed
+        // acknowledgement of the first one, for every file.
+        let _ = socket.set_nodelay(true);
         let poller = Arc::new(Poller::new()?);
         // SAFETY: Transport owns the socket and deregisters it in Drop.
         unsafe { poller.add(&socket, Interest::none(SOCKET_KEY))? };
@@ -179,6 +188,16 @@ impl Transport {
         })
     }
 
+    /// Prepare the connection for sending file data.
+    ///
+    /// Windows does not always grow its automatic send buffer. A connection is
+    /// then limited to about 128 KiB per round trip, whatever its bandwidth. An
+    /// explicit size would turn working automatic tuning off on other systems.
+    pub fn enlarge_send_buffer(&self) {
+        #[cfg(windows)]
+        let _ = socket2::SockRef::from(&self.socket).set_send_buffer_size(SEND_BUFFER);
+    }
+
     /// Limit all reads and writes together. Unlike the timeouts, traffic does
     /// not extend this deadline.
     pub fn set_deadline(&mut self, deadline: Option<Instant>) {
@@ -187,6 +206,10 @@ impl Transport {
 
     pub fn peer_addr(&self) -> io::Result<SocketAddr> {
         self.socket.peer_addr()
+    }
+
+    pub fn tcp_info(&self) -> Option<TcpInfo> {
+        tcp_info::read(&self.socket)
     }
 
     pub fn replace_read_timeout(&mut self, timeout: Duration) -> Duration {
@@ -199,6 +222,11 @@ impl Transport {
         timeout: Duration,
         mut operation: impl FnMut(&TcpStream) -> io::Result<T>,
     ) -> io::Result<T> {
+        let (transferring, waiting) = if interest.readable {
+            (Stage::SocketRead, Stage::NetworkReadWait)
+        } else {
+            (Stage::SocketWrite, Stage::NetworkWriteWait)
+        };
         let now = Instant::now();
         let mut deadline = now + timeout;
         if let Some(limit) = self.deadline {
@@ -212,14 +240,16 @@ impl Transport {
             if let Some(control) = &self.control {
                 check_state(*control.state.lock().unwrap())?;
             }
-            match operation(&self.socket) {
+            match timed(transferring, || operation(&self.socket)) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     if Instant::now() >= deadline {
                         return Err(io::Error::from(io::ErrorKind::TimedOut));
                     }
                     self.poller.modify(&self.socket, interest)?;
                     self.events.clear();
-                    self.poller.wait_deadline(&mut self.events, deadline)?;
+                    timed(waiting, || {
+                        self.poller.wait_deadline(&mut self.events, deadline)
+                    })?;
                 }
                 result => return result,
             }

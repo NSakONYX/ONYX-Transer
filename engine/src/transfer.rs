@@ -1,10 +1,12 @@
 use std::fs;
 use std::io::{self, Read, Write};
 use crate::approval;
+use crate::diagnostics::{Stage, timed};
 use crate::file_limits::{validate_filename, validate_filesize};
 use crate::session::Session;
 use crate::tls::ServerTls;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 
 use crate::protocol::{
@@ -22,7 +24,9 @@ use crate::events::{
 
 use crate::progress::TransferProgress;
 
-pub const BUFFER_SIZE: usize = 64 * 1024;
+pub const BUFFER_SIZE: usize = 256 * 1024;
+/// Keeps progress and checkpoints regular when data arrives slowly.
+const FILL_LIMIT: Duration = Duration::from_millis(100);
 
 pub fn receive_file(
     stream: &mut ServerTls,
@@ -163,56 +167,82 @@ fn copy_with_progress(
     check: impl Fn() -> io::Result<()>,
 ) -> io::Result<[u8; 32]> {
     let mut hasher = Sha256::new();
-    copy_range(reader, writer, info, &mut hasher, 0, |_, _, _| check())?;
+    copy_range(reader, writer, info, &mut hasher, 0, |_, _| check())?;
     Ok(hasher.finalize().into())
 }
 
-pub fn copy_range<W: Write>(
+/// Read until the buffer is full. A TLS stream returns at most one record at a
+/// time, and writing every record to the disk separately is slow. An error is
+/// returned beside the data that arrived before it.
+fn fill(reader: &mut impl Read, buffer: &mut [u8]) -> (usize, Option<io::Error>) {
+    let start = Instant::now();
+    let mut filled = 0;
+    while filled < buffer.len() {
+        match reader.read(&mut buffer[filled..]) {
+            Ok(0) => break,
+            Ok(bytes) => filled += bytes,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return (filled, Some(error)),
+        }
+        if start.elapsed() >= FILL_LIMIT {
+            break;
+        }
+    }
+    (filled, None)
+}
+
+pub fn copy_range(
     reader: &mut impl Read,
-    writer: &mut W,
+    writer: &mut impl Write,
     info: &TransferInfo,
     hasher: &mut Sha256,
     offset: u64,
-    mut checkpoint: impl FnMut(&mut W, u64, &Sha256) -> io::Result<()>,
+    mut checkpoint: impl FnMut(u64, &Sha256) -> io::Result<()>,
 ) -> io::Result<()> {
+    let (reading, writing) = match info.direction {
+        Direction::Send => (Stage::DiskRead, Stage::TlsWrite),
+        Direction::Receive => (Stage::TlsRead, Stage::DiskWrite),
+    };
     let mut buffer = vec![0u8; BUFFER_SIZE];
     let mut transferred = offset;
     let mut progress = TransferProgress::new(info, offset);
+    let mut failure = None;
 
     while transferred < info.total_bytes {
-        checkpoint(writer, transferred, hasher)?;
+        checkpoint(transferred, hasher)?;
+        if let Some(error) = failure {
+            return Err(error);
+        }
         let remaining = info.total_bytes - transferred;
 
         let bytes_to_read =
             remaining.min(BUFFER_SIZE as u64) as usize;
 
-        let bytes_read = match reader.read(&mut buffer[..bytes_to_read]) {
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            result => result?,
-        };
+        let (bytes_read, error) = timed(reading, || fill(reader, &mut buffer[..bytes_to_read]));
 
         if bytes_read == 0 {
-            return Err(io::Error::new(
+            return Err(error.unwrap_or_else(|| io::Error::new(
                 match info.direction {
                     Direction::Send => io::ErrorKind::InvalidData,
                     Direction::Receive => io::ErrorKind::UnexpectedEof,
                 },
                 "Incomplete file transfer",
-            ));
+            )));
         }
+        failure = error;
 
         let chunk = &buffer[..bytes_read];
 
-        writer.write_all(chunk)?;
+        timed(writing, || writer.write_all(chunk))?;
 
-        hasher.update(chunk);
+        timed(Stage::Hash, || hasher.update(chunk));
 
         transferred += bytes_read as u64;
 
         progress.update(bytes_read as u64);
     }
 
-    checkpoint(writer, transferred, hasher)?;
+    checkpoint(transferred, hasher)?;
     progress.finish();
     Ok(())
 }
@@ -308,6 +338,51 @@ mod tests {
     }
 
     #[test]
+    fn small_records_are_written_together_even_before_an_error() {
+        struct Records(usize);
+
+        impl Read for Records {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                if self.0 == 0 {
+                    return Err(io::ErrorKind::ConnectionReset.into());
+                }
+                self.0 -= 1;
+                buffer[..1000].fill(7);
+                Ok(1000)
+            }
+        }
+
+        struct Writes(Vec<usize>);
+
+        impl Write for Writes {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                assert!(data.iter().all(|byte| *byte == 7));
+                self.0.push(data.len());
+                Ok(data.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut destination = Writes(Vec::new());
+        let mut hasher = Sha256::new();
+        let info = TransferInfo::new(1, "test.bin", 10_000, Direction::Receive, "test");
+        let mut position = 0;
+        let error = copy_range(&mut Records(3), &mut destination, &info, &mut hasher, 0, |bytes, _| {
+            position = bytes;
+            Ok(())
+        })
+        .unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+        assert_eq!(destination.0, [3000]);
+        assert_eq!(position, 3000);
+        assert_eq!(hasher.finalize(), Sha256::digest([7; 3000]));
+    }
+
+    #[test]
     fn streams_only_the_tail_of_a_large_file() {
         let offset = 5 * 1024_u64.pow(3) + 1;
         let mut source = &b"tail"[..];
@@ -315,7 +390,7 @@ mod tests {
         let mut hasher = Sha256::new();
         let info = TransferInfo::new(1, "large.bin", offset + 4, Direction::Receive, "test");
         let mut checkpoints = Vec::new();
-        copy_range(&mut source, &mut destination, &info, &mut hasher, offset, |_, position, _| {
+        copy_range(&mut source, &mut destination, &info, &mut hasher, offset, |position, _| {
             checkpoints.push(position);
             Ok(())
         }).unwrap();

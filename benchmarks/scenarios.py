@@ -1,5 +1,7 @@
 import time
 from contextlib import nullcontext
+from itertools import pairwise
+from statistics import fmean, median
 
 from .datasets import MIB, hash_file, require_space, source_files
 from .relay import CutRelay
@@ -13,6 +15,44 @@ TERMINAL = {
 }
 
 
+MAX_RATE_SAMPLES = 512
+
+
+class RateSamples:
+    """Copying speed over time, at a resolution of at least one second."""
+
+    def __init__(self, at, position):
+        self.interval = 1.0
+        self.points = [(at, position)]
+
+    def add(self, at, position):
+        if at - self.points[-1][0] < self.interval:
+            return
+        self.points.append((at, position))
+        if len(self.points) > MAX_RATE_SAMPLES:
+            self.points = self.points[::2]
+            self.interval *= 2
+
+    def report(self):
+        rates = [
+            (after[1] - before[1]) / MIB / (after[0] - before[0])
+            for before, after in pairwise(self.points)
+        ]
+        if len(rates) < 4:
+            return None
+        ordered = sorted(rates)
+        quarter = len(rates) // 4
+        return {
+            "minimum_interval_seconds": self.interval,
+            "slowest": ordered[0],
+            "median": median(ordered),
+            "fastest": ordered[-1],
+            "first_quarter_mean": fmean(rates[:quarter]),
+            "last_quarter_mean": fmean(rates[-quarter:]),
+            "samples": [round(rate, 2) for rate in rates],
+        }
+
+
 class Measurements:
     def __init__(self, direction, files, peer):
         self.direction = direction
@@ -23,6 +63,7 @@ class Measurements:
         self.attempts = {}
         self.sessions = {}
         self.last_print = {}
+        self.rates = {}
 
     def observe(self, message):
         event = message["data"]
@@ -57,9 +98,11 @@ class Measurements:
         elif event_type == "transfer_started":
             row.update(copy_start_at=at, offset_bytes=event["offset"], last_progress_at=at,
                        last_reported_position_bytes=event["offset"])
+            self.rates[key] = RateSamples(at, event["offset"])
         elif event_type == "transfer_progress" and "copy_start_at" in row:
             position = event["transferred_bytes"]
             row.update(last_progress_at=at, last_reported_position_bytes=position)
+            self.rates[key].add(at, position)
             percentage = event["percentage"]
             if at - self.last_print.get(key, float("-inf")) >= 1 or percentage == 100:
                 print(f"{self.direction} {name}: {percentage:.1f}%", flush=True)
@@ -69,6 +112,10 @@ class Measurements:
                 copied = position - row["offset_bytes"]
                 if copied and event["speed_bps"] > 0:
                     row["copy_engine_seconds"] = copied / event["speed_bps"]
+        elif event_type == "transfer_diagnostics":
+            row["diagnostics"] = {
+                name: event[name] for name in ("prepare", "copy", "finish", "tcp") if name in event
+            }
         elif event_type in TERMINAL:
             row.update(status=TERMINAL[event_type], terminal_at=at, engine_sha256=event.get("sha256"),
                        error=event.get("message"))
@@ -90,8 +137,10 @@ class Measurements:
         rows = []
         edges = []
         exact_payload = 0
-        for attempt in self.attempts.values():
+        for key, attempt in self.attempts.items():
             row = attempt.copy()
+            if key in self.rates:
+                row["copy_rate_mib_per_second"] = self.rates[key].report()
             start = row.get("copy_start_at")
             end = row.get("copy_end_at")
             terminal = row.get("terminal_at")

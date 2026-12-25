@@ -18,6 +18,8 @@ use crate::session::{self, Session};
 use crate::tls::ServerTls;
 
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+/// Every file waits this long for its decision to be noticed.
+const DECISION_POLL: Duration = Duration::from_millis(10);
 
 type PendingRequests = HashMap<u64, SyncSender<bool>>;
 
@@ -126,7 +128,7 @@ pub fn request(
         resuming,
     });
 
-    let read_timeout = stream.sock.replace_read_timeout(Duration::from_millis(100));
+    let read_timeout = stream.sock.replace_read_timeout(DECISION_POLL);
     let deadline = Instant::now() + Duration::from_secs(60);
     let decision = (|| -> io::Result<Option<bool>> {
         while Instant::now() < deadline {

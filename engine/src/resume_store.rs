@@ -1,7 +1,9 @@
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -15,6 +17,17 @@ const MAX_ACKNOWLEDGED: usize = 4096;
 const MAX_RECEIPTS: usize = 512;
 const MAX_RESERVED: u64 = 1024_u64.pow(4);
 const SCHEMA: u8 = 1;
+const LOCK_WAIT: Duration = Duration::from_secs(1);
+
+/// Transfers locked by this process. Those that share a lock file also share its
+/// lock, so only the same transfer is ever reported as already in use.
+static LOCKED: Mutex<Vec<Locked>> = Mutex::new(Vec::new());
+
+struct Locked {
+    path: PathBuf,
+    key: String,
+    file: Arc<File>,
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -105,7 +118,16 @@ pub struct Store {
 pub struct Entry<'a> {
     store: &'a Store,
     key: String,
-    _lock: File,
+    lock: PathBuf,
+}
+
+impl Drop for Entry<'_> {
+    fn drop(&mut self) {
+        LOCKED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|locked| locked.path != self.lock || locked.key != self.key);
+    }
 }
 
 impl Store {
@@ -114,7 +136,11 @@ impl Store {
             Some(path) => PathBuf::from(path),
             None => std::env::current_dir()?.join(".onyx-resume"),
         };
-        fs::create_dir_all(&root)?;
+        Self::at(&root)
+    }
+
+    pub fn at(root: &Path) -> io::Result<Self> {
+        fs::create_dir_all(root)?;
         let root = root.canonicalize()?;
         let namespace = hex(&Sha256::digest(root.as_os_str().as_encoded_bytes())[..16]);
         Ok(Self { root, namespace })
@@ -130,18 +156,57 @@ impl Store {
         // A bounded lock table avoids leaving one lock file for every transfer.
         let hash = Sha256::digest(key);
         let bucket = format!("{:03x}", u16::from_be_bytes([hash[0], hash[1]]) & 0x0fff);
-        let lock = self.lock_file(&format!("{bucket}.lock"))?;
-        match lock.try_lock() {
-            Ok(()) => Ok(Entry {
-                store: self,
-                key: key.to_owned(),
-                _lock: lock,
-            }),
-            Err(TryLockError::WouldBlock) => Err(io::Error::new(
+        let name = format!("{bucket}.lock");
+        let path = self.root.join(&name);
+        let in_use = || {
+            io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "Partial transfer is already in use",
-            )),
-            Err(TryLockError::Error(error)) => Err(error),
+            )
+        };
+        let mut locked = LOCKED.lock().unwrap_or_else(PoisonError::into_inner);
+        if locked
+            .iter()
+            .any(|other| other.path == path && other.key == key)
+        {
+            return Err(in_use());
+        }
+        let shared = locked.iter().find(|other| other.path == path);
+        let file = if let Some(other) = shared {
+            other.file.clone()
+        } else {
+            let file = self.lock_file(&name)?;
+            match file.try_lock() {
+                Ok(()) => Arc::new(file),
+                Err(TryLockError::WouldBlock) => return Err(in_use()),
+                Err(TryLockError::Error(error)) => return Err(error),
+            }
+        };
+        locked.push(Locked {
+            path: path.clone(),
+            key: key.to_owned(),
+            file,
+        });
+        Ok(Entry {
+            store: self,
+            key: key.to_owned(),
+            lock: path,
+        })
+    }
+
+    /// Like `entry`, but wait for a short use to end. Listing the store in
+    /// another process locks every transfer for a moment.
+    pub fn wait_for_entry(&self, key: &str) -> io::Result<Entry<'_>> {
+        let deadline = Instant::now() + LOCK_WAIT;
+        loop {
+            match self.entry(key) {
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                result => return result,
+            }
         }
     }
 
@@ -483,8 +548,10 @@ fn read_metadata(path: &Path, key: &str) -> io::Result<Metadata> {
             "Invalid metadata file",
         ));
     }
-    let reader = File::open(path)?.take(16 * 1024);
-    let metadata: Metadata = serde_json::from_reader(reader)?;
+    // A JSON reader would ask an unbuffered file for every byte separately.
+    let mut data = Vec::new();
+    File::open(path)?.take(16 * 1024).read_to_end(&mut data)?;
+    let metadata: Metadata = serde_json::from_slice(&data)?;
     metadata.validate(key)?;
     Ok(metadata)
 }
@@ -546,7 +613,6 @@ mod tests {
     fn checkpoint_waits_for_the_quota_scan_to_close_the_manifest() {
         use std::os::windows::fs::OpenOptionsExt;
         use std::sync::mpsc;
-        use std::thread;
         use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
 
         let temporary = tempfile::tempdir().unwrap();
@@ -589,6 +655,58 @@ mod tests {
             result.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
         });
         assert_eq!(entry.load().unwrap().offset, 3);
+    }
+
+    #[test]
+    fn different_transfers_can_share_a_lock_file() {
+        let temporary = tempfile::tempdir().unwrap();
+        let store = Store::at(temporary.path()).unwrap();
+        let bucket = |key: &str| {
+            let hash = Sha256::digest(key);
+            u16::from_be_bytes([hash[0], hash[1]]) & 0x0fff
+        };
+        let first = format!("s-{:032x}", 0);
+        let second = (1..)
+            .map(|id| format!("s-{id:032x}"))
+            .find(|key| bucket(key) == bucket(&first))
+            .unwrap();
+
+        let one = store.entry(&first).unwrap();
+        let two = store.entry(&second).unwrap();
+        for key in [&first, &second] {
+            let error = store.entry(key).err().unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        }
+        drop(one);
+        let lock = store
+            .lock_file(&format!("{:03x}.lock", bucket(&first)))
+            .unwrap();
+        // The second transfer still keeps other processes out.
+        assert!(matches!(lock.try_lock(), Err(TryLockError::WouldBlock)));
+        assert!(store.entry(&first).is_ok());
+        drop(two);
+        lock.try_lock().unwrap();
+    }
+
+    #[test]
+    fn short_use_by_another_process_is_waited_out() {
+        let temporary = tempfile::tempdir().unwrap();
+        let store = Store::at(temporary.path()).unwrap();
+        let key = format!("s-{}", "b".repeat(32));
+        let hash = Sha256::digest(&key);
+        let bucket = u16::from_be_bytes([hash[0], hash[1]]) & 0x0fff;
+        // A separate handle stands for another process.
+        let other = store.lock_file(&format!("{bucket:03x}.lock")).unwrap();
+        other.lock().unwrap();
+
+        assert!(store.entry(&key).is_err());
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(100));
+                drop(other);
+            });
+            assert!(store.wait_for_entry(&key).is_ok());
+        });
     }
 
     #[test]

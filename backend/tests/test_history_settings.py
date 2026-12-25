@@ -61,6 +61,16 @@ class DatabaseHistoryTests(unittest.TestCase):
         self.database = Database(Path(directory.name) / "history.db")
         self.database.initialize()
 
+    def test_held_connection_keeps_the_write_ahead_log_between_changes(self):
+        log = Path(f"{self.database.path}-wal")
+        settings = self.database.get_settings()
+        self.assertFalse(log.exists())
+        with closing(self.database.hold()):
+            self.database.update_settings(settings | {"device_name": "Changed"})
+            self.assertTrue(log.exists())
+        self.assertFalse(log.exists())
+        self.assertEqual(self.database.get_settings()["device_name"], "Changed")
+
     def test_existing_settings_enable_new_features_after_migration(self):
         original = self.database.get_settings() | {"device_name": "Saved-Device"}
         self.database.update_settings(original)

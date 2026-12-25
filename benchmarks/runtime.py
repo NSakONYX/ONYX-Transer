@@ -21,9 +21,10 @@ class BenchmarkError(RuntimeError):
 
 
 class Backend:
-    def __init__(self, profile, engine):
+    def __init__(self, profile, engine, diagnostics=False):
         self.profile = profile.resolve()
         self.engine = engine.resolve(strict=True)
+        self.diagnostics = {"ONYX_DIAGNOSTICS": "1"} if diagnostics else {}
         self.token = secrets.token_urlsafe(32)
         self.events = queue.Queue()
         self.opener = build_opener(ProxyHandler({}))
@@ -34,6 +35,7 @@ class Backend:
             cwd=ROOT,
             env={
                 **os.environ,
+                **self.diagnostics,
                 "ONYX_API_TOKEN": self.token,
                 "ONYX_DATA_DIR": str(self.profile),
                 "ONYX_ENGINE_PATH": str(self.engine),

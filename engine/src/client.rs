@@ -32,7 +32,7 @@ pub fn start_client(address: &str, filepaths: &[String]) -> std::io::Result<()> 
 
 pub fn resume(address: &str, key: &str) -> std::io::Result<()> {
     let store = Store::open()?;
-    let entry = store.entry(key)?;
+    let entry = store.wait_for_entry(key)?;
     let metadata = entry.load()?;
     let expected = std::env::var("ONYX_EXPECTED_PEER").map_err(std::io::Error::other)?;
     if metadata.discarded || metadata.address.is_none() || metadata.peer_id != expected {
@@ -69,6 +69,8 @@ fn in_session(
         Duration::from_secs(30),
         Duration::from_secs(30),
     )?;
+
+    socket.enlarge_send_buffer();
 
     let peer = socket.peer_addr()?.to_string();
     let session = Session::register(&mut socket)?;

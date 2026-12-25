@@ -60,6 +60,7 @@ async def lifespan(app: FastAPI):
             profile = await finish_on_cancellation(asyncio.to_thread(initialize_profile))
             manager = EngineManager(*profile)
             app.state.manager = manager
+            idle = manager.database.hold()
             await manager.refresh_resume_entries()
             maintenance = asyncio.create_task(maintain_resume_store(manager))
 
@@ -75,6 +76,7 @@ async def lifespan(app: FastAPI):
                 maintenance.cancel()
                 await asyncio.gather(maintenance, return_exceptions=True)
                 await finish_on_cancellation(manager.close())
+                idle.close()
     except ProfileInUseError:
         app.state.startup_failure = "profile_in_use"
         raise
