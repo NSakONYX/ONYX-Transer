@@ -20,14 +20,14 @@ Screenshots show the Linux desktop app running in WSL2 with temporary demo profi
 
 ## Download
 
-ONYX Transfer is in development. [GitHub Releases](https://github.com/NSakONYX/ONYX-Transfer/releases) is the place to check for published installers. No public release is available yet. To build an installer from a checkout, see the [packaging guide](docs/building.md).
+Version 0.9.0 is a **public beta** for testing on real computers and networks. Installers, checksums and known limitations are published on [GitHub Releases](https://github.com/NSakONYX/ONYX-Transfer/releases). The packages have no publisher signature, so [check the SHA-256 checksum](docs/installation.md#verify-a-download) before installing. To build an installer from a checkout, see the [packaging guide](docs/building.md).
 
 | Platform | Installer format | Verification |
 | --- | --- | --- |
-| Windows x64 | EXE | Local installer built. Desktop and backend regression tests run on Windows. |
+| Windows x64 | EXE | Desktop and backend regression tests run on Windows. Transfers between physical computers are not verified yet. |
 | Linux x64 | AppImage, RPM, DEB | Package installation and launch tested in WSL2 on Ubuntu 22.04, Debian 12, and Fedora 44. Native desktop validation is pending. |
-| macOS Apple Silicon | DMG | Build workflow configured. Package and native launch validation are pending. |
-| macOS Intel | DMG | Build workflow configured. Package and native launch validation are pending. |
+| macOS Apple Silicon | DMG | Built by the [macOS workflow](.github/workflows/build-macos.yml) and attached to a release when its checks pass. Finder launch and LAN use on a Mac are unverified. |
+| macOS Intel | DMG | Same as Apple Silicon. |
 
 ## Features
 
@@ -43,9 +43,9 @@ The installers bundle the Python backend and Rust transfer engine. Start ONYX Tr
 
 - **Windows** — run the x64 EXE installer and launch ONYX Transfer from the Start menu. The app uses Microsoft Edge WebView2 Runtime.
 - **Linux** — mark the AppImage executable and run it, or install the DEB with APT or the RPM with DNF. Launch installed packages from the application menu or with `onyx-transfer-desktop`.
-- **macOS** — when a package is available, choose the DMG for your CPU, open it in Finder, and drag ONYX Transfer into Applications. See the [macOS signing notes](docs/installation.md#install-on-macos) before installing a test build.
+- **macOS** — choose the DMG for your CPU, open it in Finder, and drag ONYX Transfer into Applications. See the [macOS signing notes](docs/installation.md#install-on-macos) before installing a test build.
 
-The default profile is `~/.onyx-transfer` on Linux and macOS and `%USERPROFILE%\.onyx-transfer` on Windows. See the [installation guide](docs/installation.md) for runtime dependencies, AppImage extraction without FUSE, and profile overrides. The [usage guide](docs/usage.md) walks through pairing and receiving a file.
+The default profile is `~/.onyx-transfer` on Linux and macOS and `%USERPROFILE%\.onyx-transfer` on Windows. See the [installation guide](docs/installation.md) for runtime dependencies, AppImage extraction without FUSE, and profile overrides. If devices cannot find each other, check the [firewall ports](docs/installation.md#allow-lan-traffic). The [usage guide](docs/usage.md) walks through pairing and receiving a file.
 
 ## Getting Started
 
@@ -122,11 +122,11 @@ See the [pairing instructions](docs/usage.md#pair-two-devices) for accepting tra
 
 ## Roadmap
 
-Proposed priorities ahead of a public release:
+Proposed priorities ahead of a stable release:
 
-- Verify native installation and cross-platform transfers on macOS and Linux.
+- Verify native installation and cross-platform transfers on physical Windows, Linux and macOS computers.
 - Improve in-app guidance when discovery, pairing, or transfer recovery needs user action.
-- Publish installers and document how to verify their signatures.
+- Sign the installers and notarize the macOS packages.
 
 ## License
 

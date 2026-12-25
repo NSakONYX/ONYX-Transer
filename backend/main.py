@@ -85,7 +85,7 @@ async def lifespan(app: FastAPI):
         raise
 
 
-app = FastAPI(title="ONYX-Transfer API", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="ONYX-Transfer API", version="0.9.0", lifespan=lifespan)
 
 app.include_router(router)
 

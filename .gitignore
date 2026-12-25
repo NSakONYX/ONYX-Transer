@@ -21,7 +21,14 @@ dist/
 
 # Local data
 *.db
+*.db-shm
+*.db-wal
 .env
+.onyx-transfer/
+*.key
+*.pem
+*.p12
+*.pfx
 
 # IDE
 .vscode/
