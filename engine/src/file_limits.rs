@@ -1,7 +1,28 @@
 use std::io;
 
 pub const MAX_FILENAME_LENGTH: usize = 255;
-const MAX_FILE_SIZE: u64 = 1024 * 1024 * 1024 * 1024;
+pub const MAX_FILE_SIZE: u64 = 1024 * 1024 * 1024 * 1024;
+
+/// Windows reserves these device names with any extension.
+pub fn is_reserved_name(filename: &str) -> bool {
+    let stem = filename
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_uppercase();
+    let reserved = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "COM¹",
+        "COM²", "COM³", "LPT¹", "LPT²", "LPT³", "CONIN$", "CONOUT$",
+    ];
+    reserved.contains(&stem.as_str())
+}
+
+/// These characters can make a displayed name look like another one.
+pub fn is_bidi_control(character: char) -> bool {
+    matches!(character, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
 
 pub fn validate_filename(filename: &str) -> io::Result<()> {
     if filename.len() > MAX_FILENAME_LENGTH {
@@ -15,30 +36,16 @@ pub fn validate_filename(filename: &str) -> io::Result<()> {
         if character.is_ascii() {
             character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-' | ' ')
         } else {
-            // Exclude bidirectional formatting controls from displayed filenames.
-            !character.is_control()
-                && !character.is_whitespace()
-                && !matches!(character, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            !character.is_control() && !character.is_whitespace() && !is_bidi_control(character)
         }
     });
-    let stem = filename
-        .split('.')
-        .next()
-        .unwrap_or("")
-        .trim_end()
-        .to_ascii_uppercase();
-    let reserved = [
-        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "COM¹",
-        "COM²", "COM³", "LPT¹", "LPT²", "LPT³",
-    ];
 
     if filename.is_empty()
         || filename.starts_with('.')
         || filename.ends_with('.')
         || filename.ends_with(' ')
         || !valid_characters
-        || reserved.contains(&stem.as_str())
+        || is_reserved_name(filename)
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,

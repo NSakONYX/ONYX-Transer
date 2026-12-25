@@ -12,6 +12,9 @@ mod events;
 mod tls;
 mod approval;
 mod file_limits;
+// The ONB6 session will use this module. Nothing in the engine calls it yet.
+#[allow(dead_code)]
+mod folder;
 mod session;
 mod resume_store;
 mod resume_transfer;
