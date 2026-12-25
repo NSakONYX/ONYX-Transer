@@ -8,7 +8,7 @@ import { backendApi, describeError } from "../../services/backend";
 import { formatBytes, formatFiles } from "../../services/format";
 import { takenNote } from "../../services/transfers";
 import type { IncomingRequest, RequestResult } from "../../types/backend";
-import { SessionCancel } from "./SessionCancel";
+import { SessionControls } from "./SessionControls";
 
 type Decision = { state: "choosing" | "sending" | "submitted" | "closed" | "failed"; error?: string };
 const emptyRequests: IncomingRequest[] = [];
@@ -162,7 +162,7 @@ export function IncomingTransfers() {
                           if (event.detail < 2) void decide(request.id, true);
                         }}>{request.files ? "Accept all" : "Accept"}</button>
                   </>}
-                  {session && session.file_count > 1 && !request.files && <SessionCancel session={session} online={view.status === "connected"} />}
+                  {session && session.file_count > 1 && !request.files && <SessionControls session={session} online={view.status === "connected"} />}
                 </div>
               </li>
             );

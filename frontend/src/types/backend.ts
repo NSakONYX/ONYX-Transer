@@ -3,7 +3,7 @@ export type BackendStatus = "starting" | "connected" | "reconnecting" | "disconn
 export interface Job {
   id: string;
   kind: "server" | "send" | "discover";
-  status: "starting" | "running" | "stopping" | "stopped" | "completed" | "failed" | "cancelled";
+  status: "starting" | "running" | "stopping" | "stopped" | "completed" | "failed" | "cancelled" | "paused";
   ready: boolean;
   filename: string | null;
   address: string | null;
@@ -43,6 +43,9 @@ export interface Settings {
   incoming_pairing: boolean;
   incoming_transfers: boolean;
   notifications: boolean;
+  /** Limits in MiB/s for all transfers together. Null stands for unlimited. */
+  send_limit: number | null;
+  receive_limit: number | null;
 }
 
 export type NotificationPermission = "allowed" | "blocked" | "unavailable";
@@ -89,7 +92,7 @@ export interface Transfer {
   percentage: number;
   speed_bps: number;
   eta_seconds: number | null;
-  status: "active" | "completed" | "failed" | "interrupted" | "cancelled";
+  status: "active" | "completed" | "failed" | "interrupted" | "cancelled" | "paused";
   started_at: string;
   finished_at: string | null;
   error: string | null;
@@ -108,8 +111,27 @@ export interface TransferSession {
   file_count: number;
   peer: string;
   cancel_requested: boolean;
+  pause_requested: boolean;
+  can_pause: boolean;
   /** The receiver decides about all files of the session at once. */
   awaiting_receiver: boolean;
+}
+
+/** An outgoing transfer that has not started, or files that a paused session left. */
+export interface QueuedTransfer {
+  id: string;
+  state: "queued" | "paused";
+  kind: "files" | "folder" | "resume";
+  /** Counts only the transfers that start by themselves. */
+  position: number | null;
+  waiting: "session" | "device" | null;
+  filename: string;
+  file_count: number | null;
+  address: string;
+  peer_id: string;
+  peer_name: string | null;
+  /** The saved transfer that this one resumes or was paused with. */
+  resume_key: string | null;
 }
 
 export interface ResumeEntry {
@@ -196,6 +218,7 @@ export interface Snapshot {
   history_revision: number;
   transfers: Transfer[];
   sessions: TransferSession[];
+  queue: QueuedTransfer[];
   resume_entries: ResumeEntry[];
   resume_error: string | null;
   settings: Settings;

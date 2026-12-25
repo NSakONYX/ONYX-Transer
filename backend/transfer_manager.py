@@ -20,6 +20,7 @@ class TransferManager:
             "transfer_failed",
             "transfer_interrupted",
             "transfer_cancelled",
+            "transfer_paused",
         ):
             return None
 
@@ -28,6 +29,7 @@ class TransferManager:
         transfer_id = f"{job_id}:{info['id']}"
 
         if transfer_id not in self.transfers:
+            self._continue_paused(info)
             self.transfers[transfer_id] = {
                 "id": transfer_id,
                 "job_id": job_id,
@@ -105,7 +107,49 @@ class TransferManager:
 
                 transfer["finished_at"] = datetime.now(UTC).isoformat()
 
+            case "transfer_paused":
+                transfer["awaiting_receiver"] = False
+                transfer["status"] = "paused"
+                transfer["speed_bps"] = 0.0
+                transfer["eta_seconds"] = None
+                transfer["finished_at"] = datetime.now(UTC).isoformat()
+
         return transfer.copy()
+
+    def _continue_paused(self, info):
+        """A paused transfer continues as a new one with the same key."""
+        key = info.get("resume_key")
+        for paused in self.paused():
+            if key and paused["resume_key"] == key and paused["direction"] == info["direction"]:
+                del self.transfers[paused["id"]]
+
+    def paused(self):
+        return [item for item in self.transfers.values() if item["status"] == "paused"]
+
+    def restore_paused(self, row, peer_id):
+        """Show a transfer again that was paused before a restart."""
+        self.transfers.setdefault(row["id"], row | {
+            "session_id": None,
+            "peer_id": peer_id,
+            "awaiting_receiver": False,
+        })
+
+    def end_pause(self, transfer_id, status, error):
+        transfer = self.transfers.get(transfer_id)
+        if transfer is not None and transfer["status"] == "paused":
+            transfer["status"] = status
+            transfer["error"] = error
+            self.mark_persisted(transfer_id)
+
+    def withdraw(self, session_id):
+        """Remove the files that a paused session has announced but not started."""
+        unstarted = [
+            transfer["id"] for transfer in self.transfers.values()
+            if transfer["session_id"] == session_id and transfer["status"] == "active"
+        ]
+        for transfer_id in unstarted:
+            del self.transfers[transfer_id]
+        return unstarted
 
     def finish_job(self, job_id, message):
         updated_transfers = []
@@ -137,6 +181,9 @@ class TransferManager:
                     del self.transfers[previous_id]
         # Keep visible terminal transfers in completion order for the live feed.
         self.transfers[transfer_id] = self.transfers.pop(transfer_id)
+        if transfer["status"] == "paused":
+            # It stays visible until it continues or its saved data is gone.
+            return
         self.completed.append(transfer_id)
         if len(self.completed) > RECENT_TRANSFER_LIMIT:
             del self.transfers[self.completed.popleft()]

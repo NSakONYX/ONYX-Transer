@@ -4,6 +4,7 @@ use std::fs::{self, File};
 use std::io::{self, BufReader};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{
@@ -25,7 +26,8 @@ use rustls::{
 
 use sha2::{Digest, Sha256};
 
-use crate::session::Transport;
+use crate::session::{Session, Transport, paused};
+use crate::transfer::is_interruption;
 
 pub type ClientTls = StreamOwned<ClientConnection, Transport>;
 pub type ServerTls = StreamOwned<ServerConnection, Transport>;
@@ -37,6 +39,37 @@ pub const RECEIPT_ALPN: &[u8] = b"onyx-receipts/1";
 pub const FOLDER_ALPN: &[u8] = b"onyx-folders/1";
 // ONB7 sessions with several files, receipts, and all portable names in ONB5.
 pub const FILES_ALPN: &[u8] = b"onyx-files/1";
+/// How long a paused sender waits until its last data has arrived.
+const PAUSE_DEADLINE: Duration = Duration::from_secs(30);
+
+/// End the connection of a sender that the user has paused. The receiver saves all
+/// data on the way and learns that nothing went wrong. Other errors stay the same.
+pub fn settle_pause(stream: &mut ClientTls, session: &Session, error: io::Error) -> io::Error {
+    if !session.is_pausing() || !is_interruption(&error) {
+        return error;
+    }
+    stream.sock.detach(Instant::now() + PAUSE_DEADLINE);
+    stream.conn.send_close_notify();
+    // The connection may already be lost. The transfer can be resumed all the same.
+    let _ = (|| {
+        while stream.conn.wants_write() {
+            stream.conn.write_tls(&mut stream.sock)?;
+        }
+        stream.sock.drain()
+    })();
+    paused()
+}
+
+/// Tell a pause from a lost connection. Only a sender that pauses closes the
+/// encrypted connection properly before the end of its data.
+pub fn recognize_pause(stream: &mut ServerTls, error: io::Error) -> io::Error {
+    let closed = is_interruption(&error)
+        && stream
+            .conn
+            .process_new_packets()
+            .is_ok_and(|state| state.peer_has_closed());
+    if closed { paused() } else { error }
+}
 
 /// Whether the peer can answer a resume offer with Complete.
 pub fn has_receipts(protocol: Option<&[u8]>) -> bool {

@@ -1,8 +1,10 @@
 import { ArrowDownLeft, ArrowLeftRight, ArrowUpRight } from "lucide-react";
 import { EmptyState } from "./EmptyState";
 import { OpenLocation } from "./OpenLocation";
-import { SessionCancel } from "./SessionCancel";
-import { formatBytes, formatEta, formatFilesDone, formatProgress, formatSpeed, progressValue } from "../../services/format";
+import { QueuedTransferRow } from "./QueuedTransferRow";
+import { SavedTransferControls } from "./SavedTransferControls";
+import { SessionControls } from "./SessionControls";
+import { formatBytes, formatEta, formatFiles, formatFilesDone, formatProgress, formatSpeed, progressValue } from "../../services/format";
 import { transferStatus } from "../../services/transfers";
 import type { BackendView, Peer } from "../../types/backend";
 
@@ -12,7 +14,17 @@ export function TransferFeed({ view, peers }: { view: BackendView; peers: Peer[]
   const online = view.status === "connected";
   const sessions = new Map(view.snapshot?.sessions.map((session) => [session.id, session]));
   const active = transfers.filter((transfer) => transfer.status === "active");
-  const recent = transfers.filter((transfer) => transfer.status !== "active").slice(-12).reverse();
+  const recent = transfers.filter((transfer) =>
+    transfer.status !== "active" && transfer.status !== "paused").slice(-12).reverse();
+  const queue = view.snapshot?.queue ?? [];
+  const saved = new Map(view.snapshot?.resume_entries.map((entry) => [entry.id, entry]));
+  const resuming = new Set(queue.filter((item) => item.kind === "resume").map((item) => item.resume_key));
+  const paused = transfers.filter((transfer) => transfer.status === "paused" && !resuming.has(transfer.resume_key));
+  const pausedKeys = new Set(paused.map((transfer) => transfer.resume_key));
+  // The unsent files of a paused session belong to the card of its paused file.
+  const unsent = new Map(queue.filter((item) => item.state === "paused" && pausedKeys.has(item.resume_key))
+    .map((item) => [item.resume_key, item.file_count ?? 1]));
+  const waiting = queue.filter((item) => item.state === "queued" || !unsent.has(item.resume_key));
   const names = new Map(peers.map((peer) => [peer.fingerprint, peer.name]));
   const sends = new Map(jobs.filter((job) => job.kind === "send").map((job) => [job.id, job]));
   const jobErrors = new Map<string, Set<string>>();
@@ -41,7 +53,7 @@ export function TransferFeed({ view, peers }: { view: BackendView; peers: Peer[]
   return (
     <section className="page-section separated" aria-labelledby="transfers-heading">
       <div className="section-heading"><h2 id="transfers-heading">Transfers</h2></div>
-      {active.length || recent.length || preparing.length || idleSessions.length || failures.length ? (
+      {active.length || waiting.length || paused.length || recent.length || preparing.length || idleSessions.length || failures.length ? (
         <ul className="live-list">
           {preparing.map((job) => (
             <li className="live-row" key={job.id}>
@@ -64,10 +76,14 @@ export function TransferFeed({ view, peers }: { view: BackendView; peers: Peer[]
                 {session.awaiting_receiver ? "Waiting for receiver"
                   : session.direction === "receive" ? "Waiting for data" : "Preparing transfer"}
               </span>
-              <SessionCancel session={session} online={online} />
+              <SessionControls session={session} online={online} />
             </li>
           ))}
-          {[...active, ...recent].map((transfer) => {
+          {[...active, ...waiting, ...paused, ...recent].map((transfer) => {
+            if ("state" in transfer) {
+              return <QueuedTransferRow key={transfer.id} item={transfer} online={online}
+                peer={names.get(transfer.peer_id) ?? transfer.peer_name ?? transfer.address} />;
+            }
             const receiving = transfer.direction === "receive";
             const job = sends.get(transfer.id.split(":", 1)[0] ?? transfer.id);
             const fingerprint = transfer.peer_id ?? job?.peer_id;
@@ -77,6 +93,9 @@ export function TransferFeed({ view, peers }: { view: BackendView; peers: Peer[]
             const moving = status === "Transferring";
             const session = transfer.status === "active" && transfer.session_id
               ? sessions.get(transfer.session_id) : undefined;
+            const entry = transfer.status === "paused" && transfer.resume_key
+              ? saved.get(transfer.resume_key) : undefined;
+            const left = transfer.status === "paused" ? unsent.get(transfer.resume_key) ?? 0 : 0;
             const Icon = receiving ? ArrowDownLeft : ArrowUpRight;
             return (
               <li className="live-row transfer-row" key={transfer.id}>
@@ -95,7 +114,12 @@ export function TransferFeed({ view, peers }: { view: BackendView; peers: Peer[]
                 </div>
                 {moving && <span className="field-note">{formatSpeed(transfer.speed_bps)} · ETA {formatEta(transfer.eta_seconds, transfer.speed_bps)}</span>}
                 {transfer.error && <p className="error-text">{transfer.error}</p>}
-                {session && <SessionCancel session={session} online={online} />}
+                {session && <SessionControls session={session} online={online} />}
+                {left > 0 && <span className="field-note">{formatFiles(left)} of this session not sent yet</span>}
+                {entry && !receiving && !entry.source_available && !entry.awaiting_receipt && (
+                  <span className="field-note">The source is missing or unavailable.</span>
+                )}
+                {entry && <SavedTransferControls item={entry} online={online} unsent={left} />}
                 <OpenLocation transfer={transfer} />
               </li>
             );

@@ -103,13 +103,14 @@ class EngineBridge:
         )
 
     @staticmethod
-    async def configure(process, device_name, receive_directory):
+    async def configure(process, device_name, receive_directory, bandwidth_limit):
         await EngineBridge.send_command(
             process,
             {
                 "command": "configure",
                 "device_name": device_name,
                 "receive_directory": receive_directory,
+                "bandwidth_limit": bandwidth_limit,
             },
         )
 
@@ -117,6 +118,12 @@ class EngineBridge:
     async def cancel_session(process, session_id):
         await EngineBridge.send_command(
             process, {"command": "cancel_session", "session_id": session_id}
+        )
+
+    @staticmethod
+    async def pause_session(process, session_id):
+        await EngineBridge.send_command(
+            process, {"command": "pause_session", "session_id": session_id}
         )
 
     @staticmethod

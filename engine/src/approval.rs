@@ -59,6 +59,7 @@ pub struct StopRequest {
 enum ControlCommand {
     Stop(StopRequest),
     CancelSession { session_id: u64 },
+    PauseSession { session_id: u64 },
     Configure(Configuration),
     Relocate { request_id: u64, receive_directory: PathBuf },
 }
@@ -91,6 +92,9 @@ pub fn start_reader(stop_sender: Sender<StopRequest>, managed: bool) -> io::Resu
                     }
                     Ok(Command::Control(ControlCommand::CancelSession { session_id })) => {
                         session::cancel(session_id);
+                    }
+                    Ok(Command::Control(ControlCommand::PauseSession { session_id })) => {
+                        session::pause(session_id);
                     }
                     Ok(Command::Control(ControlCommand::Configure(settings))) => {
                         configuration::replace(settings);

@@ -6,6 +6,7 @@ import { productName, version } from "../../src-tauri/tauri.conf.json";
 import { useTheme } from "../context/ThemeProvider";
 import { useBackend } from "../context/BackendProvider";
 import { backendApi, describeError } from "../services/backend";
+import { MAX_BANDWIDTH, parseLimit } from "../services/transfers";
 import type { Theme } from "../context/ThemeProvider";
 import { backendStatusLabels, receiverStatusLabels } from "../types/backend";
 import type { NotificationPermission, Settings } from "../types/backend";
@@ -21,17 +22,28 @@ const permissionNotes: Record<Exclude<NotificationPermission, "allowed">, string
   unavailable: "Notifications are not available on this system.",
 };
 
-type Draft = Omit<Settings, "max_outgoing_sessions"> & { max_outgoing_sessions: string };
+type NumberField = "max_outgoing_sessions" | "send_limit" | "receive_limit";
+type Draft = Omit<Settings, NumberField> & Record<NumberField, string>;
+
+const limits = [
+  { field: "send_limit", label: "Send limit (MiB/s)" },
+  { field: "receive_limit", label: "Receive limit (MiB/s)" },
+] as const;
 
 function toDraft(settings: Settings): Draft {
-  return { ...settings, max_outgoing_sessions: String(settings.max_outgoing_sessions) };
+  return {
+    ...settings,
+    max_outgoing_sessions: String(settings.max_outgoing_sessions),
+    send_limit: String(settings.send_limit ?? ""),
+    receive_limit: String(settings.receive_limit ?? ""),
+  };
 }
 
 function settingsKey(settings: Settings | undefined): string {
   return settings ? JSON.stringify([
     settings.device_name, settings.receive_directory, settings.max_outgoing_sessions,
     settings.automatic_discovery, settings.incoming_pairing, settings.incoming_transfers,
-    settings.notifications,
+    settings.notifications, settings.send_limit, settings.receive_limit,
   ]) : "";
 }
 
@@ -62,7 +74,8 @@ export function SettingsPage() {
     values.automatic_discovery !== baseline.automatic_discovery ||
     values.incoming_pairing !== baseline.incoming_pairing ||
     values.incoming_transfers !== baseline.incoming_transfers ||
-    values.notifications !== baseline.notifications
+    values.notifications !== baseline.notifications ||
+    limits.some(({ field }) => values[field] !== baseline[field])
   );
   const online = view.status === "connected" && !!settings;
 
@@ -134,7 +147,12 @@ export function SettingsPage() {
       if (!Number.isInteger(sessions) || sessions < 1 || sessions > 16) {
         throw new Error("Maximum outgoing sessions must be a whole number from 1 to 16.");
       }
-      const result = await backendApi.updateSettings({ ...values, max_outgoing_sessions: sessions });
+      const result = await backendApi.updateSettings({
+        ...values,
+        max_outgoing_sessions: sessions,
+        send_limit: parseLimit(values.send_limit),
+        receive_limit: parseLimit(values.receive_limit),
+      });
       const moved = result.settings.receive_directory !== baseline?.receive_directory
         && snapshot?.sessions.some((session) => session.direction === "receive");
       setSaved({ connection: view.connection, before: snapshotKey, settings: result.settings });
@@ -205,6 +223,18 @@ export function SettingsPage() {
               value={values?.max_outgoing_sessions ?? ""} placeholder="Unavailable offline" disabled={!online || pending !== null}
               onChange={(event) => edit({ max_outgoing_sessions: event.currentTarget.value })} />
           </div>
+          {limits.map(({ field, label }) => (
+            <div className="settings-row" key={field}>
+              <label htmlFor={field}>{label}</label>
+              <input id={field} type="number" min={1} max={MAX_BANDWIDTH} step={1} aria-describedby="limits-note"
+                value={values?.[field] ?? ""} placeholder={online ? "Unlimited" : "Unavailable offline"}
+                disabled={!online || pending !== null}
+                onChange={(event) => edit({ [field]: event.currentTarget.value })} />
+            </div>
+          ))}
+          <p className="field-note" id="limits-note">
+            All transfers in one direction share its limit. Leave a field empty for no limit.
+          </p>
           <div className="settings-actions">
             {notice && <span className={notice.kind === "error" ? "error-text" : "field-note"}
               role={notice.kind === "error" ? "alert" : "status"}>{notice.text}</span>}

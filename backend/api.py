@@ -11,7 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from .config import API_TOKEN, DATA_DIRECTORY, lan_ipv4, validate_data_directory
+from .config import API_TOKEN, DATA_DIRECTORY, validate_address, validate_data_directory
 from .models import (
     ApprovalDecision,
     PairingStart,
@@ -38,15 +38,8 @@ async def require_token(
 router = APIRouter(prefix="/api", dependencies=[Depends(require_token)])
 
 MAX_HISTORY_OFFSET = 2**63 - 1
+QUEUE_UNAVAILABLE = "Unable to save the transfer queue"
 
-
-def validate_address(address):
-    host, port = address.rsplit(":", 1)
-    ip = lan_ipv4(host)
-    port = int(port)
-    if not 1 <= port <= 65535:
-        raise ValueError("Invalid port")
-    return f"{ip}:{port}"
 
 def validate_source(value):
     path = Path(value)
@@ -206,6 +199,9 @@ async def send_files(data: SendRequest, request: Request):
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
 
+    except sqlite3.Error as error:
+        raise HTTPException(status_code=503, detail=QUEUE_UNAVAILABLE) from error
+
 
 @router.get("/transfers/{transfer_id}/location")
 async def get_transfer_location(transfer_id: str, request: Request):
@@ -237,6 +233,45 @@ async def cancel_session(session_id: str, request: Request):
         ) from error
 
 
+@router.post("/sessions/{session_id}/pause", status_code=202)
+async def pause_session(session_id: str, request: Request):
+    try:
+        return {"status": await request.app.state.manager.pause_session(session_id)}
+    except ValueError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except RuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except OSError as error:
+        raise HTTPException(
+            status_code=503, detail="Unable to confirm submission to the engine"
+        ) from error
+
+
+async def change_queue(operation, task_id):
+    if re.fullmatch(r"[0-9a-f]{32}", task_id) is None:
+        raise HTTPException(status_code=400, detail="Invalid queue ID")
+    try:
+        await operation(task_id)
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except RuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except (sqlite3.Error, OSError) as error:
+        raise HTTPException(status_code=503, detail=QUEUE_UNAVAILABLE) from error
+
+
+@router.delete("/queue/{task_id}")
+async def remove_queued(task_id: str, request: Request):
+    await change_queue(request.app.state.manager.remove_queued, task_id)
+    return {"status": "removed"}
+
+
+@router.post("/queue/{task_id}/resume", status_code=202)
+async def resume_queued(task_id: str, request: Request):
+    await change_queue(request.app.state.manager.resume_queued, task_id)
+    return {"status": "accepted"}
+
+
 def validate_partial_key(key):
     if re.fullmatch(r"(?:s-|r-[0-9a-f]{64}-)[0-9a-f]{32}", key) is None:
         raise HTTPException(status_code=400, detail="Invalid partial transfer ID")
@@ -246,13 +281,15 @@ def validate_partial_key(key):
 async def resume_transfer(key: str, request: Request):
     validate_partial_key(key)
     try:
-        job_id = await request.app.state.manager.resume_transfer(key, validate_address)
+        job_id = await request.app.state.manager.resume_transfer(key)
     except LookupError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
     except (ValueError, RuntimeError) as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     except OSError as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
+    except sqlite3.Error as error:
+        raise HTTPException(status_code=503, detail=QUEUE_UNAVAILABLE) from error
     return {"job_id": job_id, "status": "accepted"}
 
 
@@ -267,6 +304,8 @@ async def discard_transfer(key: str, request: Request):
         raise HTTPException(status_code=409, detail=str(error)) from error
     except OSError as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
+    except sqlite3.Error as error:
+        raise HTTPException(status_code=503, detail=QUEUE_UNAVAILABLE) from error
     return {"status": "discarded"}
 
 
@@ -277,7 +316,9 @@ async def get_history(
     offset: int = Query(default=0, ge=0, le=MAX_HISTORY_OFFSET),
     search: str = Query(default="", max_length=128),
     direction: Literal["send", "receive"] | None = None,
-    status: Literal["active", "completed", "failed", "interrupted", "cancelled"] | None = None,
+    status: Literal[
+        "active", "completed", "failed", "interrupted", "cancelled", "paused"
+    ] | None = None,
     order: Literal["asc", "desc"] = "desc",
 ):
     manager = request.app.state.manager

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::events::Direction;
 use crate::file_limits::validate_filesize;
 use crate::folder::check_root;
 use crate::resume_transfer::FileId;
@@ -249,6 +250,14 @@ impl Store {
             .create(true)
             .truncate(false)
             .open(self.root.join(name))
+    }
+
+    /// The schedule that all transfers in one direction share.
+    pub fn open_schedule(&self, direction: Direction) -> io::Result<File> {
+        self.lock_file(match direction {
+            Direction::Send => "send.schedule",
+            Direction::Receive => "receive.schedule",
+        })
     }
 
     fn keys_with_suffix(&self, suffix: &str) -> impl Iterator<Item = (String, fs::DirEntry)> {

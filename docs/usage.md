@@ -13,7 +13,7 @@ The pairing panel appears on every tab. **Allow incoming LAN pairing requests** 
 
 ## Send files and folders
 
-In **Transfer**, drop files and folders on the window or use **Select files** and **Select folders**. Both can be combined in one selection. Selected files share one session with up to 256 files. Every folder is sent in a session of its own, which counts towards the outgoing session limit in **Settings**.
+In **Transfer**, drop files and folders on the window or use **Select files** and **Select folders**. Both can be combined in one selection. Selected files share one session with up to 256 files. Every folder is sent in a session of its own, which counts towards the outgoing session limit in **Settings**. Sessions above the limit wait in the [queue](#queue-transfers).
 
 File names can contain spaces, brackets and Unicode characters and can start with a dot. As in folders, a name must be valid on Windows, Linux and macOS. The app never renames a file. If a name is not allowed, the list explains why. Two files with the same name cannot share a session. Older versions of ONYX Transfer accept fewer names. If the other device cannot receive one of the selected names, the transfer stops before anything is sent.
 
@@ -22,6 +22,26 @@ A folder is scanned when you add it and again when you send it. The list shows i
 The recipient accepts a folder once. If its name is already taken in the receive directory, the folder is saved with a number after the name. Nothing is ever merged or replaced. Both devices need a version of ONYX Transfer that supports folders.
 
 An interrupted transfer stays under **Partial transfers** for seven days. The sender can resume it, also after both apps have been restarted, and the recipient must accept it again. Saved data is checked before the transfer continues. A folder can be resumed only while its contents are unchanged. **Discard** deletes the saved data.
+
+## Pause and resume
+
+**Pause** stops an active transfer that this device sends and keeps everything that has already arrived. The status changes to **Paused** on this device and to **Paused by sender** on the other one. **Resume** continues the transfer. The recipient must accept it again, and the saved data is checked first, as after an interruption. A paused transfer also survives closing the app on both devices, for up to seven days. Only the sender can pause and resume. The recipient can cancel an active transfer or discard a paused one.
+
+If several files share a session, **Pause** stops the current file and keeps the list of files that have not been sent. **Resume** first continues the paused file and then sends the others in a new session, which needs its own approval.
+
+The statuses have different meanings:
+
+- **Paused**: the sender stopped the transfer on purpose. It continues only when you select **Resume**.
+- **Interrupted**: the connection was lost or an app was closed. The saved data stays under **Partial transfers**.
+- **Cancelled**: the transfer was given up with **Cancel** or **Discard**, and its saved data was deleted.
+
+## Queue transfers
+
+When all outgoing sessions are in use, new and resumed transfers are listed as **Queued** with their position. The next one starts as soon as a session is free. **Remove** takes a transfer out of the queue. The queue is saved in the profile, so it continues after a restart. Closing the app does not wait for it.
+
+A queued transfer also waits while its device is offline, does not allow incoming transfers or is busy with other transfers. Meanwhile, transfers to other devices can go ahead. This needs **Automatic LAN discovery**. Without it, a queued transfer uses the last known address and fails if the device cannot be reached there. If a device is visible but refuses three connections in a row, the transfer fails and shows the reason.
+
+A transfer that has reached the other device is never sent again automatically, whatever its result. Removing trust in a device also removes its queued transfers.
 
 ## Receive files
 
@@ -59,4 +79,6 @@ Turn off **Automatic LAN discovery** in **Settings** to stop background discover
 
 An open History page refreshes after a terminal record is committed or the WebSocket reconnects. It keeps the selected filters and page number and returns to the last available page if the result count shrinks. New matching records can move individual rows between pages as the result set changes.
 
-Use **Settings** to edit the device name, receive directory and maximum concurrent outgoing sessions (1–16). **Browse** opens the system directory picker on Windows and Linux. You can also enter an absolute path. On save, the backend creates missing directories and checks that it can create a temporary file there. **Cancel** discards the draft. Changes to the device name or receive directory apply at once. Transfers in progress keep their original folder. The outgoing session limit applies to subsequent sends. The ONYX, Dark and Light themes take effect immediately and persist locally in the desktop interface. About shows the version from the Tauri configuration.
+Use **Settings** to edit the device name, receive directory, maximum concurrent outgoing sessions (1–16) and bandwidth limits. **Browse** opens the system directory picker on Windows and Linux. You can also enter an absolute path. On save, the backend creates missing directories and checks that it can create a temporary file there. **Cancel** discards the draft. Changes to the device name or receive directory apply at once. Transfers in progress keep their original folder. A higher outgoing session limit starts queued transfers at once, and a lower one does not stop active transfers. The ONYX, Dark and Light themes take effect immediately and persist locally in the desktop interface. About shows the version from the Tauri configuration.
+
+**Send limit** and **Receive limit** restrict the bandwidth in whole MiB/s from 1 to 10,000. All transfers in one direction share its limit. An empty field means **Unlimited**, which is the default. A change also applies to active transfers, and the estimated time adapts to the new speed.

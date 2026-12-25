@@ -22,6 +22,9 @@ fn main() {
         "inspect_files",
         "send_files",
         "cancel_session",
+        "pause_session",
+        "resume_queued",
+        "remove_queued",
         "resume_transfer",
         "discard_transfer",
     ];

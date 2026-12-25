@@ -53,6 +53,9 @@ DEFAULT_DEVICE_NAME = (
 
 MAX_OUTGOING_SESSIONS = 4
 
+# The highest limit in MiB/s that the settings accept.
+MAX_BANDWIDTH = 10000
+
 LAN_NETWORKS = tuple(
     ipaddress.IPv4Network(network)
     for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "127.0.0.0/8")
@@ -64,6 +67,15 @@ def lan_ipv4(host):
     if not any(ip in network for network in LAN_NETWORKS):
         raise ValueError("Address outside allowed local networks")
     return str(ip)
+
+
+def validate_address(address):
+    host, port = address.rsplit(":", 1)
+    ip = lan_ipv4(host)
+    port = int(port)
+    if not 1 <= port <= 65535:
+        raise ValueError("Invalid port")
+    return f"{ip}:{port}"
 
 
 API_HOST = "127.0.0.1"

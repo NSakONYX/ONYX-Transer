@@ -2,7 +2,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::time::Duration;
 
-use crate::events::Direction;
+use crate::events::{Direction, Event, emit};
 use crate::file_batch;
 use crate::file_limits::validate_filename;
 use crate::folder_transfer;
@@ -11,6 +11,7 @@ use crate::resume_store::Store;
 use crate::resume_transfer::{self, NEGOTIATION_TIMEOUT, Source};
 use crate::session::{Session, Transport};
 use crate::tls;
+use crate::transfer::is_interruption;
 
 pub fn start_client(address: &str, filepaths: &[String]) -> std::io::Result<()> {
     let store = Store::open()?;
@@ -131,11 +132,19 @@ fn in_session(
         Selection::Files(names) => (names.len(), tls::FILES_ALPN),
         Selection::Folder => (1, tls::FOLDER_ALPN),
     };
+    let connection = match address.parse::<SocketAddr>() {
+        Ok(address) => TcpStream::connect_timeout(&address, Duration::from_secs(5)),
+        Err(_) => TcpStream::connect(address),
+    }
+    .inspect_err(|error| {
+        // Nothing was sent, so a queued transfer can safely wait for the device.
+        emit(Event::Error {
+            context: "connect",
+            message: &error.to_string(),
+        });
+    })?;
     let mut socket = Transport::new(
-        match address.parse::<SocketAddr>() {
-            Ok(address) => TcpStream::connect_timeout(&address, Duration::from_secs(5))?,
-            Err(_) => TcpStream::connect(address)?,
-        },
+        connection,
         Duration::from_secs(30),
         Duration::from_secs(30),
     )?;
@@ -143,26 +152,41 @@ fn in_session(
     socket.enlarge_send_buffer();
 
     let peer = socket.peer_addr()?.to_string();
-    let session = Session::register(&mut socket)?;
-    session.execute(Direction::Send, count, &peer, |session| {
+    let session = Session::register(&mut socket, Direction::Send)?;
+    session.execute(count, &peer, |session| {
         let result = (|| {
-            let mut stream = tls::connect(socket, protocol)?;
-            eprintln!("Encrypted connection established: {}", address);
+            let (mut stream, version) = (|| {
+                let mut stream = tls::connect(socket, protocol)?;
+                eprintln!("Encrypted connection established: {}", address);
 
-            let version = selection.version(stream.conn.alpn_protocol())?;
-            send_session_header(&mut stream, count, version)?;
-            expect_status(&mut stream, TransferStatus::Ready).map_err(|error| {
-                if error.kind() == std::io::ErrorKind::Other {
-                    std::io::Error::new(
-                        std::io::ErrorKind::Unsupported,
-                        "Peer did not accept ONB5 transfer protocol",
-                    )
-                } else {
-                    error
+                let version = selection.version(stream.conn.alpn_protocol())?;
+                send_session_header(&mut stream, count, version)?;
+                expect_status(&mut stream, TransferStatus::Ready).map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::Other {
+                        std::io::Error::new(
+                            std::io::ErrorKind::Unsupported,
+                            "Peer did not accept ONB5 transfer protocol",
+                        )
+                    } else {
+                        error
+                    }
+                })?;
+                Ok((stream, version))
+            })()
+            .inspect_err(|error| {
+                // A receiver without a free slot closes the connection. No transfer
+                // was offered, so a queued one can safely try again.
+                if is_interruption(error) && session.check().is_ok() {
+                    emit(Event::Error {
+                        context: "busy",
+                        message: &error.to_string(),
+                    });
                 }
             })?;
             stream.sock.replace_read_timeout(NEGOTIATION_TIMEOUT);
+            // A pause can also come between two files.
             send(&mut stream, session, version)
+                .map_err(|error| tls::settle_pause(&mut stream, session, error))
         })();
         if session.finish()
             && let Err(error) = cancel_cleanup()

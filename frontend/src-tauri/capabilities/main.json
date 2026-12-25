@@ -31,6 +31,9 @@
     "allow-inspect-files",
     "allow-send-files",
     "allow-cancel-session",
+    "allow-pause-session",
+    "allow-resume-queued",
+    "allow-remove-queued",
     "allow-resume-transfer",
     "allow-discard-transfer"
   ]

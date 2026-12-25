@@ -61,6 +61,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::inspect_files,
             commands::send_files,
             commands::cancel_session,
+            commands::pause_session,
+            commands::resume_queued,
+            commands::remove_queued,
             commands::resume_transfer,
             commands::discard_transfer,
         ])

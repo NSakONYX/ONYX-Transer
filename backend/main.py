@@ -63,6 +63,7 @@ async def lifespan(app: FastAPI):
             app.state.manager = manager
             idle = manager.database.hold()
             await manager.refresh_resume_entries()
+            await manager.restore_paused()
             maintenance = asyncio.create_task(maintain_resume_store(manager))
 
             if CONFIGURED_TOKEN is None:
@@ -71,6 +72,7 @@ async def lifespan(app: FastAPI):
             try:
                 await manager.pairing.configure()
                 manager.receiver.start()
+                await manager.queue.start()
                 manager.discovery.start(manager.discovery_configuration)
                 yield
             finally:

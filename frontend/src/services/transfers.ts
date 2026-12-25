@@ -1,6 +1,8 @@
-import type { BackendStatus, Device, IncomingRequest, Peer, SelectedFile, Snapshot, Transfer } from "../types/backend";
+import type { BackendStatus, Device, IncomingRequest, Peer, QueuedTransfer, SelectedFile, Snapshot, Transfer } from "../types/backend";
 
 export const MAX_SESSION_FILES = 256;
+export const MAX_FOLDERS = 16;
+export const MAX_BANDWIDTH = 10000;
 
 export function mergeFiles(previous: SelectedFile[], added: SelectedFile[]) {
   const files = new Map(previous.map((file) => [file.id, file]));
@@ -63,16 +65,13 @@ export function authenticatedPeers(snapshot: Pick<Snapshot, "jobs" | "transfers"
 }
 
 /** Files are sent in one session and every folder in its own. */
-export function sendBlocker(status: BackendStatus, files: SelectedFile[], device: Device | undefined,
-  maxSessions = Infinity) {
+export function sendBlocker(status: BackendStatus, files: SelectedFile[], device: Device | undefined) {
   const folders = files.filter((file) => file.folder).length;
   const loose = files.length - folders;
   if (status !== "connected") return "Connect to the backend to send files.";
   if (!files.length) return "Add files or folders to send.";
   if (loose > MAX_SESSION_FILES) return "A session can contain up to 256 files. Remove files, send smaller batches or send their folder.";
-  if (folders && folders + (loose ? 1 : 0) > maxSessions) {
-    return `Every folder uses its own outgoing session and the limit is ${maxSessions}. Send fewer folders at once or raise the limit in Settings.`;
-  }
+  if (folders > MAX_FOLDERS) return `Send up to ${MAX_FOLDERS} folders at once.`;
   if (files.some((file) => file.error || file.bytes === null)) return "Resolve the file errors before sending.";
   const names = new Set<string>();
   for (const { name, folder } of files) {
@@ -98,6 +97,30 @@ export function skipsMore(shown: SelectedFile[], checked: SelectedFile[]) {
   return checked.some((file) => (file.folder?.skipped ?? 0) > (known.get(file.id) ?? 0));
 }
 
+/** Saved transfers that the list of transfers already shows as paused or queued. */
+export function shownInFeed(snapshot: Pick<Snapshot, "transfers" | "queue"> | null) {
+  const paused = snapshot?.transfers.filter((transfer) => transfer.status === "paused") ?? [];
+  const queued = snapshot?.queue.filter((item) => item.kind === "resume") ?? [];
+  return new Set([...paused, ...queued].map((item) => item.resume_key));
+}
+
+export function queueNote({ state, position, waiting }: QueuedTransfer) {
+  if (state === "paused") return "Not sent yet";
+  const reason = waiting === "device" ? "Waiting for the device"
+    : waiting === "session" ? "Waiting for a free session" : "Starting soon";
+  return `Position ${position} · ${reason}`;
+}
+
+/** Reads a limit in MiB/s. An empty field stands for unlimited. */
+export function parseLimit(value: string) {
+  if (!value.trim()) return null;
+  const limit = Number(value);
+  if (!Number.isInteger(limit) || limit < 1 || limit > MAX_BANDWIDTH) {
+    throw new Error(`A bandwidth limit must be a whole number from 1 to ${MAX_BANDWIDTH} MiB/s. Leave it empty for no limit.`);
+  }
+  return limit;
+}
+
 export function transferStatus(transfer: Transfer) {
   switch (transfer.status) {
     case "active":
@@ -107,6 +130,8 @@ export function transferStatus(transfer: Transfer) {
     case "completed": return "Completed";
     case "interrupted": return "Interrupted";
     case "cancelled": return "Cancelled";
+    // Only the sender can pause and resume.
+    case "paused": return transfer.direction === "receive" ? "Paused by sender" : "Paused";
     case "failed": return transfer.error === "Transfer rejected by receiver" ? "Rejected by receiver" : "Failed";
   }
 }

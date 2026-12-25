@@ -172,6 +172,15 @@ impl BackendApi {
         }
     }
 
+    async fn delete(&self, path: &str) -> Result<(), ApiError> {
+        let result: Acknowledgement = self.request(Method::DELETE, path, None).await?;
+        if result.status == "removed" {
+            Ok(())
+        } else {
+            Err(ApiError::INVALID_RESPONSE)
+        }
+    }
+
     pub async fn state(&self) -> Result<Snapshot, ApiError> {
         self.request(Method::GET, "/api/state", None).await
     }
@@ -206,13 +215,7 @@ impl BackendApi {
                 "Invalid device fingerprint.",
             ));
         }
-        let result: Acknowledgement = self
-            .request(Method::DELETE, &format!("/api/peers/{fingerprint}"), None)
-            .await?;
-        if result.status != "removed" {
-            return Err(ApiError::INVALID_RESPONSE);
-        }
-        Ok(())
+        self.delete(&format!("/api/peers/{fingerprint}")).await
     }
 
     pub async fn peers(&self) -> Result<Vec<Peer>, ApiError> {
@@ -339,6 +342,23 @@ impl BackendApi {
             .await
     }
 
+    pub async fn pause_session(&self, id: &str) -> Result<(), ApiError> {
+        if !valid_scoped_id(id) {
+            return Err(ApiError::new("invalid_request", "Invalid transfer session ID."));
+        }
+        self.post(&format!("/api/sessions/{id}/pause"), None, "submitted").await
+    }
+
+    pub async fn resume_queued(&self, id: &str) -> Result<(), ApiError> {
+        validate_queue_id(id)?;
+        self.post(&format!("/api/queue/{id}/resume"), None, "accepted").await
+    }
+
+    pub async fn remove_queued(&self, id: &str) -> Result<(), ApiError> {
+        validate_queue_id(id)?;
+        self.delete(&format!("/api/queue/{id}")).await
+    }
+
     pub async fn resume_transfer(&self, id: &str) -> Result<SendReceipt, ApiError> {
         validate_partial_id(id)?;
         let receipt = self.request(Method::POST, &format!("/api/partials/{id}/resume"), None).await?;
@@ -384,6 +404,14 @@ fn validate_pairing_id(id: &str) -> Result<(), ApiError> {
         Ok(())
     } else {
         Err(ApiError::new("invalid_request", "Invalid pairing session ID."))
+    }
+}
+
+fn validate_queue_id(id: &str) -> Result<(), ApiError> {
+    if valid_hex_id(id, 32) {
+        Ok(())
+    } else {
+        Err(ApiError::new("invalid_request", "Invalid queue ID."))
     }
 }
 

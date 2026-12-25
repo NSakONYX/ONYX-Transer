@@ -1,5 +1,6 @@
 use std::io;
 use std::net::{IpAddr, TcpListener};
+use std::path::Path;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -26,7 +27,7 @@ use crate::protocol::{
 use crate::session::{Session, Transport};
 use crate::resume_store::Store;
 use crate::resume_transfer::{self, NEGOTIATION_TIMEOUT};
-use crate::tls::{FILES_ALPN, FOLDER_ALPN, ReceiverSecurity};
+use crate::tls::{FILES_ALPN, FOLDER_ALPN, ReceiverSecurity, ServerTls, recognize_pause};
 use crate::transfer::receive_file;
 
 pub const TCP_PORT: u16 = 7878;
@@ -217,49 +218,62 @@ fn handle_client(
     // A session keeps its directory when the setting changes later.
     let receive_directory = configuration::current().receive_directory;
     let peer = stream.sock.peer_addr()?.to_string();
-    let session = Session::register(&mut stream.sock)?;
-    session.execute(Direction::Receive, file_count, &peer, move |session| {
-        send_status(&mut stream, TransferStatus::Ready)?;
-
-        if version == Version::V6 {
-            stream.sock.replace_read_timeout(NEGOTIATION_TIMEOUT);
-            return folder_transfer::receive_folder(
-                &mut stream, &receive_directory, &peer_id, &Store::open()?, session,
-            );
-        }
-
-        if version == Version::V7 {
-            stream.sock.replace_read_timeout(NEGOTIATION_TIMEOUT);
-            return file_batch::receive(
-                &mut stream, &receive_directory, &peer_id, &Store::open()?, session, file_count,
-            );
-        }
-
-        if version == Version::V5 {
-            let store = Store::open()?;
-            stream.sock.replace_read_timeout(NEGOTIATION_TIMEOUT);
-            for index in 0..file_count {
-                resume_transfer::receive_file(
-                    &mut stream, &receive_directory, &peer_id, &store, session,
-                    index + 1 == file_count, None,
-                )?;
-            }
-            return Ok(());
-        }
-
-        for index in 0..file_count {
-            eprintln!("Receiving file {}/{}", index + 1, file_count);
-
-            let path = receive_file(
-                &mut stream,
-                &receive_directory,
-                &peer_id,
-                session,
-                index + 1 == file_count,
-            )?;
-            eprintln!("Saved to: {}", path.display());
-        }
-
-        Ok(())
+    let session = Session::register(&mut stream.sock, Direction::Receive)?;
+    session.execute(file_count, &peer, move |session| {
+        receive_session(&mut stream, session, version, file_count, &receive_directory, &peer_id)
+            // A pause can also come between two files.
+            .map_err(|error| recognize_pause(&mut stream, error))
     })
+}
+
+fn receive_session(
+    stream: &mut ServerTls,
+    session: &Session,
+    version: Version,
+    file_count: usize,
+    directory: &Path,
+    peer_id: &str,
+) -> io::Result<()> {
+    send_status(stream, TransferStatus::Ready)?;
+
+    if version == Version::V6 {
+        stream.sock.replace_read_timeout(NEGOTIATION_TIMEOUT);
+        return folder_transfer::receive_folder(
+            stream, directory, peer_id, &Store::open()?, session,
+        );
+    }
+
+    if version == Version::V7 {
+        stream.sock.replace_read_timeout(NEGOTIATION_TIMEOUT);
+        return file_batch::receive(
+            stream, directory, peer_id, &Store::open()?, session, file_count,
+        );
+    }
+
+    if version == Version::V5 {
+        let store = Store::open()?;
+        stream.sock.replace_read_timeout(NEGOTIATION_TIMEOUT);
+        for index in 0..file_count {
+            resume_transfer::receive_file(
+                stream, directory, peer_id, &store, session,
+                index + 1 == file_count, None,
+            )?;
+        }
+        return Ok(());
+    }
+
+    for index in 0..file_count {
+        eprintln!("Receiving file {}/{}", index + 1, file_count);
+
+        let path = receive_file(
+            stream,
+            directory,
+            peer_id,
+            session,
+            index + 1 == file_count,
+        )?;
+        eprintln!("Saved to: {}", path.display());
+    }
+
+    Ok(())
 }

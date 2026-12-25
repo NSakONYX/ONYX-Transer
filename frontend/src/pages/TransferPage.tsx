@@ -93,8 +93,7 @@ export function TransferPage({ selection, target, onTarget }: {
   const discovering = busy === "discover" || view.snapshot?.jobs.some(
     (job) => job.kind === "discover" && (job.status === "starting" || job.status === "running"),
   );
-  const maxSessions = view.snapshot?.settings.max_outgoing_sessions;
-  const blocker = sendBlocker(view.status, files, destination, maxSessions);
+  const blocker = sendBlocker(view.status, files, destination);
 
   return (
     <>
@@ -134,7 +133,7 @@ export function TransferPage({ selection, target, onTarget }: {
           </div>
           <button className="button primary-button" type="button" aria-describedby="destination-help"
             disabled={Boolean(blocker) || activity !== null}
-            onClick={() => void send(view.status, destination, maxSessions)}>
+            onClick={() => void send(view.status, destination)}>
             <Send size={15} aria-hidden="true" />
             {activity === "send" ? "Submitting…" : files.some((file) => file.folder) ? "Send" : "Send files"}
           </button>

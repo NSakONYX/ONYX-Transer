@@ -34,8 +34,8 @@ use crate::resume_transfer::{
     cleanup_published_part, completed, digest, hash_prefix, new_entry, sender_completed,
     transfer_info,
 };
-use crate::session::Session;
-use crate::tls::{ClientTls, ServerTls};
+use crate::session::{Session, is_pause};
+use crate::tls::{ClientTls, ServerTls, recognize_pause, settle_pause};
 use crate::transfer::{BUFFER_SIZE, copy_file, emit_failure, is_interruption};
 
 /// The sender may have to wait for its disk or for a file from the cloud.
@@ -229,6 +229,7 @@ fn send(
             Ok(())
         }
         Err(error) => {
+            let error = settle_pause(stream, session, error);
             let cancelled = session.finish();
             if retained
                 && (cancelled || unavailable)
@@ -241,7 +242,10 @@ fn send(
                 emit_failure(&info, &cleanup, false);
                 return Err(cleanup);
             }
-            emit_failure(&info, &error, cancelled);
+            // Nothing is saved for a folder that has not started. It stays unsent.
+            if retained || cancelled || !is_pause(&error) {
+                emit_failure(&info, &error, cancelled);
+            }
             Err(error)
         }
     }
@@ -570,6 +574,7 @@ pub fn receive_folder(
             error,
             discard,
         }) => {
+            let error = recognize_pause(stream, error);
             let cancelled = session.finish();
             // The sender cannot resume a transfer that it never started.
             let unused = !started && !is_interruption(&error);

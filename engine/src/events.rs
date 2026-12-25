@@ -10,7 +10,7 @@ pub fn next_id() -> u64 {
     NEXT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Direction {
     Send,
@@ -130,6 +130,7 @@ pub enum Event<'a> {
     SessionFinished {
         session_id: u64,
         cancelled: bool,
+        paused: bool,
     },
 
     /// Several files wait for one answer before any of them starts.
@@ -179,6 +180,11 @@ pub enum Event<'a> {
     },
 
     TransferCancelled {
+        transfer: &'a TransferInfo,
+    },
+
+    /// The sender has stopped the transfer in order to resume it later.
+    TransferPaused {
         transfer: &'a TransferInfo,
     },
 

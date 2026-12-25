@@ -26,7 +26,7 @@ The resume store treats a folder as one transfer with the usual limits, locks, r
 
 Deleting the data of a large folder can take longer than the API waits. `resume-discard` therefore only marks it, and the backend runs the engine's `resume-clean` command in the background after a discard, at startup and every 15 minutes.
 
-`POST /api/transfers/send` accepts `files` and `folders`. It starts one job for the files and one for every folder, or none if they exceed the session limit. Transfers, requests, partial transfers and history records of a folder carry `file_count`, and those with progress `files_done`. Both are `null` for a file.
+`POST /api/transfers/send` accepts `files` and `folders`. It creates one task for the files and one for every folder. Tasks above the session limit wait in the [queue](#transfer-queue). Transfers, requests, partial transfers and history records of a folder carry `file_count`, and those with progress `files_done`. Both are `null` for a file.
 
 ## File sets and names
 
@@ -35,6 +35,30 @@ A sender of files offers the application protocols `onyx-receipts/1` and `onyx-f
 With `onyx-files/1`, two or more files use an `ONB7` session. The sender first transmits a list in the format of a folder manifest that contains only files. The receiver checks the names and the number of files, asks the user once and makes sure that every name is free. Each file then follows exactly as in an `ONB5` session, with its own checksum, resume entry, receipt and history record, but without another question. The receiver refuses a file whose name or size differs from the accepted list. Single files and resumed transfers use `ONB5`. The formats of `ONB4`, `ONB5` and `ONB6` have not changed.
 
 File names follow the rules for the name of a folder on connections with `onyx-files/1`. Both sides apply the stricter rules of older versions on all other connections. The sender checks this before it sends the session header.
+
+## Pausing
+
+Only the sender can resume a transfer, so only the sender can pause one. `POST /api/sessions/{id}/pause` is available once a session has `can_pause`. The engine stops at the next chunk, ends the TLS connection with a `close_notify` alert and waits up to 30 seconds until the receiver has read the data on the way and closed the connection. The receiver saves a checkpoint as after any interruption. The alert, which only the authenticated sender can produce, tells it that this was a pause. Neither the wire formats nor the resume entries have changed. An older receiver reports a pause as an interruption, and the transfer can be resumed all the same.
+
+Both sides emit `transfer_paused`, and `session_finished` carries `paused`. A pause that arrives after the last byte loses against the completion. `Cancel` works during a pause and removes the saved data as before. Resuming uses the existing resume protocol with a new approval, the comparison of the saved prefix and the final SHA-256 check.
+
+A paused transfer has the status `paused` in the live state and in the history. The next start of the application shows it again if its resume entry still exists and otherwise marks it as `interrupted`. The record is replaced when the transfer continues. Files of an `ONB7` session that had not started become a paused task in the queue. Its `resume_key` names the paused file, and resuming that file releases the task.
+
+## Transfer queue
+
+`TransferQueue` in the backend holds the outgoing tasks that have no session yet. The state messages list them in `queue` with their `state`, `position` and the reason for `waiting`, which is `session` or `device`. The queue wakes when a process ends, the settings change or discovery reports a device. It starts tasks in order and skips those whose device is not available. `DELETE /api/queue/{id}` removes a task, and `POST /api/queue/{id}/resume` releases a paused one.
+
+The `queue` table in SQLite contains only tasks that have not started. A task is deleted there before its engine process starts, so a crash can never send it twice. It returns to the queue only if the engine reports that the connection could not be opened (`connect`) or was closed before the receiver answered the session header (`busy`). Nothing has been offered to the receiver in either case. All tasks for that device then wait until discovery reports it again, 15 seconds later at the earliest if it was busy. The third failed connection attempt of a task is final. A transfer that the user starts while a session is free reports its failure directly.
+
+Removing trust stays refused while transfers are being sent. Otherwise it also removes the queued tasks of the device and records them as failed. A queued task never bypasses the approval of the receiver or the certificate check.
+
+## Bandwidth limits
+
+`send_limit` and `receive_limit` in the settings are whole MiB/s or `null`. The backend passes the limit of its direction to every engine process at the start and sends changes with the `configure` command.
+
+The engine applies the limit in the transport below TLS, so it covers all protocol versions and the encryption overhead. Each outgoing session is a process of its own. The sessions therefore share a schedule, a small locked file in the resume directory that holds the time when the next bytes may pass. A session reserves a slice of 50 milliseconds, sleeps until it begins and transfers the bytes that the limit allows for it. Slices are taken in turn, which gives parallel transfers equal shares. Unused time is not saved up. Without a limit the engine never opens the file.
+
+The sleep happens before a read or write starts its timeout, and cancelling or pausing ends it at once. A receiver that reads slowly slows the sender down through TCP. The minimum of 1 MiB/s keeps four parallel transfers well within the timeouts.
 
 ## Receive location
 
@@ -48,7 +72,7 @@ The backend starts the engine's receiver when it becomes ready and keeps it in t
 
 Turning the setting off sends the engine a draining stop. It closes the listener at once and exits after its active connections finish. Adding a trusted peer leaves the receiver running, because it reads the saved peers for each connection. Removing a peer is refused while a paired device is connected. Otherwise it stops the receiver for the change and starts it again. Connections that have not authenticated never delay a stop. The receiver checks the saved record again after the handshake, so a peer removed in the meantime is refused. Lifecycle, trust and shutdown operations share the backend lock.
 
-The backend sends a changed device name or receive directory to the running receiver as a `configure` command, so no restart is needed. A transfer keeps the directory that was set when its session began. If the command cannot be sent, the backend tries again after five seconds.
+The backend sends a changed device name, receive directory or receive limit to the running receiver as a `configure` command, so no restart is needed. A transfer keeps the directory that was set when its session began. If the command cannot be sent, the backend tries again after five seconds.
 
 ### Admission limits
 
@@ -74,11 +98,11 @@ The Python backend runs a dedicated pairing listener on TCP 7881 when incoming p
 
 ## History API and live state
 
-The authenticated `GET /api/history` endpoint retains the `items`, `total`, `limit` and `offset` response and the 50-record default. It accepts `limit` from 1 to 200, a nonnegative `offset`, `search` up to 128 characters, `direction=send|receive`, `status=active|completed|failed|interrupted` and `order=desc|asc`. SQLite reads the total and the page in one transaction. The index on `(started_at DESC, id DESC)` preserves a deterministic order for equal timestamps in either direction.
+The authenticated `GET /api/history` endpoint retains the `items`, `total`, `limit` and `offset` response and the 50-record default. It accepts `limit` from 1 to 200, a nonnegative `offset`, `search` up to 128 characters, `direction=send|receive`, `status=active|completed|failed|interrupted|cancelled|paused` and `order=desc|asc`. SQLite reads the total and the page in one transaction. The index on `(started_at DESC, id DESC)` preserves a deterministic order for equal timestamps in either direction.
 
 `PUT /api/settings` persists the configuration and returns the saved `settings`. The receiver applies them on its own. `POST /api/server/restart` starts a receiver that has stopped or failed. It returns 202 when the new process is accepted and 409 if the receiver is already running. The next state updates report when the receiver is listening.
 
-Live state and the current transfer list retain all active transfers, pending requests and running jobs plus 64 committed terminal transfers and 32 finished jobs. The job limit reserves the most recent finished receiver and discovery entries if present. Terminal database writes retry while the backend is running. During a persistent storage failure, the affected watcher waits for SQLite before consuming further events. Successfully committed terminal records increment `history_revision` in the existing WebSocket state message. SQLite retains the full history across restarts.
+Live state and the current transfer list retain all active and paused transfers, queued tasks, pending requests and running jobs plus 64 committed terminal transfers and 32 finished jobs. The job limit reserves the most recent finished receiver and discovery entries if present. Terminal database writes retry while the backend is running. During a persistent storage failure, the affected watcher waits for SQLite before consuming further events. Successfully committed terminal records increment `history_revision` in the existing WebSocket state message. SQLite retains the full history across restarts.
 
 ## Snapshot measurement
 

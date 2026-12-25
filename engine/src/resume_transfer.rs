@@ -17,8 +17,10 @@ use crate::protocol::{
     send_status,
 };
 use crate::resume_store::{Entry, Metadata, Store, hex, sync_directory, wire_id};
-use crate::session::Session;
-use crate::tls::{ClientTls, FILES_ALPN, ServerTls, has_receipts};
+use crate::session::{Session, is_pause};
+use crate::tls::{
+    ClientTls, FILES_ALPN, ServerTls, has_receipts, recognize_pause, settle_pause,
+};
 use crate::transfer::{BUFFER_SIZE, copy_range, emit_failure, hash_to_hex, is_interruption};
 
 pub const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(600);
@@ -198,6 +200,7 @@ pub fn send_file(
             Ok(())
         }
         Err(error) => {
+            let error = settle_pause(stream, session, error);
             let cancelled = session.finish();
             if retained
                 && (cancelled || unavailable)
@@ -210,7 +213,10 @@ pub fn send_file(
                 emit_failure(&info, &cleanup, false);
                 return Err(cleanup);
             }
-            emit_failure(&info, &error, cancelled);
+            // Nothing is saved for a file that has not started. It stays unsent.
+            if retained || cancelled || !is_pause(&error) {
+                emit_failure(&info, &error, cancelled);
+            }
             Err(error)
         }
     }
@@ -565,6 +571,7 @@ pub fn receive_file(
             send_status(stream, TransferStatus::Complete)
         }
         Err(error) => {
+            let error = recognize_pause(stream, error);
             let cancelled = session.finish();
             if let Some(metadata) = saved.as_ref()
                 && !publishing
@@ -859,7 +866,7 @@ pub fn hash_prefix(
 
 fn hash_source_prefix(file: &mut File, size: u64, session: &Session) -> io::Result<Sha256> {
     hash_prefix(file, size, || session.check()).map_err(|error| {
-        if error.kind() == io::ErrorKind::UnexpectedEof {
+        if error.kind() == io::ErrorKind::UnexpectedEof && !is_pause(&error) {
             source_changed()
         } else {
             error

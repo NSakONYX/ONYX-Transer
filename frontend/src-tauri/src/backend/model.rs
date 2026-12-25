@@ -36,6 +36,8 @@ pub struct Snapshot {
     #[serde(default)]
     pub sessions: Vec<TransferSession>,
     #[serde(default)]
+    pub queue: Vec<QueuedTransfer>,
+    #[serde(default)]
     pub resume_entries: Vec<ResumeEntry>,
     pub resume_error: Option<String>,
     pub settings: Settings,
@@ -74,6 +76,7 @@ pub enum JobStatus {
     Completed,
     Failed,
     Cancelled,
+    Paused,
 }
 
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
@@ -88,6 +91,9 @@ pub struct Settings {
     pub incoming_transfers: bool,
     #[serde(default = "enabled")]
     pub notifications: bool,
+    /// Limits in MiB/s for all transfers together. None stands for unlimited.
+    pub send_limit: Option<u16>,
+    pub receive_limit: Option<u16>,
 }
 
 fn enabled() -> bool {
@@ -199,6 +205,7 @@ pub enum TransferStatus {
     Failed,
     Interrupted,
     Cancelled,
+    Paused,
 }
 
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
@@ -210,7 +217,50 @@ pub struct TransferSession {
     pub peer: String,
     pub cancel_requested: bool,
     #[serde(default)]
+    pub pause_requested: bool,
+    #[serde(default)]
+    pub can_pause: bool,
+    #[serde(default)]
     pub awaiting_receiver: bool,
+}
+
+/// An outgoing transfer that has not started, or files that a paused session left.
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub struct QueuedTransfer {
+    pub id: String,
+    pub state: QueueState,
+    pub kind: QueueKind,
+    /// Counts only the transfers that start by themselves.
+    pub position: Option<u32>,
+    pub waiting: Option<QueueReason>,
+    pub filename: String,
+    pub file_count: Option<u32>,
+    pub address: String,
+    pub peer_id: String,
+    pub peer_name: Option<String>,
+    pub resume_key: Option<String>,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueState {
+    Queued,
+    Paused,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueKind {
+    Files,
+    Folder,
+    Resume,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueReason {
+    Session,
+    Device,
 }
 
 #[derive(Clone, Deserialize, PartialEq, Serialize)]

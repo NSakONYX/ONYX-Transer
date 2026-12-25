@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from contextlib import closing
 from datetime import UTC, datetime
@@ -6,6 +7,7 @@ from .config import (
     DATABASE_PATH,
     DEFAULT_DEVICE_NAME,
     DEFAULT_RECEIVE_DIRECTORY,
+    MAX_BANDWIDTH,
     MAX_OUTGOING_SESSIONS,
 )
 
@@ -49,6 +51,9 @@ SWITCHES = (
     "incoming_transfers",
     "notifications",
 )
+
+# Optional limits in MiB/s. Without a value there is no limit.
+LIMITS = ("send_limit", "receive_limit")
 
 
 class Database:
@@ -124,6 +129,11 @@ class Database:
                     notifications INTEGER NOT NULL DEFAULT 1
                         CHECK(notifications IN (0, 1))
                 );
+
+                CREATE TABLE IF NOT EXISTS queue (
+                    position INTEGER PRIMARY KEY,
+                    task TEXT NOT NULL
+                );
             """)
 
             columns = {row["name"] for row in connection.execute("PRAGMA table_info(transfers)")}
@@ -143,6 +153,12 @@ class Database:
                     connection.execute(f"""
                         ALTER TABLE settings ADD COLUMN {column}
                         INTEGER NOT NULL DEFAULT 1 CHECK({column} IN (0, 1))
+                    """)
+            for column in LIMITS:
+                if column not in settings_columns:
+                    connection.execute(f"""
+                        ALTER TABLE settings ADD COLUMN {column}
+                        INTEGER CHECK({column} BETWEEN 1 AND {MAX_BANDWIDTH})
                     """)
 
             connection.execute(
@@ -219,7 +235,49 @@ class Database:
                 connection.execute("""
                     DELETE FROM transfers WHERE id = ? AND status = 'active'
                 """, (transfer_id,))
+            if key:
+                # A transfer is no longer paused once it continues.
+                connection.execute("""
+                    DELETE FROM transfers
+                    WHERE resume_key = ? AND direction = ? AND status = 'paused' AND id <> ?
+                """, (key, direction, transfer_id))
             return cursor.rowcount == 1
+
+    def withdraw_transfer(self, transfer_id):
+        """Forget a file that was announced but not started."""
+        with closing(self.connect()) as connection, connection:
+            connection.execute(
+                "DELETE FROM transfers WHERE id = ? AND status = 'active'", (transfer_id,)
+            )
+
+    def paused_transfers(self):
+        with closing(self.connect()) as connection:
+            return [dict(row) for row in connection.execute("""
+                SELECT * FROM transfers WHERE status = 'paused' ORDER BY started_at, id
+            """)]
+
+    def end_pause(self, transfer_id, status, error):
+        """Record the outcome of a paused transfer that cannot continue."""
+        with closing(self.connect()) as connection, connection:
+            connection.execute("""
+                UPDATE transfers SET status = ?, error = ?
+                WHERE id = ? AND status = 'paused'
+            """, (status, error, transfer_id))
+
+    def load_queue(self):
+        with closing(self.connect()) as connection:
+            return [
+                json.loads(row["task"])
+                for row in connection.execute("SELECT task FROM queue ORDER BY position")
+            ]
+
+    def save_queue(self, tasks):
+        with closing(self.connect()) as connection, connection:
+            connection.execute("DELETE FROM queue")
+            connection.executemany(
+                "INSERT INTO queue (position, task) VALUES (?, ?)",
+                [(position, json.dumps(task)) for position, task in enumerate(tasks)],
+            )
 
     def completed_outgoing_keys(self, keys):
         placeholders = ", ".join("?" for _ in keys)
@@ -304,7 +362,9 @@ class Database:
                     automatic_discovery,
                     incoming_pairing,
                     incoming_transfers,
-                    notifications
+                    notifications,
+                    send_limit,
+                    receive_limit
                 FROM settings
                 WHERE id = 1
             """).fetchone()
@@ -322,7 +382,9 @@ class Database:
                     automatic_discovery = ?,
                     incoming_pairing = ?,
                     incoming_transfers = ?,
-                    notifications = ?
+                    notifications = ?,
+                    send_limit = ?,
+                    receive_limit = ?
                 WHERE id = 1
             """,
                 (
@@ -333,5 +395,7 @@ class Database:
                     settings["incoming_pairing"],
                     settings["incoming_transfers"],
                     settings["notifications"],
+                    settings["send_limit"],
+                    settings["receive_limit"],
                 ),
             )

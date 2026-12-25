@@ -1,9 +1,11 @@
-//! Receiver settings that can change while the receiver is running.
+//! Settings that can change while the engine is running.
 use std::env;
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 use serde::Deserialize;
+
+use crate::bandwidth;
 
 static CURRENT: LazyLock<Mutex<Configuration>> = LazyLock::new(|| {
     Mutex::new(Configuration {
@@ -13,6 +15,8 @@ static CURRENT: LazyLock<Mutex<Configuration>> = LazyLock::new(|| {
             .unwrap_or_default(),
         receive_directory: env::var_os("ONYX_RECEIVE_DIRECTORY")
             .map_or_else(|| PathBuf::from("received"), PathBuf::from),
+        // The first use of the limit reads it from the environment.
+        bandwidth_limit: None,
     })
 });
 
@@ -20,6 +24,9 @@ static CURRENT: LazyLock<Mutex<Configuration>> = LazyLock::new(|| {
 pub struct Configuration {
     pub device_name: String,
     pub receive_directory: PathBuf,
+    /// Bytes per second in the direction of this process.
+    #[serde(default)]
+    pub bandwidth_limit: Option<u64>,
 }
 
 fn lock() -> MutexGuard<'static, Configuration> {
@@ -31,5 +38,6 @@ pub fn current() -> Configuration {
 }
 
 pub fn replace(configuration: Configuration) {
+    bandwidth::set_limit(configuration.bandwidth_limit);
     *lock() = configuration;
 }

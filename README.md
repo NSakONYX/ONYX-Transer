@@ -33,10 +33,10 @@ Version 0.9.0 is a **public beta** for testing on real computers and networks. I
 
 - Discover devices on the LAN and pair them with a one-time eight-digit code.
 - Send files and whole folders through the native pickers or drag and drop. The receiver sees every file and its size, and approves a set of files or a folder once.
-- Run multiple outgoing sessions, cancel transfers, and resume eligible partial transfers after an interruption.
+- Run multiple outgoing sessions and queue further transfers. Pause, resume or cancel them, and resume eligible partial transfers after an interruption.
 - Choose another folder for a single incoming transfer, and show received files in the file manager.
 - Search and filter local history by direction and status. Inspect timestamps, errors, and SHA-256 checksums where available.
-- Configure the device name, receive folder, outgoing session limit, and ONYX, Dark, or Light theme.
+- Configure the device name, receive folder, outgoing session limit, optional bandwidth limits, and ONYX, Dark, or Light theme.
 
 ## Installation
 

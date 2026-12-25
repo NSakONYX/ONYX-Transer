@@ -125,6 +125,21 @@ pub async fn cancel_session(
 }
 
 #[tauri::command]
+pub async fn pause_session(backend: State<'_, Arc<Backend>>, id: String) -> Result<(), ApiError> {
+    backend.api()?.pause_session(&id).await
+}
+
+#[tauri::command]
+pub async fn resume_queued(backend: State<'_, Arc<Backend>>, id: String) -> Result<(), ApiError> {
+    backend.api()?.resume_queued(&id).await
+}
+
+#[tauri::command]
+pub async fn remove_queued(backend: State<'_, Arc<Backend>>, id: String) -> Result<(), ApiError> {
+    backend.api()?.remove_queued(&id).await
+}
+
+#[tauri::command]
 pub async fn resume_transfer(
     backend: State<'_, Arc<Backend>>,
     id: String,

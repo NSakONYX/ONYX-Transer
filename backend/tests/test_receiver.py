@@ -245,6 +245,7 @@ class AutomaticReceiverTests(unittest.TestCase):
                 return receiver_job(api)["effective_settings"] == {
                     "device_name": name,
                     "receive_directory": str(directory),
+                    "bandwidth_limit": None,
                 }
 
             save(incoming_transfers=True, receive_directory=str(first), device_name="First")

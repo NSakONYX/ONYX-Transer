@@ -3,7 +3,7 @@ use std::io::{self, Read, Write};
 use crate::approval::{self, Contents, Offer};
 use crate::diagnostics::{Stage, timed};
 use crate::file_limits::{validate_filename, validate_filesize};
-use crate::session::Session;
+use crate::session::{Session, is_pause};
 use crate::tls::ServerTls;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -157,6 +157,8 @@ pub fn is_interruption(error: &io::Error) -> bool {
 pub fn emit_failure(info: &TransferInfo, error: &io::Error, cancelled: bool) {
     if cancelled {
         emit(Event::TransferCancelled { transfer: info });
+    } else if is_pause(error) {
+        emit(Event::TransferPaused { transfer: info });
     } else if is_interruption(error) {
         emit(Event::TransferInterrupted {
             transfer: info,

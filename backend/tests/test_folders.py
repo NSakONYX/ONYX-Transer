@@ -513,13 +513,12 @@ class FolderTests(unittest.TestCase):
                 "files": [str(invalid)],
             })
             self.assertEqual(code, 400, response)
-            code, response = api("transfers/send", {
-                "address": "127.0.0.1:7878", "peer_id": api("identity")[1]["fingerprint"],
-                "folders": [str(source / name) for name in ("src", "empty", "src/deep")] * 2
-                + [str(source), str(invalid)],
-            })
-            self.assertEqual(code, 409, response)
-            self.assertIn("5 outgoing sessions", response["detail"])
+            # Every folder needs a session, and only four can be open at once.
+            jobs = self.send(api, [
+                *(source / name for name in ("src", "empty", "src/deep")), source, invalid,
+                source / "src",
+            ])
+            self.assertEqual([item["id"] for item in api("state")[1]["queue"]], jobs[4:])
 
 
 if __name__ == "__main__":

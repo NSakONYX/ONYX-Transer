@@ -69,8 +69,8 @@ export function useFileSelection(acceptDrops: boolean) {
     };
   }, [acceptDrops, addPaths, run]);
 
-  function send(status: BackendStatus, destination: Device | undefined, maxSessions: number | undefined) {
-    if (!destination || sendBlocker(status, files, destination, maxSessions)) return;
+  function send(status: BackendStatus, destination: Device | undefined) {
+    if (!destination || sendBlocker(status, files, destination)) return;
     return run("send", async () => {
       const checked = await backendApi.inspectFiles(files.map((file) => file.path));
       setFiles(mergeFiles([], checked));
@@ -82,7 +82,7 @@ export function useFileSelection(acceptDrops: boolean) {
         setError("A folder now has more items that cannot be sent. Review the queue before sending.");
         return;
       }
-      const problem = sendBlocker(status, checked, destination, maxSessions);
+      const problem = sendBlocker(status, checked, destination);
       if (problem) {
         setError(problem);
         return;

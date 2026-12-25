@@ -22,7 +22,7 @@ pub type Shared = Arc<Mutex<Table>>;
 
 #[derive(Clone, Copy)]
 pub enum Stage {
-    /// Reading or writing through TLS. Includes the four socket stages below.
+    /// Reading or writing through TLS. Includes the five stages below.
     TlsRead,
     TlsWrite,
     /// Waiting until the socket is ready.
@@ -30,6 +30,8 @@ pub enum Stage {
     NetworkWriteWait,
     SocketRead,
     SocketWrite,
+    /// Waiting for the bandwidth limit.
+    LimitWait,
     DiskRead,
     DiskWrite,
     /// A whole checkpoint. Includes its data synchronization. Those made while
@@ -98,6 +100,7 @@ impl Table {
             Stage::NetworkWriteWait,
             Stage::SocketRead,
             Stage::SocketWrite,
+            Stage::LimitWait,
         ]);
         PhaseReport {
             ms: milliseconds(self.elapsed[phase as usize]),
@@ -105,6 +108,7 @@ impl Table {
             network_write_wait: stage(Stage::NetworkWriteWait),
             socket_read: stage(Stage::SocketRead),
             socket_write: stage(Stage::SocketWrite),
+            limit_wait: stage(Stage::LimitWait),
             // What remains is record processing, encryption and buffer copies.
             tls_ms: (!tls.is_zero()).then(|| milliseconds(tls.saturating_sub(socket))),
             disk_read: stage(Stage::DiskRead),
@@ -139,6 +143,8 @@ pub struct PhaseReport {
     socket_read: Option<StageReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     socket_write: Option<StageReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limit_wait: Option<StageReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tls_ms: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]

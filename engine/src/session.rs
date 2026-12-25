@@ -1,12 +1,15 @@
 use std::collections::HashMap;
+use std::error::Error;
+use std::fmt;
 use std::io::{self, IoSlice, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::num::NonZeroUsize;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use polling::{Event as Interest, Events, Poller};
 
+use crate::bandwidth::Share;
 use crate::diagnostics::{Stage, timed};
 use crate::events::{Direction, Event, emit, next_id};
 use crate::tcp_info::{self, TcpInfo};
@@ -17,8 +20,31 @@ static ACTIVE: LazyLock<Mutex<HashMap<u64, Arc<Control>>>> =
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
     Active,
+    /// The user has paused the transfer, but its connection is still open.
+    Pausing,
     Cancelled,
     Finished,
+}
+
+/// The sender has stopped a transfer that it can resume later.
+#[derive(Debug)]
+struct Paused;
+
+impl fmt::Display for Paused {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Transfer paused")
+    }
+}
+
+impl Error for Paused {}
+
+/// The data is kept like after any other end of the connection.
+pub fn paused() -> io::Error {
+    io::Error::new(io::ErrorKind::UnexpectedEof, Paused)
+}
+
+pub fn is_pause(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|error| error.is::<Paused>())
 }
 
 /// Ends the connection of a transport that another thread may be waiting on.
@@ -36,7 +62,21 @@ impl Interrupt {
 
 struct Control {
     interrupt: Interrupt,
+    direction: Direction,
     state: Mutex<State>,
+    /// Wakes a session that waits for the bandwidth limit.
+    changed: Condvar,
+}
+
+impl Control {
+    fn sleep(&self, time: Duration) -> io::Result<()> {
+        let state = self.state.lock().unwrap();
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, time, |state| check_state(*state).is_ok())
+            .unwrap();
+        check_state(*state)
+    }
 }
 
 pub struct Session {
@@ -45,15 +85,18 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn register(transport: &mut Transport) -> io::Result<Self> {
+    pub fn register(transport: &mut Transport, direction: Direction) -> io::Result<Self> {
         let session = Self {
             id: next_id(),
             control: Arc::new(Control {
                 interrupt: transport.interrupt()?,
+                direction,
                 state: Mutex::new(State::Active),
+                changed: Condvar::new(),
             }),
         };
         transport.control = Some(Arc::clone(&session.control));
+        transport.share = Some(Share::new(direction));
         ACTIVE
             .lock()
             .unwrap()
@@ -63,38 +106,46 @@ impl Session {
 
     pub fn execute(
         self,
-        direction: Direction,
         file_count: usize,
         peer: &str,
         operation: impl FnOnce(&Self) -> io::Result<()>,
     ) -> io::Result<()> {
         emit(Event::SessionStarted {
             session_id: self.id,
-            direction,
+            direction: self.control.direction,
             file_count,
             peer,
         });
 
         let result = operation(&self);
         let cancelled = self.finish();
+        let paused = !cancelled && result.as_ref().is_err_and(is_pause);
         let session_id = self.id;
         drop(self);
         emit(Event::SessionFinished {
             session_id,
             cancelled,
+            paused,
         });
-        if cancelled { Ok(()) } else { result }
+        if cancelled || paused { Ok(()) } else { result }
     }
 
     pub fn check(&self) -> io::Result<()> {
         check_state(*self.control.state.lock().unwrap())
     }
 
+    pub fn is_pausing(&self) -> bool {
+        *self.control.state.lock().unwrap() == State::Pausing
+    }
+
     // Serialize the short publication step with cancellation. Hashing and
-    // syncing the temporary file both happen outside this lock.
+    // syncing the temporary file both happen outside this lock. A pause has come
+    // too late for a file that is already complete.
     pub fn commit(&self, last: bool, publish: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
         let mut state = self.control.state.lock().unwrap();
-        check_state(*state)?;
+        if *state == State::Cancelled {
+            return Err(session_cancelled());
+        }
         publish()?;
         if last {
             *state = State::Finished;
@@ -122,19 +173,41 @@ impl Drop for Session {
     }
 }
 
+fn session_cancelled() -> io::Error {
+    io::Error::other("Session cancelled")
+}
+
 fn check_state(state: State) -> io::Result<()> {
-    if state == State::Cancelled {
-        return Err(io::Error::other("Session cancelled"));
+    match state {
+        State::Active | State::Finished => Ok(()),
+        State::Pausing => Err(paused()),
+        State::Cancelled => Err(session_cancelled()),
     }
-    Ok(())
+}
+
+/// End a session at the next opportunity and keep its data. Only the sender can
+/// resume a transfer, so only the sender can pause one.
+pub fn pause(id: u64) {
+    let control = ACTIVE.lock().unwrap().get(&id).cloned();
+    if let Some(control) = control
+        && control.direction == Direction::Send
+    {
+        let mut state = control.state.lock().unwrap();
+        if *state == State::Active {
+            *state = State::Pausing;
+            control.changed.notify_all();
+            let _ = control.interrupt.poller.notify();
+        }
+    }
 }
 
 pub fn cancel(id: u64) {
     let control = ACTIVE.lock().unwrap().get(&id).cloned();
     if let Some(control) = control {
         let mut state = control.state.lock().unwrap();
-        if *state == State::Active {
+        if matches!(*state, State::Active | State::Pausing) {
             *state = State::Cancelled;
+            control.changed.notify_all();
             control.interrupt.shut_down();
         }
     }
@@ -151,6 +224,7 @@ pub struct Transport {
     poller: Arc<Poller>,
     events: Events,
     control: Option<Arc<Control>>,
+    share: Option<Share>,
     read_timeout: Duration,
     write_timeout: Duration,
     deadline: Option<Instant>,
@@ -175,6 +249,7 @@ impl Transport {
             poller,
             events: Events::with_capacity(NonZeroUsize::MIN),
             control: None,
+            share: None,
             read_timeout,
             write_timeout,
             deadline: None,
@@ -216,6 +291,39 @@ impl Transport {
         std::mem::replace(&mut self.read_timeout, timeout)
     }
 
+    /// Finish the connection of a paused session. Its state no longer ends reads and
+    /// writes, but cancelling the session still closes the socket.
+    pub fn detach(&mut self, deadline: Instant) {
+        self.control = None;
+        self.share = None;
+        self.deadline = Some(deadline);
+    }
+
+    /// Announce the end of the data and wait until the peer has closed the connection.
+    pub fn drain(&mut self) -> io::Result<()> {
+        self.socket.shutdown(Shutdown::Write)?;
+        let mut unused = [0; 4096];
+        while self.read(&mut unused)? != 0 {}
+        Ok(())
+    }
+
+    /// How much may be transferred now. This can wait for the bandwidth limit, which
+    /// is not a delay of the network and never counts towards a timeout.
+    fn allowance(&mut self, direction: Direction) -> io::Result<usize> {
+        let (Some(share), Some(control)) = (&mut self.share, &self.control) else {
+            return Ok(usize::MAX);
+        };
+        share.available(direction, |time| {
+            timed(Stage::LimitWait, || control.sleep(time))
+        })
+    }
+
+    fn spend(&mut self, bytes: usize) {
+        if let Some(share) = &mut self.share {
+            share.spend(bytes);
+        }
+    }
+
     fn wait_for_io<T>(
         &mut self,
         interest: Interest,
@@ -238,7 +346,11 @@ impl Transport {
         }
         loop {
             if let Some(control) = &self.control {
-                check_state(*control.state.lock().unwrap())?;
+                let state = *control.state.lock().unwrap();
+                // The answer to data that was already sent is still worth reading.
+                if state != State::Pausing || interest.writable {
+                    check_state(state)?;
+                }
             }
             match timed(transferring, || operation(&self.socket)) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -269,29 +381,51 @@ impl Drop for Transport {
 
 impl Read for Transport {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.wait_for_io(
+        let length = buffer.len().min(self.allowance(Direction::Receive)?);
+        let bytes = self.wait_for_io(
             Interest::readable(SOCKET_KEY),
             self.read_timeout,
-            |mut socket| socket.read(buffer),
-        )
+            |mut socket| socket.read(&mut buffer[..length]),
+        )?;
+        self.spend(bytes);
+        Ok(bytes)
     }
 }
 
 impl Write for Transport {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        self.wait_for_io(
+        let length = buffer.len().min(self.allowance(Direction::Send)?);
+        let bytes = self.wait_for_io(
             Interest::writable(SOCKET_KEY),
             self.write_timeout,
-            |mut socket| socket.write(buffer),
-        )
+            |mut socket| socket.write(&buffer[..length]),
+        )?;
+        self.spend(bytes);
+        Ok(bytes)
     }
 
     fn write_vectored(&mut self, buffers: &[IoSlice<'_>]) -> io::Result<usize> {
-        self.wait_for_io(
+        let mut allowed = self.allowance(Direction::Send)?;
+        let whole = buffers
+            .iter()
+            .take_while(|buffer| {
+                let fits = buffer.len() <= allowed;
+                allowed = allowed.saturating_sub(buffer.len());
+                fits
+            })
+            .count();
+        if whole == 0
+            && let Some(first) = buffers.first()
+        {
+            return self.write(first);
+        }
+        let bytes = self.wait_for_io(
             Interest::writable(SOCKET_KEY),
             self.write_timeout,
-            |mut socket| socket.write_vectored(buffers),
-        )
+            |mut socket| socket.write_vectored(&buffers[..whole]),
+        )?;
+        self.spend(bytes);
+        Ok(bytes)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -376,7 +510,7 @@ mod tests {
     #[test]
     fn cancellation_wakes_a_blocked_read() {
         let (mut transport, _peer) = connected_transport(Duration::from_secs(5));
-        let session = Session::register(&mut transport).unwrap();
+        let session = Session::register(&mut transport, Direction::Receive).unwrap();
         let (done, result) = mpsc::channel();
         let worker = thread::spawn(move || {
             done.send(transport.read(&mut [0])).unwrap();
@@ -399,8 +533,8 @@ mod tests {
         let timeout = Duration::from_secs(1);
         let (mut first_socket, _first_peer) = connected_transport(timeout);
         let (mut other_socket, _other_peer) = connected_transport(timeout);
-        let first = Session::register(&mut first_socket).unwrap();
-        let other = Session::register(&mut other_socket).unwrap();
+        let first = Session::register(&mut first_socket, Direction::Send).unwrap();
+        let other = Session::register(&mut other_socket, Direction::Send).unwrap();
 
         cancel(first.id);
         cancel(first.id);
@@ -415,5 +549,44 @@ mod tests {
         other.commit(true, || Ok(())).unwrap();
         cancel(other.id);
         assert!(!other.finish());
+    }
+
+    #[test]
+    fn a_pause_stops_sending_but_not_a_completion() {
+        let (mut socket, mut peer) = connected_transport(Duration::from_secs(5));
+        let session = Session::register(&mut socket, Direction::Send).unwrap();
+        pause(session.id);
+        assert!(is_pause(&session.check().unwrap_err()));
+        assert!(is_pause(&socket.write(b"x").unwrap_err()));
+        peer.write_all(b"x").unwrap();
+        socket.read_exact(&mut [0]).unwrap();
+        session.commit(false, || Ok(())).unwrap();
+        assert!(session.is_pausing());
+
+        cancel(session.id);
+        assert!(!is_pause(&session.check().unwrap_err()));
+        assert!(session.finish());
+
+        let (mut socket, _peer) = connected_transport(Duration::from_secs(5));
+        let receiver = Session::register(&mut socket, Direction::Receive).unwrap();
+        pause(receiver.id);
+        assert!(receiver.check().is_ok());
+    }
+
+    #[test]
+    fn pausing_and_cancelling_end_a_wait_for_the_bandwidth_limit() {
+        for (stop, paused) in [(pause as fn(u64), true), (cancel, false)] {
+            let (mut socket, _peer) = connected_transport(Duration::from_secs(5));
+            let session = Session::register(&mut socket, Direction::Send).unwrap();
+            let start = Instant::now();
+            let error = thread::scope(|scope| {
+                let sleeper = scope.spawn(|| session.control.sleep(Duration::from_secs(20)));
+                thread::sleep(Duration::from_millis(20));
+                stop(session.id);
+                sleeper.join().unwrap().unwrap_err()
+            });
+            assert_eq!(is_pause(&error), paused);
+            assert!(start.elapsed() < Duration::from_secs(5));
+        }
     }
 }

@@ -7,15 +7,17 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
-from .config import DATA_DIRECTORY
+from .config import DATA_DIRECTORY, validate_address
 from .discovery import Discovery
 from .engine_bridge import EngineBridge
 from .pairing import Pairing
 from .receiver import Receiver
 from .transfer_manager import TransferManager
+from .transfer_queue import TransferQueue
 
 logger = logging.getLogger(__name__)
 RECENT_JOB_LIMIT = 32
+MIB = 1024 * 1024
 
 
 class EngineManager:
@@ -39,9 +41,10 @@ class EngineManager:
         self.transfer_manager = TransferManager()
 
         self.jobs = {}
-        self.discovery = Discovery(self.bridge, self.security, self.notify)
+        self.discovery = Discovery(self.bridge, self.security, self.devices_changed)
         self.pairing = Pairing(self)
         self.receiver = Receiver(self)
+        self.queue = TransferQueue(self)
         self.trust_revision = 0
         self.history_revision = 0
 
@@ -59,7 +62,7 @@ class EngineManager:
         async with self.lock:
             return await self._start_job(kind, arguments, peer_id)
 
-    async def _start_job(self, kind, arguments, peer_id=None, resume_entry=None, sessions=1):
+    async def _start_job(self, kind, arguments, peer_id=None, task=None):
         if self.closing:
             raise RuntimeError("Engine manager is shutting down")
 
@@ -70,18 +73,7 @@ class EngineManager:
         ):
             raise RuntimeError(f"{kind} process already running")
 
-        if kind == "send":
-            active_sends = sum(job["kind"] == "send" for job in active_jobs)
-
-            if active_sends + sessions > self.settings["max_outgoing_sessions"]:
-                raise RuntimeError(
-                    "Maximum outgoing sessions reached"
-                    if sessions == 1
-                    else f"This selection needs {sessions} outgoing sessions, one for "
-                    "every folder. Send fewer folders at once or raise the limit in Settings."
-                )
-
-        job_id = uuid4().hex
+        job_id = task["id"] if task is not None else uuid4().hex
 
         environment = await asyncio.to_thread(self._job_environment, kind, peer_id)
         process = await self.bridge.start(arguments, environment)
@@ -105,12 +97,10 @@ class EngineManager:
             self.jobs[job_id].update(
                 address=arguments[1],
                 peer_id=peer_id,
-                filename=Path(arguments[2]).name if len(arguments) == 3 else None,
+                filename=task["filename"] if len(arguments) == 3 else None,
             )
-            if resume_entry is not None:
-                self.jobs[job_id].update(
-                    filename=resume_entry["filename"], resume_key=resume_entry["key"]
-                )
+            if task["resume_key"] is not None:
+                self.jobs[job_id]["resume_key"] = task["resume_key"]
 
         self.processes[job_id] = process
 
@@ -119,6 +109,36 @@ class EngineManager:
         self.notify()
 
         return job_id
+
+    def available_sessions(self):
+        active = sum(self.jobs[job_id]["kind"] == "send" for job_id in self.processes)
+        return self.settings["max_outgoing_sessions"] - active
+
+    def record_unstarted(self, task, error):
+        """Show why a queued transfer could not even start."""
+        now = datetime.now(UTC).isoformat()
+        self.jobs[task["id"]] = {
+            "id": task["id"],
+            "kind": "send",
+            "status": "failed",
+            "ready": False,
+            "pid": None,
+            "exit_code": None,
+            "error": error,
+            "stop_requested": False,
+            "started_at": now,
+            "finished_at": now,
+            "address": task["address"],
+            "peer_id": task["peer_id"],
+            "filename": task["filename"],
+        }
+        self.prune_jobs()
+        self.notify()
+
+    def bandwidth_limit(self, setting):
+        """Return a limit from the settings in bytes per second."""
+        limit = self.settings[setting]
+        return None if limit is None else limit * MIB
 
     def _job_environment(self, kind, peer_id):
         if kind == "discover":
@@ -135,6 +155,9 @@ class EngineManager:
             environment.update(self.security.server_environment())
         elif kind == "send":
             environment.update(self.security.client_environment(peer_id))
+
+        limit = self.bandwidth_limit("receive_limit" if kind == "server" else "send_limit")
+        environment["ONYX_BANDWIDTH_LIMIT"] = str(limit or 0)
 
         return environment
 
@@ -182,6 +205,9 @@ class EngineManager:
             elif job.get("cancelled"):
                 job["status"] = "cancelled"
 
+            elif job.get("paused"):
+                job["status"] = "paused"
+
             elif exit_code != 0 or job["error"]:
                 job["status"] = "failed"
 
@@ -214,6 +240,9 @@ class EngineManager:
                     del self.sessions[key]
 
             self.processes.pop(job_id, None)
+            if job["kind"] == "send" and self.queue.finished(job):
+                # Nothing was sent. The task is in the queue again.
+                del self.jobs[job_id]
             self.prune_jobs()
 
             if job["kind"] == "server":
@@ -271,6 +300,9 @@ class EngineManager:
                     "file_count": event["file_count"],
                     "peer": event["peer"],
                     "cancel_requested": False,
+                    "pause_requested": False,
+                    # Only the sender can resume a transfer, so only it can pause one.
+                    "can_pause": False,
                     "awaiting_receiver": False,
                 }
 
@@ -278,6 +310,19 @@ class EngineManager:
                 session = self.sessions.get(f"{job_id}:{event['session_id']}")
                 if session is not None:
                     session["awaiting_receiver"] = event["awaiting"]
+
+            case "transfer_started" if job["kind"] == "send":
+                session = self.sessions.get(f"{job_id}:{event['transfer'].get('session_id')}")
+                if session is not None:
+                    session["can_pause"] = True
+
+            case "transfer_completed" if job["kind"] == "send":
+                self.queue.file_sent(job_id, event["transfer"]["filename"])
+
+            case "transfer_paused":
+                session = self.sessions.get(f"{job_id}:{event['transfer'].get('session_id')}")
+                if session is not None:
+                    session["paused_transfer"] = event["transfer"]
 
             case "transfer_cancelled":
                 session_key = f"{job_id}:{event['transfer']['session_id']}"
@@ -311,6 +356,12 @@ class EngineManager:
                         }
                     event = {"event": "transfer_cancelled", "transfer": info}
 
+                elif session is not None and event["paused"]:
+                    await self.withdraw_unstarted(session_key)
+                    if job["kind"] == "send":
+                        job["paused"] = True
+                        self.queue.session_paused(job_id, session.get("paused_transfer"))
+
             case "incoming_request":
                 request_key = f"{job_id}:{event['request_id']}"
                 # The engine repeats a request after its location has changed.
@@ -340,6 +391,10 @@ class EngineManager:
                 self.close_request(request_key, event["decision"])
 
             case "error":
+                if event["context"] in ("connect", "busy"):
+                    # Nothing was offered to the receiver.
+                    job["unreachable"] = event["context"]
+
                 # The receiver also reports errors of individual connections.
                 if job["kind"] != "server" or event["context"] == "engine":
                     job["error"] = event["message"]
@@ -427,6 +482,14 @@ class EngineManager:
                     self.history_revision += 1
                 return
 
+    async def withdraw_unstarted(self, session_key):
+        for transfer_id in self.transfer_manager.withdraw(session_key):
+            try:
+                await asyncio.to_thread(self.database.withdraw_transfer, transfer_id)
+            except (sqlite3.Error, OSError):
+                # The next start of the application marks it as interrupted.
+                logger.exception("Failed to update transfer history")
+
     async def get_history(self, limit=50, offset=0, **filters):
         return await asyncio.to_thread(
             self.database.get_history, limit, offset, **filters
@@ -441,7 +504,11 @@ class EngineManager:
                 receiver_changed = (
                     merged["incoming_transfers"] != self.settings["incoming_transfers"]
                 )
+                limit_changed = merged["send_limit"] != self.settings["send_limit"]
                 self.settings = merged
+                if limit_changed:
+                    await self.limit_active_sends()
+                self.queue.wake()
                 if receiver_changed:
                     self.receiver.reset()
                 else:
@@ -471,8 +538,31 @@ class EngineManager:
             None,
         )
 
+    async def limit_active_sends(self):
+        async def configure(process):
+            try:
+                async with asyncio.timeout(5):
+                    await self.bridge.configure(
+                        process,
+                        self.settings["device_name"],
+                        self.settings["receive_directory"],
+                        self.bandwidth_limit("send_limit"),
+                    )
+            except OSError:
+                # An engine that has just finished needs no limit.
+                logger.warning("Unable to limit an active transfer", exc_info=True)
+
+        await asyncio.gather(*(
+            configure(process) for job_id, process in self.processes.items()
+            if self.jobs[job_id]["kind"] == "send"
+        ))
+
     def receiver_settings(self):
-        return {key: self.settings[key] for key in ("device_name", "receive_directory")}
+        return {
+            "device_name": self.settings["device_name"],
+            "receive_directory": self.settings["receive_directory"],
+            "bandwidth_limit": self.bandwidth_limit("receive_limit"),
+        }
 
     async def configure_receiver(self, job):
         settings = self.receiver_settings()
@@ -525,27 +615,16 @@ class EngineManager:
         return self.settings["device_name"], receiver_available, self.pairing.available
 
     async def send_files(self, address, files, folders, peer_id):
-        """Send the files in one session and every folder in its own."""
-        commands = [["client", address, *files]] if files else []
-        commands += [["client-folder", address, folder] for folder in folders]
+        """Send the files in one session and every folder in its own.
 
-        async def start():
-            job_ids = []
-            try:
-                for index, command in enumerate(commands):
-                    job_ids.append(
-                        await self._start_job(
-                            "send", command, peer_id, sessions=len(commands) - index
-                        )
-                    )
-            except Exception:
-                # Do not send only a part of the selection.
-                await asyncio.gather(*(self.stop_job(job_id) for job_id in job_ids))
-                raise
-            return job_ids
-
+        Sessions above the limit wait in the queue.
+        """
         async with self.lock:
-            return await self._finish_operation(start())
+            peer = await asyncio.to_thread(self.security.get_peer, peer_id)
+            new_task = self.queue.new_task
+            tasks = [new_task("files", address, peer, files)] if files else []
+            tasks += [new_task("folder", address, peer, [folder]) for folder in folders]
+            return await self._finish_operation(self.queue.add(tasks))
 
     def clean_partial_folders(self):
         """Delete discarded and expired folders in the background.
@@ -566,6 +645,7 @@ class EngineManager:
 
     async def refresh_resume_entries(self):
         async with self.resume_scan_lock:
+            paused = self.transfer_manager.paused()
             try:
                 events = await self.bridge.storage(["resume-list"], self.resume_directory)
                 entries = {
@@ -594,15 +674,58 @@ class EngineManager:
             else:
                 self.resume_entries = entries
                 self.resume_error = None
+                await self.review_paused(paused)
             self.notify()
 
-    def resume_busy(self, key):
-        return any(self.jobs[job_id].get("resume_key") == key for job_id in self.processes)
+    def resume_saved(self, key):
+        """Whether a transfer can still be resumed. The list omits transfers in use."""
+        return key in self.resume_entries or any(
+            (self.resume_directory / f"{key}{suffix}").exists()
+            for suffix in (".json", ".acknowledged")
+        )
 
-    async def resume_transfer(self, key, validate_address):
+    async def review_paused(self, transfers):
+        """Correct paused transfers whose data has expired in the meantime."""
+        for transfer in transfers:
+            if not self.resume_saved(transfer["resume_key"]):
+                await self.end_pause(
+                    transfer["id"], "interrupted", "The saved data is no longer available."
+                )
+
+    async def end_pause(self, transfer_id, status, error=None):
+        try:
+            await asyncio.to_thread(self.database.end_pause, transfer_id, status, error)
+        except (sqlite3.Error, OSError):
+            logger.exception("Failed to update transfer history")
+            return
+        self.transfer_manager.end_pause(transfer_id, status, error)
+        self.history_revision += 1
+
+    async def restore_paused(self):
+        """Show the transfers again that were paused when the application closed."""
+        if self.resume_error:
+            return
+        try:
+            rows = await asyncio.to_thread(self.database.paused_transfers)
+        except (sqlite3.Error, OSError):
+            logger.exception("Failed to read paused transfers")
+            return
+        for row in rows:
+            entry = self.resume_entries.get(row["resume_key"])
+            if entry is not None:
+                self.transfer_manager.restore_paused(row, entry["peer_id"])
+            else:
+                await self.review_paused([row])
+
+    def resume_busy(self, key):
+        return self.queue.resumes(key) or any(
+            self.jobs[job_id].get("resume_key") == key for job_id in self.processes
+        )
+
+    async def resume_transfer(self, key):
         async with self.lock:
             if self.resume_busy(key):
-                raise RuntimeError("The transfer is already being resumed")
+                raise RuntimeError("The transfer is already being resumed or in the queue")
             await self.refresh_resume_entries()
             if self.resume_error:
                 raise OSError(self.resume_error)
@@ -626,9 +749,34 @@ class EngineManager:
                 except ValueError:
                     continue
                 break
-            return await self._finish_operation(self._start_job(
-                "send", ["resume", address, key], peer_id, resume_entry=entry,
-            ))
+            peer = await asyncio.to_thread(self.security.get_peer, peer_id)
+            task = self.queue.new_task(
+                "resume", address, peer, [entry["location"]],
+                resume_key=key,
+                filename=entry["filename"],
+                file_count=(entry.get("folder") or {}).get("files"),
+            )
+
+            async def resume():
+                job_id, = await self.queue.add([task])
+                if rest := self.queue.rest_of(key):
+                    await self.queue.release(rest)
+                return job_id
+
+            return await self._finish_operation(resume())
+
+    async def resume_queued(self, task_id):
+        async with self.lock:
+            task = self.queue.find(task_id)
+            if self.closing or task["state"] != "paused":
+                raise RuntimeError("The transfer is already in the queue")
+            await self._finish_operation(self.queue.release([task]))
+
+    async def remove_queued(self, task_id):
+        async with self.lock:
+            if self.closing:
+                raise RuntimeError("Engine manager is shutting down")
+            await self._finish_operation(self.queue.remove([self.queue.find(task_id)]))
 
     async def discard_transfer(self, key):
         async with self.lock:
@@ -641,8 +789,16 @@ class EngineManager:
                     raise OSError(self.resume_error)
                 if key not in self.resume_entries:
                     raise LookupError("Partial transfer is no longer available")
+                paused = [
+                    transfer["id"] for transfer in self.transfer_manager.paused()
+                    if transfer["resume_key"] == key
+                ]
                 try:
                     await self.bridge.storage(["resume-discard", key], self.resume_directory)
+                    for transfer_id in paused:
+                        await self.end_pause(transfer_id, "cancelled")
+                    if rest := self.queue.rest_of(key):
+                        await self.queue.remove(rest)
                 finally:
                     await self.refresh_resume_entries()
                     self.clean_partial_folders()
@@ -732,6 +888,8 @@ class EngineManager:
                 if revoke:
                     await self._stop_server()
                 result = await asyncio.to_thread(operation, *args)
+                if revoke:
+                    await self.drop_queued(fingerprint.lower())
                 self.trust_revision += 1
                 self.notify()
                 return result
@@ -739,8 +897,26 @@ class EngineManager:
             # Keep the trust lock until disk writes finish, even if the request is cancelled.
             return await self._finish_operation(commit())
 
+    async def drop_queued(self, fingerprint):
+        """Nothing waits for a device that is no longer trusted."""
+        try:
+            await self.queue.take_returned()
+            dropped = [task for task in self.queue.tasks if task["peer_id"] == fingerprint]
+            if dropped:
+                await self.queue.remove(dropped)
+        except (sqlite3.Error, OSError):
+            # They cannot start without trust and fail with this reason instead.
+            logger.exception("Failed to update the transfer queue")
+            return
+        for task in dropped:
+            self.record_unstarted(task, "Trust in this device was removed before the transfer.")
+
     def get_devices(self):
         return self.discovery.devices()
+
+    def devices_changed(self):
+        self.queue.wake()
+        self.notify()
 
     def snapshot(self):
         return {
@@ -752,9 +928,13 @@ class EngineManager:
             "history_revision": self.history_revision,
             "transfers": self.transfer_manager.get_transfers(),
             "sessions": [
-                {key: value for key, value in session.items() if key != "cancelled_transfer"}
+                {
+                    key: value for key, value in session.items()
+                    if key not in ("cancelled_transfer", "paused_transfer")
+                }
                 for session in self.sessions.values()
             ],
+            "queue": self.queue.snapshot(),
             "resume_entries": [
                 {
                     "id": item["key"], "filename": item["filename"], "peer_id": item["peer_id"],
@@ -824,6 +1004,7 @@ class EngineManager:
             *finishing,
             *(self.stop_job(job_id) for job_id in job_ids),
         )
+        await self.queue.close()
         if self.cleaning is not None:
             await asyncio.gather(self.cleaning, return_exceptions=True)
 
@@ -852,6 +1033,35 @@ class EngineManager:
                     if session_key not in self.cancelled_sessions:
                         raise
                     return "cancelled"
+                return "submitted"
+
+            return await self._finish_operation(submit())
+
+    async def pause_session(self, session_key):
+        async with self.lock:
+            session = self.sessions.get(session_key)
+            if session is None:
+                raise ValueError("Transfer session is no longer active")
+            if session["cancel_requested"]:
+                raise RuntimeError("Session cancellation is in progress")
+            if not session["can_pause"]:
+                raise RuntimeError("Only the sender can pause a transfer that has started")
+            process = self.processes.get(session["job_id"])
+            if self.closing or process is None:
+                raise RuntimeError("The session engine is unavailable")
+            if session["pause_requested"]:
+                return "submitted"
+
+            async def submit():
+                session["pause_requested"] = True
+                self.notify()
+                try:
+                    async with asyncio.timeout(5):
+                        await self.bridge.pause_session(process, session["engine_id"])
+                except OSError:
+                    session["pause_requested"] = False
+                    self.notify()
+                    raise
                 return "submitted"
 
             return await self._finish_operation(submit())

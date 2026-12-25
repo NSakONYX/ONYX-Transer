@@ -17,7 +17,7 @@ use crate::folder_transfer::{read_encoded, refuse, send_encoded};
 use crate::protocol::{TransferStatus, expect_status, send_status};
 use crate::resume_store::Store;
 use crate::resume_transfer::{self, Source};
-use crate::session::Session;
+use crate::session::{Session, is_pause};
 use crate::tls::{ClientTls, ServerTls};
 use crate::transfer::{emit_failure, is_interruption};
 
@@ -100,6 +100,10 @@ pub fn send(
         session.check()
     })();
     if let Err(error) = accepted {
+        // Nothing has been sent yet if this is a pause. The caller handles it.
+        if session.is_pausing() && is_pause(&error) {
+            return Err(error);
+        }
         let cancelled = session.finish();
         emit_failure(&info, &error, cancelled);
         return Err(error);

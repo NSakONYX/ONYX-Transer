@@ -3,7 +3,7 @@ import test from "node:test";
 
 import { connectionNotice } from "./src/services/connection.ts";
 import { formatBytes, formatEta, formatFiles, formatFilesDone, formatProgress, formatSpeed, progressValue } from "./src/services/format.ts";
-import { authenticatedPeers, findDestination, groupDiscovered, mergeFiles, removeFile, sendBlocker, skipsMore, takenNote, transferStatus } from "./src/services/transfers.ts";
+import { authenticatedPeers, findDestination, groupDiscovered, mergeFiles, parseLimit, queueNote, removeFile, sendBlocker, shownInFeed, skipsMore, takenNote, transferStatus } from "./src/services/transfers.ts";
 
 const file = (id, path, bytes = 0) => ({ id, path, name: "Zażółć.txt", bytes, error: null, folder: null });
 const folder = (id, skipped = 0) => ({ ...file(id, id, 10), folder: { files: 3, skipped, skipped_paths: [] } });
@@ -59,12 +59,14 @@ test("folders are sent beside files, each in its own session", () => {
   const device = { peer_id: "paired", name: "UDP label", address: "192.168.1.1:7878", receiver_available: true };
   const mixed = mergeFiles([file("first", "/first")], [folder("a"), folder("b")]);
   assert.equal(mixed.length, 3);
-  assert.equal(sendBlocker("connected", mixed, device, 3), null);
-  assert.equal(sendBlocker("connected", mixed.slice(1), device, 2), null);
-  assert.match(sendBlocker("connected", mixed, device, 2), /the limit is 2/);
+  // Sessions above the limit wait in the queue.
+  assert.equal(sendBlocker("connected", mixed, device), null);
+  const folders = Array.from({ length: 17 }, (_, index) => folder(`${index}`));
+  assert.equal(sendBlocker("connected", folders.slice(1), device), null);
+  assert.match(sendBlocker("connected", folders, device), /up to 16 folders/);
   // The number of files in a folder does not count towards a session of files.
   const loose = Array.from({ length: 256 }, (_, index) => ({ ...file(`${index}`, `/${index}`), name: `${index}` }));
-  assert.equal(sendBlocker("connected", [...loose, folder("a")], device, 2), null);
+  assert.equal(sendBlocker("connected", [...loose, folder("a")], device), null);
 
   assert.equal(skipsMore([folder("a", 1)], [folder("a", 1)]), false);
   assert.equal(skipsMore([folder("a", 1)], [folder("a", 2)]), true);
@@ -89,6 +91,34 @@ test("formats zero, large files and invalid progress measurements", () => {
   assert.equal(formatProgress(0), "0%");
   assert.equal(formatProgress(NaN), "—");
   assert.equal(progressValue(101), 100);
+});
+
+test("paused and queued transfers are told apart and shown once", () => {
+  const transfer = { direction: "send", status: "paused", resume_key: "s-1", file_count: null, error: null };
+  assert.equal(transferStatus(transfer), "Paused");
+  assert.equal(transferStatus({ ...transfer, direction: "receive" }), "Paused by sender");
+  assert.equal(transferStatus({ ...transfer, status: "interrupted" }), "Interrupted");
+  assert.equal(transferStatus({ ...transfer, status: "cancelled" }), "Cancelled");
+
+  const queued = { state: "queued", kind: "resume", position: 2, waiting: "session", resume_key: "s-2" };
+  assert.equal(queueNote(queued), "Position 2 · Waiting for a free session");
+  assert.equal(queueNote({ ...queued, waiting: "device" }), "Position 2 · Waiting for the device");
+  assert.equal(queueNote({ ...queued, state: "paused", position: null, waiting: null }), "Not sent yet");
+  const interrupted = { ...transfer, status: "interrupted", resume_key: "s-3" };
+  const rest = { ...queued, state: "paused", kind: "files", resume_key: "s-4" };
+  assert.deepEqual(
+    [...shownInFeed({ transfers: [transfer, interrupted], queue: [queued, rest] })], ["s-1", "s-2"],
+  );
+  assert.equal(shownInFeed(null).size, 0);
+});
+
+test("bandwidth limits are optional whole numbers", () => {
+  assert.equal(parseLimit(""), null);
+  assert.equal(parseLimit(" "), null);
+  assert.equal(parseLimit("25"), 25);
+  for (const invalid of ["0", "-1", "1.5", "10001", "fast"]) {
+    assert.throws(() => parseLimit(invalid), /whole number from 1 to 10000/);
+  }
 });
 
 test("100 percent remains active until the terminal backend event", () => {

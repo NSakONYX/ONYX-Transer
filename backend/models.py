@@ -1,5 +1,7 @@
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from .config import MAX_BANDWIDTH
+
 
 class PairRequest(BaseModel):
     name: str = Field(min_length=1, max_length=64)
@@ -55,6 +57,10 @@ class SettingsUpdate(BaseModel):
     receive_directory: str = Field(min_length=1, max_length=4096)
 
     max_outgoing_sessions: int = Field(ge=1, le=16)
+
+    # Limits in MiB/s for all transfers together. None stands for unlimited.
+    send_limit: int | None = Field(default=None, ge=1, le=MAX_BANDWIDTH, strict=True)
+    receive_limit: int | None = Field(default=None, ge=1, le=MAX_BANDWIDTH, strict=True)
 
     automatic_discovery: bool = Field(default=True, strict=True)
     incoming_pairing: bool = Field(default=True, strict=True)
