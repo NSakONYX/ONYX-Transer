@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { Download, Link2, Monitor, Radio, RefreshCw, Send } from "lucide-react";
+import { Download, Link2, Monitor, Radio, RefreshCw, Send, Upload } from "lucide-react";
 import { DeviceDialog, Fingerprint } from "../components/ui/DeviceDialog";
 import type { DeviceDialogState } from "../components/ui/DeviceDialog";
 import { EmptyState } from "../components/ui/EmptyState";
-import { ReceiverControl } from "../components/ui/ReceiverControl";
+import { ReceiverStatus } from "../components/ui/ReceiverStatus";
 import { useBackend } from "../context/BackendProvider";
 import { backendApi, describeError } from "../services/backend";
 import { formatDate } from "../services/format";
@@ -112,7 +112,7 @@ export function DevicesPage({ onChoose }: { onChoose: (destination: Destination)
               </>
             ) : <p className="field-note">{online ? local?.error ?? "Loading identity…" : "Connect to view this device's identity."}</p>}
           </div>
-          <ReceiverControl />
+          <ReceiverStatus />
         </div>
       </section>
 
@@ -121,7 +121,7 @@ export function DevicesPage({ onChoose }: { onChoose: (destination: Destination)
           <h2 id="paired-heading">Paired devices</h2>
           <button className="button" type="button" disabled={!online || fileBusy || busy === "pair" || busy === "removePeer"}
             onClick={() => void useIdentityFile("import")}>
-            <Link2 size={16} aria-hidden="true" /> Add device
+            <Upload size={15} aria-hidden="true" /> Import public identity
           </button>
         </div>
         {trusted.length ? (

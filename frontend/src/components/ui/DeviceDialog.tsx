@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from "react";
 import { Copy, Send } from "lucide-react";
-import { ReceiverControl } from "./ReceiverControl";
 import { useBackend } from "../../context/BackendProvider";
 import { describeError } from "../../services/backend";
 import type { Destination, Device, IdentityPreview, Peer } from "../../types/backend";
@@ -63,9 +62,9 @@ export function DeviceDialog({ state, candidates, authenticated, onChoose, onClo
   const [error, setError] = useState("");
   const { identity } = state;
   const online = view.status === "connected";
-  const jobs = view.snapshot?.jobs ?? [];
-  const active = jobs.filter((job) => job.status === "starting" || job.status === "running" || job.status === "stopping");
-  const receiverActive = active.some((job) => job.kind === "server");
+  // Adding trust leaves running transfers alone. Removing it waits for them.
+  const transferring = state.kind === "remove" && Boolean(view.snapshot?.sessions.length
+    || view.snapshot?.jobs.some((job) => job.kind === "send" && (job.status === "starting" || job.status === "running")));
   const fingerprintMatches = expected.trim().toLowerCase() === identity.fingerprint;
   const mutating = busy === "pair" || busy === "removePeer";
   const title = state.kind === "pair" ? "Pair device" : state.kind === "remove" ? "Remove trust" : "Device details";
@@ -75,7 +74,7 @@ export function DeviceDialog({ state, candidates, authenticated, onChoose, onClo
   }, []);
 
   async function confirm() {
-    if (!online || busy || active.length) return;
+    if (!online || busy || transferring) return;
     setError("");
     try {
       if (state.kind === "pair" && fingerprintMatches) {
@@ -129,12 +128,11 @@ export function DeviceDialog({ state, candidates, authenticated, onChoose, onClo
             ) : <p className="field-note">No usable address has been discovered.</p>}
           </>
         )}
-        {state.kind !== "details" && (!online || active.length > 0) && (
+        {state.kind !== "details" && (!online || transferring) && (
           <p className="field-note" role="status">{online
-            ? "Wait for active jobs and stop the receiver before changing trust."
+            ? "Wait for active transfers to finish before removing trust."
             : "Connect to the backend before changing trust."}</p>
         )}
-        {state.kind !== "details" && receiverActive && <ReceiverControl />}
         {(error || actionError) && state.kind !== "details" && <p className="error-text" role="alert">{error || actionError}</p>}
         <div className="button-group">
           <button className="button" type="button" disabled={mutating} onClick={onClose}>
@@ -144,7 +142,7 @@ export function DeviceDialog({ state, candidates, authenticated, onChoose, onClo
             <button className="button" type="button" onClick={() => onRemove(identity)}>Remove trust</button>
           ) : (
             <button className="button primary-button" type="submit"
-              disabled={!online || busy !== null || active.length > 0 || (state.kind === "pair" && !fingerprintMatches)}>
+              disabled={!online || busy !== null || transferring || (state.kind === "pair" && !fingerprintMatches)}>
               {mutating ? "Saving…" : state.kind === "pair" ? "Pair device" : "Remove trust"}
             </button>
           )}

@@ -1,6 +1,6 @@
 import { memo } from "react";
 import { ChevronDown, File, RefreshCw, Send, Upload, X } from "lucide-react";
-import { ReceiverControl } from "../components/ui/ReceiverControl";
+import { ReceiverStatus } from "../components/ui/ReceiverStatus";
 import { TransferFeed } from "../components/ui/TransferFeed";
 import { PartialTransfers } from "../components/ui/PartialTransfers";
 import { useBackend } from "../context/BackendProvider";
@@ -80,7 +80,7 @@ export function TransferPage({ selection, target, onTarget }: {
     <>
       <header className="page-header page-header-with-controls">
         <h1>Transfer</h1>
-        <ReceiverControl />
+        <ReceiverStatus />
       </header>
 
       <FileQueue files={files} activity={activity} dragging={dragging}

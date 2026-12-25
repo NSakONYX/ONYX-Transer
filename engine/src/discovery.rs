@@ -4,6 +4,10 @@ use std::collections::HashMap;
 use std::env;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -61,7 +65,10 @@ fn get_device_name() -> String {
     }
 }
 
-pub fn start_discovery_responder(tcp_port: u16) -> io::Result<JoinHandle<()>> {
+pub fn start_discovery_responder(
+    tcp_port: u16,
+    accepting: Arc<AtomicBool>,
+) -> io::Result<JoinHandle<()>> {
     let socket = UdpSocket::bind(("0.0.0.0", DISCOVERY_PORT))?;
 
     let device_name = get_device_name();
@@ -81,7 +88,9 @@ pub fn start_discovery_responder(tcp_port: u16) -> io::Result<JoinHandle<()>> {
             loop {
                 match socket.recv_from(&mut buffer) {
                     Ok((bytes_read, address)) => {
-                        if &buffer[..bytes_read] != DISCOVERY_REQUEST {
+                        if &buffer[..bytes_read] != DISCOVERY_REQUEST
+                            || !accepting.load(Ordering::Relaxed)
+                        {
                             continue;
                         }
                         if let Err(error) = socket.send_to(response.as_bytes(), address) {

@@ -15,7 +15,7 @@ from websockets.sync.client import connect
 from backend.config import ENGINE_PATH
 from backend.security import DeviceSecurity
 from backend.tests.test_cancellation import read_exact, send_header, tls_context
-from backend.tests.test_desktop import desktop, read_state, request, wait_for
+from backend.tests.test_desktop import allow_incoming, desktop, read_state, request, wait_for
 
 
 BODY = bytes(range(251)) * 3000
@@ -101,8 +101,7 @@ class ResumeTests(unittest.TestCase):
             "receive_directory": str(self.destination),
             "max_outgoing_sessions": 4,
         }, method="PUT")[0], 200)
-        self.assertEqual(api("server/start", method="POST")[0], 202)
-        wait_for(lambda: any(job["ready"] for job in api("state")[1]["jobs"]))
+        allow_incoming(api)
 
     def approval(self, api, filename):
         return wait_for(lambda: next((

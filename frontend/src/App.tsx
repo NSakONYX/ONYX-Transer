@@ -19,6 +19,7 @@ export function App() {
   const selection = useFileSelection(page === "transfer");
   const { view, peers, busy, actionError, clearActionError, act } = useBackend();
 
+  const receiver = view.status === "connected" ? view.snapshot?.receiver : undefined;
   const trusted = peers?.data;
   useEffect(() => {
     if (trusted) {
@@ -55,6 +56,14 @@ export function App() {
               <span>{actionError}</span>
               <button className="icon-button" type="button" aria-label="Dismiss error" onClick={clearActionError}>
                 <X size={15} aria-hidden="true" />
+              </button>
+            </div>
+          )}
+          {receiver?.status === "failed" && (
+            <div className="connection-notice" role="alert">
+              <span>Incoming transfers are unavailable. {receiver.error}</span>
+              <button className="button" type="button" onClick={() => void act("restartReceiver")} disabled={busy !== null}>
+                {busy === "restartReceiver" ? "Restarting…" : "Try again"}
               </button>
             </div>
           )}

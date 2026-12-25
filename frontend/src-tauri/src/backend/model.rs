@@ -27,6 +27,8 @@ pub struct Snapshot {
     #[serde(default)]
     pub pairing: PairingState,
     #[serde(default)]
+    pub receiver: ReceiverState,
+    #[serde(default)]
     pub trust_revision: u64,
     #[serde(default)]
     pub history_revision: u64,
@@ -81,11 +83,13 @@ pub struct Settings {
     pub receive_directory: String,
     pub max_outgoing_sessions: u8,
     pub automatic_discovery: bool,
-    #[serde(default = "incoming_pairing_default")]
+    #[serde(default = "enabled")]
     pub incoming_pairing: bool,
+    #[serde(default = "enabled")]
+    pub incoming_transfers: bool,
 }
 
-fn incoming_pairing_default() -> bool {
+fn enabled() -> bool {
     true
 }
 
@@ -97,6 +101,24 @@ pub struct Device {
     pub last_seen: Option<String>,
     pub receiver_available: bool,
     pub pairing_available: Option<bool>,
+}
+
+#[derive(Clone, Default, Deserialize, PartialEq, Serialize)]
+pub struct ReceiverState {
+    pub status: ReceiverStatus,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiverStatus {
+    #[default]
+    Starting,
+    Listening,
+    Stopping,
+    Disabled,
+    Retrying,
+    Failed,
 }
 
 #[derive(Clone, Default, Deserialize, PartialEq, Serialize)]

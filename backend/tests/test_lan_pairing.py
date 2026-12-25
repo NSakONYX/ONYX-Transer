@@ -95,6 +95,13 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
             }
         )
 
+    async def listening(self):
+        def ready_job():
+            job = self.receiver.server_job()
+            return job["id"] if job is not None and job["ready"] else None
+
+        return await eventually(ready_job)
+
     async def phase(self, manager, phase):
         return await eventually(
             lambda: next(
@@ -167,8 +174,8 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
             local.security.add_peer(
                 name, other["fingerprint"], other["certificate_pem"], other["ca_pem"]
             )
-        receiver_job = await self.receiver.start_server()
-        await eventually(lambda: self.receiver.jobs[receiver_job]["ready"])
+        self.receiver.receiver.start()
+        receiver_job = await self.listening()
         existing, existing_job = await self.transfer(
             prior, self.receiver_id, "existing.bin"
         )
@@ -224,14 +231,13 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("pairing_unconfirmed", peer)
             self.assertEqual(list(reopened.peers_directory.glob("*.pairing")), [])
         await eventually(lambda: not self.receiver.sessions)
-        await self.receiver.stop_server()
         await self.receiver.change_peer(
             self.receiver.security.remove_peer,
             self.sender_id,
             fingerprint=self.sender_id,
+            revoke=True,
         )
-        receiver_job = await self.receiver.start_server()
-        await eventually(lambda: self.receiver.jobs[receiver_job]["ready"])
+        self.assertNotEqual(await self.listening(), receiver_job)
         _, revoked_job = await self.transfer(
             self.sender, self.receiver_id, "revoked.bin"
         )

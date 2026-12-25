@@ -12,7 +12,7 @@ const initialView: BackendView = {
   snapshot: null,
 };
 
-type ReceiverAction = "startReceiver" | "stopReceiver" | "restartReceiver" | "discover" | "restart";
+type ReceiverAction = "restartReceiver" | "discover" | "restart";
 type TrustAction = "pair" | "removePeer";
 type BackendAction = ReceiverAction | TrustAction;
 

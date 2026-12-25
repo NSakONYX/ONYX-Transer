@@ -9,7 +9,13 @@ from websockets.sync.client import connect
 
 from backend.config import ENGINE_PATH
 from backend.discovery import DEVICE_EXPIRATION, Discovery
-from backend.tests.test_desktop import desktop, read_state, request, wait_for
+from backend.tests.test_desktop import (
+    allow_incoming,
+    desktop,
+    read_state,
+    request,
+    wait_for,
+)
 
 
 class DiscoveryCacheTests(unittest.TestCase):
@@ -130,9 +136,7 @@ class BackgroundDiscoveryTests(unittest.TestCase):
                             200,
                         )
 
-                        self.assertEqual(
-                            second_api("server/start", method="POST")[0], 202
-                        )
+                        allow_incoming(second_api)
                         wait_state(
                             websocket,
                             lambda state: any(
@@ -140,9 +144,7 @@ class BackgroundDiscoveryTests(unittest.TestCase):
                                 for report in observations(state, second_id)
                             ),
                         )
-                        self.assertEqual(
-                            second_api("server/stop", method="POST")[0], 200
-                        )
+                        allow_incoming(second_api, False)
                         wait_state(
                             websocket,
                             lambda state: (

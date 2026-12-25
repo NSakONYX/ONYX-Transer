@@ -43,8 +43,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::update_settings,
             commands::restart_receiver,
             commands::discover_devices,
-            commands::start_receiver,
-            commands::stop_receiver,
             commands::decide_request,
             commands::inspect_files,
             commands::send_files,

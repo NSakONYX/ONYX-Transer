@@ -25,8 +25,6 @@ export const backendApi = {
   updateSettings: (settings: Settings) => invoke<SettingsResult>("update_settings", { settings }),
   restartReceiver: () => invoke<void>("restart_receiver"),
   discover: () => invoke<void>("discover_devices"),
-  startReceiver: () => invoke<void>("start_receiver"),
-  stopReceiver: () => invoke<void>("stop_receiver"),
   decide: (id: string, accept: boolean) => invoke<void>("decide_request", { id, accept }),
 };
 

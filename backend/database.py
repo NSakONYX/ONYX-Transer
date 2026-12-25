@@ -84,7 +84,9 @@ class Database:
                     automatic_discovery INTEGER NOT NULL DEFAULT 1
                         CHECK(automatic_discovery IN (0, 1)),
                     incoming_pairing INTEGER NOT NULL DEFAULT 1
-                        CHECK(incoming_pairing IN (0, 1))
+                        CHECK(incoming_pairing IN (0, 1)),
+                    incoming_transfers INTEGER NOT NULL DEFAULT 1
+                        CHECK(incoming_transfers IN (0, 1))
                 );
             """)
 
@@ -110,6 +112,11 @@ class Database:
                 connection.execute("""
                     ALTER TABLE settings ADD COLUMN incoming_pairing
                     INTEGER NOT NULL DEFAULT 1 CHECK(incoming_pairing IN (0, 1))
+                """)
+            if "incoming_transfers" not in settings_columns:
+                connection.execute("""
+                    ALTER TABLE settings ADD COLUMN incoming_transfers
+                    INTEGER NOT NULL DEFAULT 1 CHECK(incoming_transfers IN (0, 1))
                 """)
 
             connection.execute(
@@ -259,7 +266,8 @@ class Database:
                     receive_directory,
                     max_outgoing_sessions,
                     automatic_discovery,
-                    incoming_pairing
+                    incoming_pairing,
+                    incoming_transfers
                 FROM settings
                 WHERE id = 1
             """).fetchone()
@@ -267,6 +275,7 @@ class Database:
             return dict(row) | {
                 "automatic_discovery": bool(row["automatic_discovery"]),
                 "incoming_pairing": bool(row["incoming_pairing"]),
+                "incoming_transfers": bool(row["incoming_transfers"]),
             }
 
     def update_settings(self, settings):
@@ -278,7 +287,8 @@ class Database:
                     receive_directory = ?,
                     max_outgoing_sessions = ?,
                     automatic_discovery = ?,
-                    incoming_pairing = ?
+                    incoming_pairing = ?,
+                    incoming_transfers = ?
                 WHERE id = 1
             """,
                 (
@@ -287,5 +297,6 @@ class Database:
                     settings["max_outgoing_sessions"],
                     settings["automatic_discovery"],
                     settings["incoming_pairing"],
+                    settings["incoming_transfers"],
                 ),
             )

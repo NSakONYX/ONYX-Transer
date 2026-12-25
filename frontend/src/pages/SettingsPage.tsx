@@ -24,7 +24,7 @@ function toDraft(settings: Settings): Draft {
 function settingsKey(settings: Settings | undefined): string {
   return settings ? JSON.stringify([
     settings.device_name, settings.receive_directory, settings.max_outgoing_sessions,
-    settings.automatic_discovery, settings.incoming_pairing,
+    settings.automatic_discovery, settings.incoming_pairing, settings.incoming_transfers,
   ]) : "";
 }
 
@@ -53,7 +53,8 @@ export function SettingsPage() {
     values.receive_directory !== baseline.receive_directory ||
     values.max_outgoing_sessions !== baseline.max_outgoing_sessions ||
     values.automatic_discovery !== baseline.automatic_discovery ||
-    values.incoming_pairing !== baseline.incoming_pairing
+    values.incoming_pairing !== baseline.incoming_pairing ||
+    values.incoming_transfers !== baseline.incoming_transfers
   );
   const online = view.status === "connected" && !!settings;
 
@@ -150,6 +151,12 @@ export function SettingsPage() {
         </section>
         <section className="page-section separated" aria-labelledby="transfer-settings-heading">
           <div className="section-heading"><h2 id="transfer-settings-heading">Transfers</h2></div>
+          <div className="settings-row">
+            <label htmlFor="incoming-transfers">Allow incoming transfers</label>
+            <input id="incoming-transfers" className="settings-checkbox" type="checkbox"
+              checked={values?.incoming_transfers ?? false} disabled={!online || pending !== null}
+              onChange={(event) => edit({ incoming_transfers: event.currentTarget.checked })} />
+          </div>
           <div className="settings-row">
             <label htmlFor="receive-directory">Receive directory</label>
             <div className="directory-field">

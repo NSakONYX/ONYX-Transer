@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import type { PropsWithChildren } from "react";
 import { X } from "lucide-react";
 import { useBackend } from "../../context/BackendProvider";
 import { backendApi, describeError } from "../../services/backend";
@@ -14,6 +15,33 @@ const outcomes: Record<RequestResult["decision"], string> = {
   interrupted: "interrupted",
   cancelled: "cancelled",
 };
+
+// A modal dialog stays above every page and any other open dialog. The dialog
+// itself takes the initial focus, so a stray key press cannot accept a file.
+function ApprovalDialog({ children }: PropsWithChildren) {
+  const element = useRef<HTMLDialogElement>(null);
+
+  useLayoutEffect(() => {
+    const dialog = element.current;
+    if (!dialog) return;
+    dialog.showModal();
+    dialog.focus();
+    // Closing before removal returns the focus to its previous place.
+    return () => dialog.close();
+  }, []);
+
+  return (
+    <dialog className="device-dialog incoming-dialog" ref={element} tabIndex={-1}
+      aria-labelledby="approval-heading" onCancel={(event) => event.preventDefault()}
+      onClose={({ currentTarget }) => {
+        // The browser can force a dialog closed. Requests still need an answer.
+        if (currentTarget.isConnected && !currentTarget.open) currentTarget.showModal();
+      }}>
+      <h2 id="approval-heading">Incoming transfer request</h2>
+      {children}
+    </dialog>
+  );
+}
 
 export function IncomingTransfers() {
   const { view, peers } = useBackend();
@@ -57,55 +85,64 @@ export function IncomingTransfers() {
   if (!requests.length && !visibleResults.length) return null;
 
   return (
-    <section className="incoming-notices" aria-labelledby="incoming-heading">
-      <div className="section-heading">
-        <h2 id="incoming-heading">Incoming transfers</h2>
-      </div>
-      <ul className="live-list">
-        {requests.map((request) => {
-          const decision = decisions[request.id];
-          const sender = peers?.data?.find((peer) => peer.fingerprint === request.peer_id);
-          const submitted = request.status === "responded" || decision?.state === "submitted";
-          const identity = request.peer_id.slice(0, 12);
-          const session = request.session_id ? sessions.get(request.session_id) : undefined;
-          const unavailable = view.status !== "connected" || session?.cancel_requested
-            || decision?.state === "sending" || decision?.state === "closed";
-          return (
-            <li className="live-row" key={request.id}>
-              <div className="file-details">
-                <strong title={request.filename}>{request.filename}</strong>
-                {request.resuming && <span>Resume requested</span>}
-                <span title={request.peer_id}>{sender?.name ?? identity} · Verified TLS identity · {formatBytes(request.total_bytes)}</span>
-                {request.receive_directory && <span title={request.receive_directory}>Save to {request.receive_directory}</span>}
-                {decision?.error && <span className="error-text" role="alert">{decision.error}</span>}
+    <>
+      {requests.length > 0 && <ApprovalDialog>
+        <ul className="live-list">
+          {requests.map((request) => {
+            const decision = decisions[request.id];
+            const sender = peers?.data?.find((peer) => peer.fingerprint === request.peer_id);
+            const submitted = request.status === "responded" || decision?.state === "submitted";
+            const identity = request.peer_id.slice(0, 12);
+            const session = request.session_id ? sessions.get(request.session_id) : undefined;
+            const unavailable = view.status !== "connected" || session?.cancel_requested
+              || decision?.state === "sending" || decision?.state === "closed";
+            return (
+              <li className="live-row" key={request.id}>
+                <div className="file-details">
+                  <strong title={request.filename}>{request.filename}</strong>
+                  {request.resuming && <span>Resume requested</span>}
+                  <span title={request.peer_id}>{sender?.name ?? identity} · Verified TLS identity · {formatBytes(request.total_bytes)}</span>
+                  {request.receive_directory && <span title={request.receive_directory}>Save to {request.receive_directory}</span>}
+                  {decision?.error && <span className="error-text" role="alert">{decision.error}</span>}
+                </div>
+                <div className="button-group">
+                  {submitted ? <span className="field-note">Decision submitted</span> : <>
+                    <button className="button" type="button" aria-label={`Decline ${request.filename}`}
+                      disabled={unavailable}
+                      onClick={() => void decide(request.id, false)}>Decline</button>
+                    <button className="button primary-button" type="button" aria-label={`Accept ${request.filename}`}
+                      disabled={unavailable}
+                      onClick={(event) => {
+                          // The next request can move under the pointer during a double click.
+                          if (event.detail < 2) void decide(request.id, true);
+                        }}>Accept</button>
+                  </>}
+                  {session && session.file_count > 1 && <SessionCancel session={session} online={view.status === "connected"} />}
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      </ApprovalDialog>}
+      {visibleResults.length > 0 && <section className="incoming-notices" aria-labelledby="incoming-heading">
+        <div className="section-heading">
+          <h2 id="incoming-heading">Incoming transfers</h2>
+        </div>
+        <ul className="live-list">
+          {visibleResults.map((result) => (
+            <li className="live-row" key={result.id}>
+              <div className="file-details" role="status">
+                <strong>{result.filename}</strong>
+                <span>Incoming request {outcomes[result.decision]}.</span>
               </div>
-              <div className="button-group">
-                {submitted ? <span className="field-note">Decision submitted</span> : <>
-                  <button className="button" type="button" aria-label={`Decline ${request.filename}`}
-                    disabled={unavailable}
-                    onClick={() => void decide(request.id, false)}>Decline</button>
-                  <button className="button primary-button" type="button" aria-label={`Accept ${request.filename}`}
-                    disabled={unavailable}
-                    onClick={() => void decide(request.id, true)}>Accept</button>
-                </>}
-                {session && <SessionCancel session={session} online={view.status === "connected"} />}
-              </div>
+              <button type="button" className="icon-button" aria-label={`Dismiss notice for ${result.filename}`}
+                onClick={() => setDismissed((previous) => [...previous.filter((id) => results.some((item) => item.id === id)), result.id])}>
+                <X size={15} aria-hidden="true" />
+              </button>
             </li>
-          );
-        })}
-        {visibleResults.map((result) => (
-          <li className="live-row" key={result.id}>
-            <div className="file-details" role="status">
-              <strong>{result.filename}</strong>
-              <span>Incoming request {outcomes[result.decision]}.</span>
-            </div>
-            <button type="button" className="icon-button" aria-label={`Dismiss notice for ${result.filename}`}
-              onClick={() => setDismissed((previous) => [...previous.filter((id) => results.some((item) => item.id === id)), result.id])}>
-              <X size={15} aria-hidden="true" />
-            </button>
-          </li>
-        ))}
-      </ul>
-    </section>
+          ))}
+        </ul>
+      </section>}
+    </>
   );
 }

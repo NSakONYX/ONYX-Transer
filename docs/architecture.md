@@ -14,6 +14,12 @@ If startup fails in development, check the selected interpreter, its dependencie
 
 Development builds can use an absolute `ONYX_BACKEND_EXECUTABLE` for testing the managed backend. The installed desktop locates the packaged backend relative to Tauri's resource directory. The backend resolves the engine beside its own executable.
 
+## File receiver
+
+The backend starts the engine's receiver when it becomes ready and keeps it in the state of the `incoming_transfers` setting. After a failed start or an unexpected exit it retries after 1, 5 and 15 seconds and then stays stopped. A receiver that listened for 60 seconds earns a new set of retries. `POST /api/server/restart` or turning the setting on again starts over. The `receiver` object in the state messages carries a `status` of `starting`, `listening`, `stopping`, `disabled`, `retrying` or `failed` and the last `error`. Discovery announces the receiver as available only while it is listening.
+
+Turning the setting off sends the engine a draining stop. It closes the listener at once and exits after its active connections finish. Adding a trusted peer leaves the receiver running, because it reads the saved peers for each connection. Removing a peer requires an idle receiver, stops it for the change and starts it again. Lifecycle, trust and shutdown operations share the backend lock.
+
 ## LAN discovery
 
 The backend owns a separate Rust discovery process while automatic discovery is enabled. It announces the device name, public identity fingerprint, file receiver availability and incoming pairing availability on IPv4 multicast group `239.255.79.88:7880` every five seconds. It sends both the capability-bearing `ONX6_DEVICE` format and the compatible `ONX5_DEVICE` format. Multicast traffic uses a one-hop TTL. The worker rechecks active IPv4 interfaces every five seconds and listens for immediate refresh queries. Manual refresh also probes the legacy UDP port 7879, which older applications listen on while their receiver is running.
@@ -28,7 +34,7 @@ The Python backend runs a dedicated pairing listener on TCP 7881 when incoming p
 
 The authenticated `GET /api/history` endpoint retains the `items`, `total`, `limit` and `offset` response and the 50-record default. It accepts `limit` from 1 to 200, a nonnegative `offset`, `search` up to 128 characters, `direction=send|receive`, `status=active|completed|failed|interrupted` and `order=desc|asc`. SQLite reads the total and the page in one transaction. The index on `(started_at DESC, id DESC)` preserves a deterministic order for equal timestamps in either direction.
 
-`PUT /api/settings` persists the configuration and reports `server_restart_required`. `POST /api/server/restart` applies pending receiver settings through the same idle check as a normal stop. It returns 202 when the replacement process is accepted. The next state updates report when the receiver is listening.
+`PUT /api/settings` persists the configuration and reports `server_restart_required`. `POST /api/server/restart` applies a pending device name or receive directory once the receiver is idle, and restarts a failed receiver. It returns 202 when the replacement process is accepted. The next state updates report when the receiver is listening.
 
 Live state and the current transfer list retain all active transfers, pending requests and running jobs plus 64 committed terminal transfers and 32 finished jobs. The job limit reserves the most recent finished receiver and discovery entries if present. Terminal database writes retry while the backend is running. During a persistent storage failure, the affected watcher waits for SQLite before consuming further events. Successfully committed terminal records increment `history_revision` in the existing WebSocket state message. SQLite retains the full history across restarts.
 

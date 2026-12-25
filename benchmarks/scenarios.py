@@ -170,16 +170,23 @@ def receive(backend, args, measurements):
         "device_name": settings["device_name"],
         "max_outgoing_sessions": settings["max_outgoing_sessions"],
         "receive_directory": str(target),
+        "incoming_transfers": True,
     }, "PUT")
-    job = backend.post("server/start")["job_id"]
 
     def receiver_ready():
-        state = next(item for item in backend.api("state")["jobs"] if item["id"] == job)
-        if state["error"] or state.get("last_error"):
-            raise BenchmarkError(state["error"] or state["last_error"])
-        return state["ready"]
+        state = backend.api("state")
+        receiver = state["receiver"]
+        if receiver["error"]:
+            raise BenchmarkError(receiver["error"])
+        if receiver["status"] != "listening":
+            return None
+        if state["server_restart_required"]:
+            # The backend started the receiver with the previous directory.
+            backend.post("server/restart")
+            return None
+        return next(item["id"] for item in state["jobs"] if item["kind"] == "server" and item["ready"])
 
-    wait_for(receiver_ready, 15, "receiver startup")
+    job = wait_for(receiver_ready, 15, "receiver startup")
     print("Receiver ready on TCP 7878.", flush=True)
     approvals = set()
     count = len(measurements.files) + (args.scenario == "resume")
@@ -286,8 +293,14 @@ def send(backend, args, measurements):
         raise BenchmarkError("Choose 1–4 sessions and at least one file for each")
     if args.scenario != "transfer" and (len(paths) != 1 or next(iter(measurements.files.values()))["size_bytes"] == 0):
         raise BenchmarkError("Cancel and resume require a single nonempty file")
-    if args.sessions > backend.api("settings")["settings"]["max_outgoing_sessions"]:
+    settings = backend.api("settings")["settings"]
+    if args.sessions > settings["max_outgoing_sessions"]:
         raise BenchmarkError("The profile's outgoing session limit is below --sessions")
+    # Measure the sender alone and leave the port to a receiver on the same host.
+    backend.api("settings", settings | {"incoming_transfers": False}, "PUT")
+    wait_for(
+        lambda: backend.api("state")["receiver"]["status"] == "disabled", 15, "receiver shutdown"
+    )
 
     relay = nullcontext()
     if args.relay_cut:

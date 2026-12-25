@@ -86,9 +86,9 @@ class EngineBridge:
         )
 
     @staticmethod
-    async def send_stop(process, request_id):
+    async def send_stop(process, request_id, drain=False):
         await EngineBridge.send_command(
-            process, {"command": "stop", "request_id": request_id}
+            process, {"command": "stop", "request_id": request_id, "drain": drain}
         )
 
     @staticmethod

@@ -34,7 +34,8 @@ export function TransferFeed({ view, peers }: { view: BackendView; peers: Peer[]
     (job.status === "starting" || job.status === "running") && !jobsWithTransfers.has(job.id)
     && !jobsWithSessions.has(job.id));
   const failures = jobs.filter((job) =>
-    job.status === "failed" && job.error && !jobErrors.get(job.id)?.has(job.error)).slice(-6).reverse();
+    // The receiver reports its own status outside the transfer list.
+    job.kind !== "server" && job.status === "failed" && job.error && !jobErrors.get(job.id)?.has(job.error)).slice(-6).reverse();
 
   return (
     <section className="page-section separated" aria-labelledby="transfers-heading">
@@ -98,7 +99,7 @@ export function TransferFeed({ view, peers }: { view: BackendView; peers: Peer[]
           {failures.map((job) => (
             <li className="live-row transfer-row" key={job.id}>
               <div className="transfer-heading">
-                <strong>{job.filename ?? (job.kind === "send" ? "Outgoing session" : job.kind === "discover" ? "Discovery" : "Receiver")}</strong>
+                <strong>{job.filename ?? (job.kind === "send" ? "Outgoing session" : "Discovery")}</strong>
                 <span>Failed</span>
               </div>
               {job.address && <span className="field-note">{(job.peer_id && names.get(job.peer_id)) || job.address}</span>}

@@ -34,9 +34,17 @@ struct ApprovalCommand {
 }
 
 #[derive(Deserialize)]
+pub struct StopRequest {
+    pub request_id: String,
+    // Refuse new connections at once and let the active ones finish.
+    #[serde(default)]
+    pub drain: bool,
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 enum ControlCommand {
-    Stop { request_id: String },
+    Stop(StopRequest),
     CancelSession { session_id: u64 },
 }
 
@@ -47,7 +55,7 @@ enum Command {
     Approval(ApprovalCommand),
 }
 
-pub fn start_reader(stop_sender: Sender<String>, managed: bool) -> io::Result<()> {
+pub fn start_reader(stop_sender: Sender<StopRequest>, managed: bool) -> io::Result<()> {
     thread::Builder::new()
         .name(String::from("control-reader"))
         .spawn(move || {
@@ -55,8 +63,8 @@ pub fn start_reader(stop_sender: Sender<String>, managed: bool) -> io::Result<()
 
             for line in stdin.lock().lines().map_while(Result::ok) {
                 match serde_json::from_str::<Command>(&line) {
-                    Ok(Command::Control(ControlCommand::Stop { request_id })) => {
-                        let _ = stop_sender.send(request_id);
+                    Ok(Command::Control(ControlCommand::Stop(request))) => {
+                        let _ = stop_sender.send(request);
                     }
                     Ok(Command::Control(ControlCommand::CancelSession { session_id })) => {
                         session::cancel(session_id);

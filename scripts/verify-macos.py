@@ -140,14 +140,13 @@ async def smoke_test(executable, app, workspace):
             raise RuntimeError(f"The frozen backend did not start: {message}")
         port = message["port"]
         identity = request(port, token, "identity")["fingerprint"]
-        job_id = request(port, token, "server/start", method="POST")["job_id"]
         async with asyncio.timeout(12):
             while True:
-                job = next(item for item in request(port, token, "state")["jobs"] if item["id"] == job_id)
-                if job["ready"]:
+                receiver = request(port, token, "state")["receiver"]
+                if receiver["status"] == "listening":
                     break
-                if job["status"] == "failed":
-                    raise RuntimeError(f"The bundled engine did not start: {job['error']}")
+                if receiver["error"]:
+                    raise RuntimeError(f"The bundled engine did not start: {receiver['error']}")
                 await asyncio.sleep(0.1)
         with socket.create_connection(("127.0.0.1", 7878), timeout=3):
             pass

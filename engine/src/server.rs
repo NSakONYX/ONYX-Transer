@@ -1,10 +1,15 @@
 use std::io;
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::{Arc, mpsc::Receiver};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc::Receiver,
+};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use crate::approval::StopRequest;
 use crate::discovery::{DISCOVERY_PORT, start_discovery_responder};
 use crate::events::{Direction, Event, emit};
 
@@ -24,16 +29,29 @@ use crate::transfer::receive_file;
 const MAX_CONNECTIONS: usize = 4;
 pub const TCP_PORT: u16 = 7878;
 
-pub fn start_server(stop_requests: Receiver<String>) -> io::Result<()> {
+pub fn start_server(stop_requests: Receiver<StopRequest>) -> io::Result<()> {
     let security = Arc::new(ReceiverSecurity::new()?);
 
     let listener = TcpListener::bind(
         ("0.0.0.0", TCP_PORT),
-    )?;
+    )
+    .map_err(|error| {
+        let reason = if error.kind() == io::ErrorKind::AddrInUse {
+            String::from("Another application is using the port.")
+        } else {
+            error.to_string()
+        };
+        io::Error::new(
+            error.kind(),
+            format!("Could not listen for incoming transfers on TCP {TCP_PORT}. {reason}"),
+        )
+    })?;
 
     listener.set_nonblocking(true)?;
+    let mut listener = Some(listener);
+    let accepting = Arc::new(AtomicBool::new(true));
 
-    if let Err(error) = start_discovery_responder(TCP_PORT) {
+    if let Err(error) = start_discovery_responder(TCP_PORT, Arc::clone(&accepting)) {
         eprintln!("Legacy discovery unavailable: {error}");
     }
 
@@ -50,18 +68,30 @@ pub fn start_server(stop_requests: Receiver<String>) -> io::Result<()> {
     loop {
         cleanup_workers(&mut workers);
 
-        if let Ok(request_id) = stop_requests.try_recv() {
+        if let Ok(request) = stop_requests.try_recv() {
             // Only this loop accepts connections, so no worker can start after
             // an accepted stop request.
-            let accepted = workers.is_empty();
+            let idle = workers.is_empty();
+            if request.drain {
+                accepting.store(false, Ordering::Relaxed);
+                listener = None;
+            }
             emit(Event::ServerStopResult {
-                request_id: &request_id,
-                accepted,
+                request_id: &request.request_id,
+                accepted: idle || request.drain,
             });
-            if accepted {
+            if idle {
                 return Ok(());
             }
         }
+
+        let Some(listener) = &listener else {
+            if workers.is_empty() {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(20));
+            continue;
+        };
 
         match listener.accept() {
             Ok((socket, address)) => {

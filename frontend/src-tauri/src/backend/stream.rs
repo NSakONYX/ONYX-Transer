@@ -103,6 +103,7 @@ async fn connect(api: &BackendApi, mut update: impl FnMut(Snapshot)) -> Option<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::model::ReceiverStatus;
 
     #[tokio::test]
     async fn authenticates_and_reconnects_with_a_fresh_snapshot() {
@@ -138,10 +139,15 @@ mod tests {
                             "name": "Neighbor", "address": "192.168.1.15:7878",
                             "peer_id": "a".repeat(64), "receiver_available": name == "second"
                         }],
+                        "receiver": {
+                            "status": if name == "first" { "listening" } else { "failed" },
+                            "error": if name == "first" { None } else { Some("Port in use") }
+                        },
                         "server_restart_required": false,
                         "settings": {
                             "device_name": name, "receive_directory": "/tmp",
-                            "max_outgoing_sessions": 4, "automatic_discovery": true
+                            "max_outgoing_sessions": 4, "automatic_discovery": true,
+                            "incoming_transfers": name == "first"
                         }
                     }
                 });
@@ -174,6 +180,8 @@ mod tests {
             Update::Snapshot(snapshot) => {
                 assert_eq!(snapshot.settings.device_name, "first");
                 assert!(snapshot.settings.automatic_discovery);
+                assert!(snapshot.settings.incoming_transfers);
+                assert_eq!(snapshot.receiver.status, ReceiverStatus::Listening);
                 assert!(!snapshot.devices[0].receiver_available);
             }
             Update::Reconnecting => panic!("missing first state"),
@@ -191,6 +199,9 @@ mod tests {
         {
             Update::Snapshot(snapshot) => {
                 assert_eq!(snapshot.settings.device_name, "second");
+                assert!(!snapshot.settings.incoming_transfers);
+                assert_eq!(snapshot.receiver.status, ReceiverStatus::Failed);
+                assert_eq!(snapshot.receiver.error.as_deref(), Some("Port in use"));
                 assert!(snapshot.devices[0].receiver_available);
             }
             Update::Reconnecting => panic!("missing new state"),

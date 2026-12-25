@@ -112,7 +112,7 @@ svg { flex-shrink: 0; }
 .backend-status span:not(.status-dot) { font-size: 11px; }
 .status-dot { width: 7px; height: 7px; margin-top: 5px; border-radius: 50%; background: var(--muted); flex: 0 0 7px; }
 
-.workspace { min-width: 0; overflow: auto; }
+.workspace { position: relative; min-width: 0; overflow: auto; }
 .page-content { max-width: 940px; margin: 0 auto; padding: 29px 35px 32px; }
 .page-header { margin-bottom: 27px; }
 
@@ -322,11 +322,11 @@ td .empty-state { min-height: 120px; background: transparent; border: 0; }
 .backend-status[data-status="error"] strong { color: var(--error); }
 .backend-status[data-status="connected"] .status-dot { background: var(--accent); }
 .page-header-with-controls { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 14px; }
-.receiver-control { display: flex; align-items: center; gap: 12px; }
 .receiver-label, .receiver-status { display: block; font-size: 12px; }
 .receiver-label { font-weight: 600; }
 .receiver-status { color: var(--muted); }
-.receiver-listening { color: var(--accent); }
+.receiver-status[data-status="listening"] { color: var(--accent); }
+.receiver-status[data-status="failed"] { color: var(--error); }
 
 .live-list { padding: 0; margin: 0; list-style: none; border: 1px solid var(--border); border-radius: var(--radius); }
 .live-row { display: flex; align-items: center; gap: 10px; padding: 8px 10px; }
@@ -337,7 +337,7 @@ td .empty-state { min-height: 120px; background: transparent; border: 0; }
 .transfer-row { align-items: stretch; flex-direction: column; gap: 5px; }
 .transfer-row .field-note { margin: 0; }
 .session-cancel { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; }
-.incoming-notices .session-cancel { flex-basis: 100%; }
+.incoming-dialog .session-cancel { flex-basis: 100%; }
 .session-cancel .error-text { flex-basis: 100%; text-align: right; }
 .transfer-heading { display: flex; justify-content: space-between; gap: 8px; }
 .transfer-heading strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -441,8 +441,8 @@ td .empty-state { min-width: 320px; }
   background: var(--surface);
 }
 .incoming-notices h2 { font-size: 14px; }
-.incoming-notices .live-list { border: 0; }
-.incoming-notices .live-row { padding-inline: 0; }
+.incoming-notices .live-list, .incoming-dialog .live-list { border: 0; }
+.incoming-notices .live-row, .incoming-dialog .live-row { padding-inline: 0; }
 .transfer-heading .row-status { text-transform: none; }
 .transfer-row .error-text { margin: 0; overflow-wrap: anywhere; }
 
@@ -461,6 +461,10 @@ td .empty-state { min-width: 320px; }
   border: 1px solid var(--border);
   border-radius: var(--radius);
 }
+.incoming-dialog { width: min(560px, calc(100vw - 32px)); }
+.incoming-dialog:focus { outline: none; }
+.incoming-dialog h2 { margin-bottom: 6px; font-size: 17px; }
+.incoming-dialog .live-row { align-items: stretch; flex-direction: column; }
 .device-dialog::backdrop { background: rgb(0 0 0 / 45%); }
 .device-dialog form { display: grid; gap: 10px; }
 .device-dialog form > h2 { font-size: 17px; }

@@ -293,36 +293,6 @@ impl BackendApi {
         self.post("/api/devices/discover", None, "accepted").await
     }
 
-    pub async fn start_receiver(&self) -> Result<(), ApiError> {
-        self.post("/api/server/start", None, "accepted")
-            .await
-            .map_err(|error| {
-                if error.code == "unavailable" {
-                    ApiError::new(
-                        "unavailable",
-                        "The receiver could not start. Check the transfer engine setup.",
-                    )
-                } else {
-                    error
-                }
-            })
-    }
-
-    pub async fn stop_receiver(&self) -> Result<(), ApiError> {
-        self.post("/api/server/stop", None, "stopped")
-            .await
-            .map_err(|error| {
-                if error.code == "conflict" {
-                    ApiError::new(
-                        "conflict",
-                        "The receiver has an active connection or transfer.",
-                    )
-                } else {
-                    error
-                }
-            })
-    }
-
     pub async fn decide(&self, id: &str, accept: bool) -> Result<(), ApiError> {
         if !valid_scoped_id(id) {
             return Err(ApiError::new(

@@ -21,10 +21,19 @@ from websockets.exceptions import InvalidStatus
 from websockets.sync.client import connect
 
 from backend.config import ENGINE_PATH, PROJECT_ROOT
+from backend.database import Database
 
 
 @contextmanager
-def desktop(profile, *, port=0):
+def desktop(profile, *, port=0, receive=False):
+    """Run a backend. All profiles on a host share the receiver port, so tests
+    opt in to receiving. Use receive=None to keep the profile's own setting."""
+    if receive is not None:
+        database = Database(Path(profile) / "onyx.db")
+        database.initialize()
+        database.update_settings(
+            database.get_settings() | {"incoming_transfers": receive}
+        )
     token = secrets.token_hex(32)
     environment = {
         **os.environ,
@@ -102,6 +111,23 @@ def wait_for(check, seconds=8):
             return result
         time.sleep(0.025)
     raise AssertionError("Expected condition was not reached")
+
+
+def allow_incoming(api, allowed=True):
+    settings = api("settings")[1]["settings"] | {"incoming_transfers": allowed}
+    code, response = api("settings", settings, method="PUT")
+    assert code == 200, response
+    status = "listening" if allowed else "disabled"
+    return wait_for(lambda: receiver_job(api, status))
+
+
+def receiver_job(api, status="listening"):
+    """Return the latest receiver job, or True without one, in the given status."""
+    state = api("state")[1]
+    if state["receiver"]["status"] != status:
+        return None
+    jobs = [job for job in state["jobs"] if job["kind"] == "server"]
+    return jobs[-1] if jobs else True
 
 
 def read_state(websocket):
@@ -210,8 +236,7 @@ class ManagedBackendTests(unittest.TestCase):
                 "receive_directory": str(destination),
                 "max_outgoing_sessions": 4,
             }, method="PUT")[0], 200)
-            self.assertEqual(request(port, token, "server/start", method="POST")[0], 202)
-            wait_for(lambda: any(job["ready"] for job in request(port, token, "state")[1]["jobs"]))
+            allow_incoming(lambda *args, **options: request(port, token, *args, **options))
 
             security = profile / "security"
             context = ssl.create_default_context(cafile=str(security / "ca.pem"))
@@ -300,8 +325,7 @@ class ManagedBackendTests(unittest.TestCase):
                 )[0],
                 200,
             )
-            self.assertEqual(receiver("server/start", method="POST")[0], 202)
-            wait_for(lambda: any(job["ready"] for job in receiver("state")[1]["jobs"]))
+            allow_incoming(receiver)
             self.assertEqual(sender("devices/discover", method="POST")[0], 202)
             device = wait_for(
                 lambda: next(

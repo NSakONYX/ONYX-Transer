@@ -17,7 +17,13 @@ from websockets.sync.client import connect
 from backend.config import ENGINE_PATH
 from backend.database import TRANSFER_COLUMNS, Database
 from backend.engine_manager import RECENT_JOB_LIMIT, EngineManager
-from backend.tests.test_desktop import desktop, read_state, request, wait_for
+from backend.tests.test_desktop import (
+    allow_incoming,
+    desktop,
+    read_state,
+    request,
+    wait_for,
+)
 from backend.transfer_manager import RECENT_TRANSFER_LIMIT
 
 
@@ -61,16 +67,21 @@ class DatabaseHistoryTests(unittest.TestCase):
         self.database = Database(Path(directory.name) / "history.db")
         self.database.initialize()
 
-    def test_existing_settings_enable_discovery_and_pairing_after_migration(self):
+    def test_existing_settings_enable_new_features_after_migration(self):
         original = self.database.get_settings() | {"device_name": "Saved-Device"}
         self.database.update_settings(original)
         with closing(self.database.connect()) as connection, connection:
             connection.execute("ALTER TABLE settings DROP COLUMN automatic_discovery")
             connection.execute("ALTER TABLE settings DROP COLUMN incoming_pairing")
+            connection.execute("ALTER TABLE settings DROP COLUMN incoming_transfers")
 
         self.database.initialize()
         self.assertEqual(self.database.get_settings(), original)
-        disabled = original | {"automatic_discovery": False, "incoming_pairing": False}
+        disabled = original | {
+            "automatic_discovery": False,
+            "incoming_pairing": False,
+            "incoming_transfers": False,
+        }
         self.database.update_settings(disabled)
         self.database.initialize()
         self.assertEqual(self.database.get_settings(), disabled)
@@ -447,9 +458,8 @@ class HistorySettingsApiTests(unittest.TestCase):
                     (job for job in api("state")[1]["jobs"] if job["ready"]), None
                 )
 
-            code, original = api("server/start", method="POST")
-            self.assertEqual(code, 202)
-            wait_for(listening)
+            self.assertEqual(api("server/restart", method="POST")[0], 409)
+            original = allow_incoming(api)
             settings = api("settings")[1]["settings"]
             self.assertFalse(
                 api("settings", settings | {"max_outgoing_sessions": 6}, "PUT")[1][
@@ -474,7 +484,7 @@ class HistorySettingsApiTests(unittest.TestCase):
                 peer.sendall(b"ONB4" + struct.pack(">H", 1))
                 self.assertEqual(peer.recv(1), b"\x01")
                 self.assertEqual(api("server/restart", method="POST")[0], 409)
-                self.assertEqual(listening()["id"], original["job_id"])
+                self.assertEqual(listening()["id"], original["id"])
                 self.assertTrue(api("settings")[1]["server_restart_required"])
 
             def restart():
@@ -482,7 +492,7 @@ class HistorySettingsApiTests(unittest.TestCase):
                 return result if code == 202 else None
 
             replacement = wait_for(restart)
-            self.assertNotEqual(replacement["job_id"], original["job_id"])
+            self.assertNotEqual(replacement["job_id"], original["id"])
             self.assertEqual(wait_for(listening)["id"], replacement["job_id"])
             self.assertFalse(api("settings")[1]["server_restart_required"])
             self.assertEqual(api("server/restart", method="POST")[0], 409)

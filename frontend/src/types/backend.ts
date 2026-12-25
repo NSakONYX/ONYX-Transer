@@ -41,6 +41,7 @@ export interface Settings {
   max_outgoing_sessions: number;
   automatic_discovery: boolean;
   incoming_pairing: boolean;
+  incoming_transfers: boolean;
 }
 
 export type PairingAction = "accept" | "decline" | "submit" | "confirm" | "cancel";
@@ -63,6 +64,13 @@ export interface PairingState {
   sessions: PairingSession[];
   results: (PairingPeer & { phase: PairingOutcome })[];
   listener_error: string | null;
+}
+
+export type ReceiverStatus = "starting" | "listening" | "stopping" | "disabled" | "retrying" | "failed";
+
+export interface ReceiverState {
+  status: ReceiverStatus;
+  error: string | null;
 }
 
 export interface Transfer {
@@ -150,6 +158,7 @@ export interface Snapshot {
   jobs: Job[];
   devices: Device[];
   pairing: PairingState;
+  receiver: ReceiverState;
   trust_revision: number;
   history_revision: number;
   transfers: Transfer[];
@@ -195,6 +204,15 @@ export interface History {
   limit: number;
   offset: number;
 }
+
+export const receiverStatusLabels: Record<ReceiverStatus, string> = {
+  starting: "Starting",
+  listening: "Ready",
+  stopping: "Finishing active transfers",
+  disabled: "Turned off",
+  retrying: "Restarting after an error",
+  failed: "Unavailable",
+};
 
 export const backendStatusLabels: Record<BackendStatus, string> = {
   starting: "Starting",

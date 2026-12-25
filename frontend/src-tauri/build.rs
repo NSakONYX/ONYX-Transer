@@ -15,8 +15,6 @@ fn main() {
         "update_settings",
         "restart_receiver",
         "discover_devices",
-        "start_receiver",
-        "stop_receiver",
         "decide_request",
         "inspect_files",
         "send_files",

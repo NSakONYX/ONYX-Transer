@@ -11,6 +11,7 @@ from .config import DATA_DIRECTORY
 from .discovery import Discovery
 from .engine_bridge import EngineBridge
 from .pairing import Pairing
+from .receiver import Receiver
 from .transfer_manager import TransferManager
 
 logger = logging.getLogger(__name__)
@@ -38,6 +39,7 @@ class EngineManager:
         self.jobs = {}
         self.discovery = Discovery(self.bridge, self.security, self.notify)
         self.pairing = Pairing(self)
+        self.receiver = Receiver(self)
         self.trust_revision = 0
         self.history_revision = 0
 
@@ -207,6 +209,14 @@ class EngineManager:
             self.processes.pop(job_id, None)
             self.prune_jobs()
 
+            if job["kind"] == "server":
+                if job["stop_requested"]:
+                    self.receiver.wake()
+                else:
+                    self.receiver.failed(
+                        job["error"] or "The receiver stopped unexpectedly."
+                    )
+
             self.notify()
             try:
                 if job["kind"] in ("send", "server") and not self.closing:
@@ -223,7 +233,10 @@ class EngineManager:
 
         match event_type:
             case "server_started":
-                job["ready"] = True
+                # Incoming transfers can be turned off during startup.
+                if not job["stop_requested"]:
+                    job["ready"] = True
+                    self.receiver.listening()
 
             case "server_stop_result":
                 accepted = event["accepted"]
@@ -308,7 +321,8 @@ class EngineManager:
                 self.close_request(request_key, event["decision"])
 
             case "error":
-                if job["kind"] != "server":
+                # The receiver also reports errors of individual connections.
+                if job["kind"] != "server" or event["context"] == "engine":
                     job["error"] = event["message"]
 
                 else:
@@ -405,7 +419,12 @@ class EngineManager:
             async def commit():
                 merged = self.settings | settings
                 await asyncio.to_thread(self.database.update_settings, merged)
+                receiver_changed = (
+                    merged["incoming_transfers"] != self.settings["incoming_transfers"]
+                )
                 self.settings = merged
+                if receiver_changed:
+                    self.receiver.reset()
                 await self.pairing.configure()
                 self.notify()
                 return {
@@ -424,31 +443,59 @@ class EngineManager:
             await task
             raise
 
+    def server_job(self):
+        return next(
+            (
+                self.jobs[job_id]
+                for job_id in self.processes
+                if self.jobs[job_id]["kind"] == "server"
+            ),
+            None,
+        )
+
     def server_restart_required(self):
-        for job_id in self.processes:
-            job = self.jobs[job_id]
+        job = self.server_job()
+        # A stopping receiver is replaced by one that reads the new settings.
+        return (
+            job is not None
+            and not job["stop_requested"]
+            and any(
+                job["effective_settings"][key] != self.settings[key]
+                for key in ("device_name", "receive_directory")
+            )
+        )
 
-            if job["kind"] == "server":
-                effective = job["effective_settings"]
+    async def start_receiver(self):
+        self.receiver.starting()
+        try:
+            return await self._start_job("server", ["server"])
+        except Exception as error:
+            self.receiver.failed(str(error))
+            self.notify()
+            raise
 
-                return any(
-                    effective[key] != self.settings[key]
-                    for key in ("device_name", "receive_directory")
-                )
-
-        return False
-
-    async def start_server(self):
-        return await self.start_job("server", ["server"])
+    async def drain_receiver(self, job):
+        async with asyncio.timeout(5):
+            await self.bridge.send_stop(self.processes[job["id"]], uuid4().hex, drain=True)
+        # The engine exits by itself once its active transfers have finished.
+        job["stop_requested"] = True
+        job["status"] = "stopping"
+        job["ready"] = False
+        self.notify()
 
     async def restart_server(self):
         async with self.lock:
-            if self.closing or not self.server_restart_required():
+            if self.closing:
+                raise RuntimeError("Engine manager is shutting down")
+            if not self.settings["incoming_transfers"]:
+                raise RuntimeError("Incoming transfers are turned off.")
+            if self.server_job() is not None and not self.server_restart_required():
                 raise RuntimeError("The receiver has no pending settings to apply.")
 
             async def restart():
                 await self._stop_server()
-                return await self._start_job("server", ["server"])
+                self.receiver.reset()
+                return await self.start_receiver()
 
             return await self._finish_operation(restart())
 
@@ -458,10 +505,8 @@ class EngineManager:
     def discovery_configuration(self):
         if self.closing or not self.settings["automatic_discovery"]:
             return None
-        receiver_available = any(
-            self.jobs[job_id]["kind"] == "server" and self.jobs[job_id]["ready"]
-            for job_id in self.processes
-        )
+        job = self.server_job()
+        receiver_available = job is not None and job["ready"]
         return self.settings["device_name"], receiver_available, self.pairing.available
 
     async def send_files(self, address, files, peer_id):
@@ -578,25 +623,14 @@ class EngineManager:
 
             await asyncio.shield(task)
 
-    async def stop_server(self):
-        async with self.lock:
-            await self._finish_operation(self._stop_server())
-
     async def _stop_server(self):
         async with self.server_stop_lock:
-            server_id = next(
-                (
-                    job_id
-                    for job_id in self.processes
-                    if self.jobs[job_id]["kind"] == "server"
-                ),
-                None,
-            )
-            if server_id is None:
+            job = self.server_job()
+            if job is None:
                 return
 
-            process = self.processes[server_id]
-            watcher = self.tasks[server_id]
+            process = self.processes[job["id"]]
+            watcher = self.tasks[job["id"]]
             request_id = uuid4().hex
             response = asyncio.get_running_loop().create_future()
             self.server_stop_responses[request_id] = response
@@ -610,24 +644,39 @@ class EngineManager:
                     if not response.done():
                         raise OSError("Server exited before answering the stop request")
                     if not response.result():
-                        raise RuntimeError("Server has active connections or transfers")
+                        raise RuntimeError(
+                            "Wait for active incoming connections and transfers to finish."
+                        )
 
+                    await asyncio.shield(watcher)
+            except OSError:
+                # A failed or draining receiver may exit before it answers.
+                if process.returncode is None:
+                    raise
+                async with asyncio.timeout(5):
                     await asyncio.shield(watcher)
             finally:
                 del self.server_stop_responses[request_id]
 
-    async def change_peer(self, operation, *args, fingerprint):
+    async def change_peer(self, operation, *args, fingerprint, revoke=False):
         async with self.lock:
             if self.pairing.committing(fingerprint.lower()):
                 raise RuntimeError("Wait for the LAN pairing confirmation to finish.")
-            if self.closing or any(
-                self.jobs[job_id]["kind"] in ("server", "send") for job_id in self.processes
+            if self.closing:
+                raise RuntimeError("Engine manager is shutting down")
+            if revoke and any(
+                self.jobs[job_id]["kind"] == "send" for job_id in self.processes
             ):
                 raise RuntimeError(
-                    "Wait for active jobs and stop the receiver before changing trust."
+                    "Wait for active transfers to finish before removing trust."
                 )
 
             async def commit():
+                # The receiver reads the saved peers for each new connection. A
+                # new peer needs no restart, but revoking one must also rule out
+                # connections that were authenticated earlier.
+                if revoke:
+                    await self._stop_server()
                 result = await asyncio.to_thread(operation, *args)
                 self.trust_revision += 1
                 self.notify()
@@ -644,6 +693,7 @@ class EngineManager:
             "jobs": deepcopy(list(self.jobs.values())),
             "devices": self.get_devices(),
             "pairing": self.pairing.snapshot(),
+            "receiver": self.receiver.snapshot(),
             "trust_revision": self.trust_revision,
             "history_revision": self.history_revision,
             "transfers": self.transfer_manager.get_transfers(),
@@ -712,6 +762,7 @@ class EngineManager:
         await asyncio.gather(
             self.discovery.close(),
             self.pairing.close(),
+            self.receiver.close(),
             *finishing,
             *(self.stop_job(job_id) for job_id in job_ids),
         )

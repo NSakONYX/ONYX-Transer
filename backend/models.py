@@ -46,3 +46,4 @@ class SettingsUpdate(BaseModel):
 
     automatic_discovery: bool = Field(default=True, strict=True)
     incoming_pairing: bool = Field(default=True, strict=True)
+    incoming_transfers: bool = Field(default=True, strict=True)

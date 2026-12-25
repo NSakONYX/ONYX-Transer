@@ -68,6 +68,7 @@ async def lifespan(app: FastAPI):
 
             try:
                 await manager.pairing.configure()
+                manager.receiver.start()
                 manager.discovery.start(manager.discovery_configuration)
                 yield
             finally:

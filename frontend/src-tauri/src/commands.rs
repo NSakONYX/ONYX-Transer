@@ -80,16 +80,6 @@ pub async fn discover_devices(backend: State<'_, Arc<Backend>>) -> Result<(), Ap
 }
 
 #[tauri::command]
-pub async fn start_receiver(backend: State<'_, Arc<Backend>>) -> Result<(), ApiError> {
-    backend.api()?.start_receiver().await
-}
-
-#[tauri::command]
-pub async fn stop_receiver(backend: State<'_, Arc<Backend>>) -> Result<(), ApiError> {
-    backend.api()?.stop_receiver().await
-}
-
-#[tauri::command]
 pub async fn decide_request(
     backend: State<'_, Arc<Backend>>,
     id: String,

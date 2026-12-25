@@ -155,43 +155,6 @@ async def discover_devices(request: Request):
         raise HTTPException(status_code=503, detail=str(error))
 
 
-@router.post("/server/start", status_code=202)
-async def start_server(request: Request):
-    manager = request.app.state.manager
-
-    try:
-        job_id = await manager.start_server()
-
-        return {"job_id": job_id, "status": "accepted"}
-
-    except RuntimeError as error:
-        raise HTTPException(status_code=409, detail=str(error))
-
-    except OSError as error:
-        raise HTTPException(status_code=503, detail=str(error))
-
-
-@router.post("/server/stop")
-async def stop_server(request: Request):
-    manager = request.app.state.manager
-
-    try:
-        await manager.stop_server()
-
-        return {"status": "stopped"}
-
-    except RuntimeError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
-
-    except TimeoutError as error:
-        raise HTTPException(
-            status_code=503, detail="Server stop request timed out"
-        ) from error
-
-    except OSError as error:
-        raise HTTPException(status_code=503, detail=str(error)) from error
-
-
 @router.post("/server/restart", status_code=202)
 async def restart_server(request: Request):
     manager = request.app.state.manager
@@ -410,7 +373,9 @@ async def remove_peer(fingerprint: str, request: Request):
     manager = request.app.state.manager
 
     try:
-        await manager.change_peer(manager.security.remove_peer, fingerprint, fingerprint=fingerprint)
+        await manager.change_peer(
+            manager.security.remove_peer, fingerprint, fingerprint=fingerprint, revoke=True
+        )
     except RuntimeError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     except ValueError as error:

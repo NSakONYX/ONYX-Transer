@@ -10,7 +10,13 @@ from cryptography.hazmat.primitives import serialization
 from backend.config import ENGINE_PATH
 from backend.engine_manager import EngineManager
 from backend.security import AlreadyPairedError, DeviceSecurity
-from backend.tests.test_desktop import desktop, request, wait_for
+from backend.tests.test_desktop import (
+    allow_incoming,
+    desktop,
+    receiver_job,
+    request,
+    wait_for,
+)
 
 
 def identity_at(directory):
@@ -207,26 +213,15 @@ class PairingTransferTests(unittest.TestCase):
                         if item["peer_id"] == claimed["fingerprint"]
                     )
                     self.assertEqual(advertised["address"], "127.0.0.1:7878")
-                    self.assertEqual(receiver("server/start", method="POST")[0], 202)
-                    wait_for(
-                        lambda: any(
-                            job["ready"] for job in receiver("state")[1]["jobs"]
-                        )
-                    )
-                    self.assertEqual(receiver("peers", pair_request(own))[0], 409)
+                    started = allow_incoming(receiver)
                     status, job = send(fingerprint)
                     self.assertEqual(status, 202)
                     wait_job(job["job_id"], "failed")
                     self.assertEqual(receiver("requests")[1], [])
-                    self.assertEqual(receiver("server/stop", method="POST")[0], 200)
+                    # New trust applies to the running receiver without a restart.
                     self.assertEqual(receiver("peers", pair_request(own))[0], 200)
                     self.assertEqual(receiver("state")[1]["trust_revision"], 1)
-                    self.assertEqual(receiver("server/start", method="POST")[0], 202)
-                    wait_for(
-                        lambda: any(
-                            job["ready"] for job in receiver("state")[1]["jobs"]
-                        )
-                    )
+                    self.assertEqual(receiver_job(receiver)["id"], started["id"])
 
                     # A discovered address can advertise a locally paired fingerprint,
                     # but the listener at that address still must prove that identity.
@@ -241,7 +236,6 @@ class PairingTransferTests(unittest.TestCase):
                     self.assertEqual(
                         receiver(f"peers/{own['fingerprint']}", method="DELETE")[0], 409
                     )
-                    self.assertEqual(receiver("server/stop", method="POST")[0], 409)
                     self.assertEqual(
                         receiver(
                             f"requests/{pending['id']}/decision", {"accept": True}
@@ -254,10 +248,18 @@ class PairingTransferTests(unittest.TestCase):
                         hashlib.sha256((incoming / source.name).read_bytes()).digest(),
                         digest,
                     )
-                    wait_for(lambda: receiver("server/stop", method="POST")[0] == 200)
-                    self.assertEqual(
-                        receiver(f"peers/{own['fingerprint']}", method="DELETE")[0], 200
+                    wait_for(
+                        lambda: (
+                            receiver(f"peers/{own['fingerprint']}", method="DELETE")[0]
+                            == 200
+                        )
                     )
+                    resumed = wait_for(lambda: receiver_job(receiver))
+                    self.assertNotEqual(resumed["id"], started["id"])
+                    status, job = send(fingerprint)
+                    self.assertEqual(status, 202)
+                    wait_job(job["job_id"], "failed")
+                    self.assertEqual(receiver("requests")[1], [])
                     self.assertEqual(receiver("state")[1]["trust_revision"], 2)
 
                 with desktop(receiver_profile) as (_, token, events):
@@ -271,12 +273,7 @@ class PairingTransferTests(unittest.TestCase):
                     )
                     self.assertEqual(receiver("peers")[1], [])
                     self.assertEqual(receiver("history")[1]["total"], 1)
-                    self.assertEqual(receiver("server/start", method="POST")[0], 202)
-                    wait_for(
-                        lambda: any(
-                            job["ready"] for job in receiver("state")[1]["jobs"]
-                        )
-                    )
+                    allow_incoming(receiver)
                     status, job = send(fingerprint)
                     self.assertEqual(status, 202)
                     wait_job(job["job_id"], "failed")
