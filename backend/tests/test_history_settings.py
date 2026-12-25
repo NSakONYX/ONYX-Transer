@@ -419,7 +419,7 @@ class HistorySettingsApiTests(unittest.TestCase):
             self.assertEqual(code, 400)
             self.assertEqual(request(port, token, "settings")[1]["settings"], initial)
 
-            destination = self.root / "Odebrane pliki \u0141\u00f3d\u017a"
+            destination = self.root.resolve() / "Odebrane pliki \u0141\u00f3d\u017a"
             updated = initial | {
                 "device_name": "History-Test",
                 "max_outgoing_sessions": 8,
