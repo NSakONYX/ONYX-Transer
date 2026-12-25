@@ -349,6 +349,15 @@ td .empty-state { min-width: 320px; }
 .history-table td:nth-child(4), .history-table td:nth-child(6) { white-space: nowrap; }
 .history-file, .history-row-error { display: block; max-width: 22ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .history-file { padding-inline: 0; text-align: left; color: var(--text); text-decoration: underline; }
+.history-item { display: grid; grid-template-columns: max-content auto; justify-content: start; align-items: center; column-gap: 4px; }
+.history-item .open-location { display: contents; }
+.history-item .field-note { grid-column: 1 / -1; width: 0; min-width: 100%; }
+.open-location { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; }
+.history-details .button-group { align-items: center; }
+.history-details .open-location { flex: 1; }
+.open-location .field-note { margin: 0; overflow-wrap: anywhere; }
+.open-location .text-button { display: inline-flex; align-items: center; gap: 5px; padding-inline: 0; }
+.history-item .icon-button { width: 24px; height: 24px; }
 .history-row-error { margin-top: 2px; color: var(--error); font-size: 12px; }
 .history-count { margin-right: auto; }
 .history-details dl {
@@ -448,6 +457,13 @@ td .empty-state { min-width: 320px; }
 .incoming-dialog:focus { outline: none; }
 .incoming-dialog h2 { margin-bottom: 6px; font-size: 17px; }
 .incoming-dialog .live-row { align-items: stretch; flex-direction: column; }
+.offered-files { max-height: 180px; margin: 7px 0; padding: 0; overflow: auto; list-style: none; border: 1px solid var(--border); border-radius: var(--radius); }
+.offered-files li { display: flex; justify-content: space-between; gap: 10px; padding: 5px 9px; }
+.offered-files li + li { border-top: 1px solid var(--border); }
+.offered-files li span:first-child { color: var(--text); }
+.offered-files li span:last-child { flex-shrink: 0; }
+.save-location { display: flex; align-items: center; gap: 6px; }
+.save-location .text-button { flex-shrink: 0; font-size: 11px; text-decoration: underline; }
 .device-dialog::backdrop { background: rgb(0 0 0 / 45%); }
 .device-dialog form { display: grid; gap: 10px; }
 .device-dialog form > h2 { font-size: 17px; }

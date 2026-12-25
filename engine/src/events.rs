@@ -1,6 +1,7 @@
 use serde::Serialize;
 
 use std::io::{self, Write};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -16,7 +17,7 @@ pub enum Direction {
     Receive,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct TransferInfo {
     pub id: u64,
     #[serde(skip_serializing_if = "no_session")]
@@ -68,6 +69,30 @@ pub struct FolderOffer<'a> {
     pub saved_name: &'a str,
 }
 
+/// One of several files in an incoming request.
+#[derive(Clone, Copy, Serialize)]
+pub struct OfferedFile<'a> {
+    pub name: &'a str,
+    pub bytes: u64,
+}
+
+/// A path in the form that other programs accept. Windows adds a prefix to the
+/// paths that it resolves. Returns nothing if the path is not valid Unicode.
+pub fn plain_path(path: &Path) -> Option<String> {
+    let text = path.to_str()?;
+    if cfg!(windows)
+        && let Some(rest) = text.strip_prefix(r"\\?\")
+    {
+        if let Some(share) = rest.strip_prefix(r"UNC\") {
+            return Some(format!(r"\\{share}"));
+        }
+        if rest.as_bytes().get(1) == Some(&b':') {
+            return Some(rest.to_owned());
+        }
+    }
+    Some(text.to_owned())
+}
+
 #[derive(Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event<'a> {
@@ -107,6 +132,12 @@ pub enum Event<'a> {
         cancelled: bool,
     },
 
+    /// Several files wait for one answer before any of them starts.
+    SessionAwaitingReceiver {
+        session_id: u64,
+        awaiting: bool,
+    },
+
     TransferAwaitingReceiver {
         transfer: &'a TransferInfo,
     },
@@ -132,6 +163,9 @@ pub enum Event<'a> {
         transfer: &'a TransferInfo,
         // A folder has a digest for every file instead.
         sha256: Option<&'a str>,
+        /// The directory in which a received file or folder was saved.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        location: Option<&'a str>,
     },
 
     TransferFailed {
@@ -168,10 +202,15 @@ pub enum Event<'a> {
         peer_id: &'a str,
         filename: &'a str,
         total_bytes: u64,
-        receive_directory: &'a std::path::Path,
+        receive_directory: &'a str,
         resuming: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         folder: Option<FolderOffer<'a>>,
+        /// Only if there are several files.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        files: Option<&'a [OfferedFile<'a>]>,
+        /// Files that cannot be saved, because the directory has these names.
+        taken_names: &'a [&'a str],
     },
 
     RequestClosed {
@@ -197,6 +236,24 @@ pub fn emit(event: Event<'_>) {
 
         Err(error) => {
             eprintln!("Event serialization error: {}", error);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn resolved_windows_paths_lose_their_prefix() {
+        for (path, expected) in [
+            (r"\\?\C:\Users\Zażółć", r"C:\Users\Zażółć"),
+            (r"\\?\UNC\server\share\in", r"\\server\share\in"),
+            (r"\\?\Volume{1}\in", r"\\?\Volume{1}\in"),
+            (r"D:\in", r"D:\in"),
+        ] {
+            assert_eq!(plain_path(Path::new(path)).unwrap(), expected);
         }
     }
 }

@@ -11,6 +11,7 @@ mod discovery;
 mod events;
 mod tls;
 mod approval;
+mod file_batch;
 mod file_limits;
 mod folder;
 mod folder_staging;

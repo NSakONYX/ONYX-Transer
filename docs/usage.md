@@ -7,13 +7,15 @@ Install the desktop application using the [installation guide](installation.md),
 1. In **Devices**, find the other computer under **Discovered devices** and select **Pair device**.
 2. On the other computer, accept the pairing request. Read the eight-digit code and enter it on the first computer within two minutes. Use a private channel or read the code directly from the other screen.
 3. After verification, select **Confirm** on the first computer and then **Confirm** on the other computer. Both devices save trust in their profiles.
-4. Choose **Use for transfer** or select the device in **Transfer**. It is available while the other app is open and allows incoming transfers. The recipient must accept each incoming file in the dialog that opens on any tab. If a device has multiple discovered addresses, choose one in **Details** or **Transfer**.
+4. Choose **Use for transfer** or select the device in **Transfer**. It is available while the other app is open and allows incoming transfers. The recipient must accept each incoming transfer in the dialog that opens on any tab. If a device has multiple discovered addresses, choose one in **Details** or **Transfer**.
 
 The pairing panel appears on every tab. **Allow incoming LAN pairing requests** in **Settings** controls the pairing listener. The file receiver and incoming pairing have separate settings.
 
 ## Send files and folders
 
 In **Transfer**, drop files and folders on the window or use **Select files** and **Select folders**. Both can be combined in one selection. Selected files share one session with up to 256 files. Every folder is sent in a session of its own, which counts towards the outgoing session limit in **Settings**.
+
+File names can contain spaces, brackets and Unicode characters and can start with a dot. As in folders, a name must be valid on Windows, Linux and macOS. The app never renames a file. If a name is not allowed, the list explains why. Two files with the same name cannot share a session. Older versions of ONYX Transfer accept fewer names. If the other device cannot receive one of the selected names, the transfer stops before anything is sent.
 
 A folder is scanned when you add it and again when you send it. The list shows its size, the number of files and the links and special files that will be skipped, because links are never followed. A folder cannot be sent if it contains a name that Windows, Linux and macOS cannot all store, or an entry that cannot be read. The list names the first such entry. Empty folders and modification times of files are kept. File permissions and other attributes are not. A folder can hold up to 100,000 entries and 1 TiB in at most 64 levels.
 
@@ -24,6 +26,12 @@ An interrupted transfer stays under **Partial transfers** for seven days. The se
 ## Receive files
 
 The app receives files from paired devices while it is open. **Transfer** and **Devices** show the current status under **Incoming transfers**. Unpaired devices are refused before a request appears, and nothing is saved without your approval. A request expires after 60 seconds.
+
+Several files that are sent together arrive as one request. It lists their names and sizes and the total size. **Accept all** and **Decline all** apply to the whole set. If the sender uses an older version, every file has its own request.
+
+A request shows where the transfer will be saved. The default is the folder from **Settings**. **Change folder** selects another one for this transfer only and restarts the 60 seconds. A resumed transfer keeps its folder. Existing files are never replaced. If a file with the same name is already there, the request names it and you can accept the transfer only after you choose another folder.
+
+After a file or folder has been received, **Open location** shows it in the file manager. The button is also in **History**. It never opens the file itself. If the file was moved or deleted, its folder opens instead and a note says so. Transfers from before this feature have no recorded location.
 
 While the window is minimized or in the background, a system notification announces each transfer or pairing request. It does not name the file or the device. Click it to open the request, then answer it in the app. Turn off **Notify me about incoming requests** in **Settings** to stop these notifications. A note under the setting tells you if your system blocks them.
 

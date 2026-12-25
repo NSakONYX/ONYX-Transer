@@ -26,6 +26,8 @@
     "allow-restart-receiver",
     "allow-discover-devices",
     "allow-decide-request",
+    "allow-change-request-location",
+    "allow-open-location",
     "allow-inspect-files",
     "allow-send-files",
     "allow-cancel-session",

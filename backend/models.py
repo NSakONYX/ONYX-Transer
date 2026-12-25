@@ -24,6 +24,10 @@ class ApprovalDecision(BaseModel):
     accept: bool = Field(strict=True)
 
 
+class RequestLocation(BaseModel):
+    receive_directory: str = Field(min_length=1, max_length=4096)
+
+
 class PairingStart(BaseModel):
     fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
     address: str = Field(min_length=3, max_length=100)

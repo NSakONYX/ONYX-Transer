@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::{self, Read, Write};
-use crate::approval::{self, Offer};
+use crate::approval::{self, Contents, Offer};
 use crate::diagnostics::{Stage, timed};
 use crate::file_limits::{validate_filename, validate_filesize};
 use crate::session::Session;
@@ -21,6 +21,7 @@ use crate::events::{
     Event,
     TransferInfo,
     emit,
+    plain_path,
 };
 
 use crate::progress::TransferProgress;
@@ -60,21 +61,21 @@ pub fn receive_file(
     );
     info.peer_id = Some(peer_id.to_owned());
 
-    let path = directory.join(&header.filename);
     let mut approved = false;
-    let result = (|| -> io::Result<[u8; 32]> {
-        approval::request(session, stream, &Offer {
+    let result = (|| -> io::Result<([u8; 32], PathBuf)> {
+        let directory = approval::request(session, stream, &Offer {
             peer_id,
             filename: &header.filename,
             total_bytes: header.filesize,
             receive_directory: directory,
             resuming: false,
-            folder: None,
+            contents: Contents::File,
         })?;
         approved = true;
         session.check()?;
 
-        fs::create_dir_all(directory)?;
+        let path = directory.join(&header.filename);
+        fs::create_dir_all(&directory)?;
         match path.symlink_metadata() {
             Ok(_) => return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -87,7 +88,7 @@ pub fn receive_file(
         let mut file = tempfile::Builder::new()
             .prefix(".onyx-")
             .suffix(".part")
-            .tempfile_in(directory)?;
+            .tempfile_in(&directory)?;
 
         emit(Event::TransferStarted { transfer: &info, offset: 0, files_done: None });
         send_status(stream, TransferStatus::Ready)?;
@@ -111,18 +112,19 @@ pub fn receive_file(
             Ok(())
         })?;
 
-        Ok(calculated_hash)
+        Ok((calculated_hash, directory))
     })();
 
     match result {
-        Ok(hash) => {
+        Ok((hash, directory)) => {
             let acknowledgement = send_status(stream, TransferStatus::Complete);
             emit(Event::TransferCompleted {
                 transfer: &info,
                 sha256: Some(&hash_to_hex(&hash)),
+                location: plain_path(&directory).as_deref(),
             });
             acknowledgement?;
-            Ok(path)
+            Ok(directory.join(&info.filename))
         }
 
         Err(error) => {

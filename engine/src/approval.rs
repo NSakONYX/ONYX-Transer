@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 use std::io::{self, BufRead, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{
     Mutex,
     OnceLock,
-    mpsc::{self, Sender, SyncSender},
+    mpsc::{self, Sender},
     atomic::{AtomicU64, Ordering},
 };
 use std::thread;
@@ -13,15 +13,25 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 
 use crate::configuration::{self, Configuration};
-use crate::events::{Event, FolderOffer, emit};
+use crate::events::{Event, FolderOffer, OfferedFile, emit, plain_path};
+use crate::folder::Manifest;
+use crate::folder_staging::available_name;
 use crate::session::{self, Session};
 use crate::tls::ServerTls;
 
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 /// Every file waits this long for its decision to be noticed.
 const DECISION_POLL: Duration = Duration::from_millis(10);
+/// Choosing another directory starts this time again.
+const DECISION_TIME: Duration = Duration::from_secs(60);
 
-type PendingRequests = HashMap<u64, SyncSender<bool>>;
+enum Answer {
+    Decision(bool),
+    /// Save this one transfer in another directory.
+    Relocate(PathBuf),
+}
+
+type PendingRequests = HashMap<u64, Sender<Answer>>;
 
 static PENDING: OnceLock<Mutex<PendingRequests>> =
     OnceLock::new();
@@ -50,6 +60,7 @@ enum ControlCommand {
     Stop(StopRequest),
     CancelSession { session_id: u64 },
     Configure(Configuration),
+    Relocate { request_id: u64, receive_directory: PathBuf },
 }
 
 #[derive(Deserialize)]
@@ -57,6 +68,14 @@ enum ControlCommand {
 enum Command {
     Control(ControlCommand),
     Approval(ApprovalCommand),
+}
+
+fn answer(request_id: u64, answer: Answer) {
+    if let Ok(requests) = pending().lock()
+        && let Some(sender) = requests.get(&request_id)
+    {
+        let _ = sender.send(answer);
+    }
 }
 
 pub fn start_reader(stop_sender: Sender<StopRequest>, managed: bool) -> io::Result<()> {
@@ -76,13 +95,14 @@ pub fn start_reader(stop_sender: Sender<StopRequest>, managed: bool) -> io::Resu
                     Ok(Command::Control(ControlCommand::Configure(settings))) => {
                         configuration::replace(settings);
                     }
+                    Ok(Command::Control(ControlCommand::Relocate {
+                        request_id,
+                        receive_directory,
+                    })) => {
+                        answer(request_id, Answer::Relocate(receive_directory));
+                    }
                     Ok(Command::Approval(command)) => {
-                        let Ok(requests) = pending().lock() else {
-                            continue;
-                        };
-                        if let Some(sender) = requests.get(&command.request_id) {
-                            let _ = sender.try_send(command.accept);
-                        }
+                        answer(command.request_id, Answer::Decision(command.accept));
                     }
                     Err(_) => {}
                 }
@@ -103,41 +123,110 @@ pub struct Offer<'a> {
     pub total_bytes: u64,
     pub receive_directory: &'a Path,
     pub resuming: bool,
-    pub folder: Option<FolderOffer<'a>>,
+    pub contents: Contents<'a>,
 }
 
-pub fn request(session: &Session, stream: &mut ServerTls, offer: &Offer<'_>) -> io::Result<()> {
+/// A folder gets a free name if its own is taken. Files are never renamed.
+pub enum Contents<'a> {
+    File,
+    Files(&'a Manifest),
+    Folder {
+        file_count: u32,
+        /// The name that a resumed folder already has.
+        saved_name: Option<&'a str>,
+    },
+}
+
+impl Offer<'_> {
+    /// Tell the user what would be saved in the directory. A later message for the
+    /// same request replaces the earlier one.
+    fn announce(&self, request_id: u64, session_id: u64, directory: &Path) {
+        let mut files = None;
+        let mut names = Vec::new();
+        let mut folder_name = None;
+        match &self.contents {
+            Contents::File => names.push(self.filename),
+            Contents::Files(manifest) => {
+                names.extend(manifest.files().map(|file| file.path));
+                files = Some(
+                    manifest
+                        .files()
+                        .map(|file| OfferedFile {
+                            name: file.path,
+                            bytes: file.size,
+                        })
+                        .collect::<Vec<_>>(),
+                );
+            }
+            Contents::Folder { saved_name, .. } => {
+                folder_name = Some(match saved_name {
+                    Some(name) => (*name).to_owned(),
+                    None => available_name(directory, self.filename)
+                        .unwrap_or_else(|_| self.filename.to_owned()),
+                });
+            }
+        }
+        names.retain(|name| directory.join(name).symlink_metadata().is_ok());
+        let folder = match (&self.contents, &folder_name) {
+            (Contents::Folder { file_count, .. }, Some(saved_name)) => Some(FolderOffer {
+                file_count: *file_count,
+                saved_name,
+            }),
+            _ => None,
+        };
+        emit(Event::IncomingRequest {
+            request_id,
+            session_id,
+            peer_id: self.peer_id,
+            filename: self.filename,
+            total_bytes: self.total_bytes,
+            receive_directory: &plain_path(directory)
+                .unwrap_or_else(|| directory.to_string_lossy().into_owned()),
+            resuming: self.resuming,
+            folder,
+            files: files.as_deref(),
+            taken_names: &names,
+        });
+    }
+}
+
+/// Wait until the user accepts the offer. Returns the directory that they chose
+/// for it, which is the offered one unless they changed it.
+pub fn request(
+    session: &Session,
+    stream: &mut ServerTls,
+    offer: &Offer<'_>,
+) -> io::Result<PathBuf> {
     session.check()?;
     let request_id = NEXT_REQUEST_ID.fetch_add(
         1,
         Ordering::Relaxed,
     );
 
-    let (sender, receiver) = mpsc::sync_channel(1);
+    let (sender, receiver) = mpsc::channel();
 
     pending()
         .lock()
         .map_err(|_| io::Error::other("Approval state unavailable"))?
         .insert(request_id, sender);
 
-    emit(Event::IncomingRequest {
-        request_id,
-        session_id: session.id,
-        peer_id: offer.peer_id,
-        filename: offer.filename,
-        total_bytes: offer.total_bytes,
-        receive_directory: offer.receive_directory,
-        resuming: offer.resuming,
-        folder: offer.folder,
-    });
+    let mut directory = offer.receive_directory.to_owned();
+    offer.announce(request_id, session.id, &directory);
 
     let read_timeout = stream.sock.replace_read_timeout(DECISION_POLL);
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut deadline = Instant::now() + DECISION_TIME;
     let decision = (|| -> io::Result<Option<bool>> {
         while Instant::now() < deadline {
             session.check()?;
-            if let Ok(accepted) = receiver.try_recv() {
-                return Ok(Some(accepted));
+            match receiver.try_recv() {
+                Ok(Answer::Decision(accepted)) => return Ok(Some(accepted)),
+                // The saved part of a resumed transfer stays where it is.
+                Ok(Answer::Relocate(chosen)) if !offer.resuming => {
+                    directory = chosen;
+                    offer.announce(request_id, session.id, &directory);
+                    deadline = Instant::now() + DECISION_TIME;
+                }
+                _ => {}
             }
             // The sender waits for Ready and cannot send file data yet. A TLS
             // read detects EOF, close_notify and reset without consuming valid
@@ -191,5 +280,5 @@ pub fn request(session: &Session, stream: &mut ServerTls, offer: &Offer<'_>) -> 
         ));
     }
 
-    Ok(())
+    Ok(directory)
 }

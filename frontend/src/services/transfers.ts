@@ -1,4 +1,4 @@
-import type { BackendStatus, Device, Peer, SelectedFile, Snapshot, Transfer } from "../types/backend";
+import type { BackendStatus, Device, IncomingRequest, Peer, SelectedFile, Snapshot, Transfer } from "../types/backend";
 
 export const MAX_SESSION_FILES = 256;
 
@@ -74,8 +74,22 @@ export function sendBlocker(status: BackendStatus, files: SelectedFile[], device
     return `Every folder uses its own outgoing session and the limit is ${maxSessions}. Send fewer folders at once or raise the limit in Settings.`;
   }
   if (files.some((file) => file.error || file.bytes === null)) return "Resolve the file errors before sending.";
+  const names = new Set<string>();
+  for (const { name, folder } of files) {
+    if (folder) continue;
+    if (names.has(name)) return `Two files are named “${name}”. Send them separately.`;
+    names.add(name);
+  }
   if (!device) return "Choose a paired device with a discovered local address.";
   return null;
+}
+
+/** Existing files that prevent a transfer until the user chooses another folder. */
+export function takenNote({ resuming, taken_names: [first, ...more] }: IncomingRequest) {
+  // A resumed transfer keeps its folder. The engine checks its name again.
+  if (resuming || first === undefined) return null;
+  const names = more.length ? `“${first}” and ${more.length} more already exist` : `“${first}” already exists`;
+  return `${names} in this folder. Existing files are never replaced. Choose another folder.`;
 }
 
 /** Changes to a folder that the user has not seen in the queue yet. */

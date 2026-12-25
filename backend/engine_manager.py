@@ -271,7 +271,13 @@ class EngineManager:
                     "file_count": event["file_count"],
                     "peer": event["peer"],
                     "cancel_requested": False,
+                    "awaiting_receiver": False,
                 }
+
+            case "session_awaiting_receiver":
+                session = self.sessions.get(f"{job_id}:{event['session_id']}")
+                if session is not None:
+                    session["awaiting_receiver"] = event["awaiting"]
 
             case "transfer_cancelled":
                 session_key = f"{job_id}:{event['transfer']['session_id']}"
@@ -307,6 +313,8 @@ class EngineManager:
 
             case "incoming_request":
                 request_key = f"{job_id}:{event['request_id']}"
+                # The engine repeats a request after its location has changed.
+                previous = self.pending_requests.get(request_key)
 
                 self.pending_requests[request_key] = {
                     "id": request_key,
@@ -316,9 +324,11 @@ class EngineManager:
                     "peer_id": event["peer_id"],
                     "filename": event["filename"],
                     "total_bytes": event["total_bytes"],
-                    "status": "pending",
+                    "status": previous["status"] if previous else "pending",
                     "resuming": event["resuming"],
                     "receive_directory": event["receive_directory"],
+                    "files": event.get("files"),
+                    "taken_names": event["taken_names"],
                     "file_count": None,
                     "saved_name": None,
                     **event.get("folder", {}),
@@ -846,24 +856,42 @@ class EngineManager:
 
             return await self._finish_operation(submit())
 
+    def _open_request(self, request_key):
+        """Return a request that still needs an answer, and its engine process."""
+        request = self.pending_requests.get(request_key)
+
+        if request is None:
+            raise ValueError("Incoming request not found or expired")
+
+        if request["status"] != "pending":
+            raise RuntimeError("Request already answered")
+
+        session = self.sessions.get(request.get("session_id"))
+        if session is not None and session["cancel_requested"]:
+            raise RuntimeError("Session cancellation is in progress")
+
+        process = self.processes.get(request["job_id"])
+
+        if process is None:
+            raise RuntimeError("Server process unavailable")
+
+        return request, process
+
+    async def relocate_request(self, request_key, receive_directory):
+        """Save one incoming transfer in another directory than the usual one."""
+        async with self.lock:
+            request, process = self._open_request(request_key)
+            if request["resuming"]:
+                raise RuntimeError("A resumed transfer keeps its folder")
+            # The engine answers with the updated request.
+            await self.bridge.relocate(process, request["request_id"], receive_directory)
+
+    async def get_received(self, transfer_id):
+        return await asyncio.to_thread(self.database.get_received, transfer_id)
+
     async def approve_request(self, request_key, accept):
         async with self.lock:
-            request = self.pending_requests.get(request_key)
-
-            if request is None:
-                raise ValueError("Incoming request not found or expired")
-
-            if request["status"] != "pending":
-                raise RuntimeError("Request already answered")
-
-            session = self.sessions.get(request.get("session_id"))
-            if session is not None and session["cancel_requested"]:
-                raise RuntimeError("Session cancellation is in progress")
-
-            process = self.processes.get(request["job_id"])
-
-            if process is None:
-                raise RuntimeError("Server process unavailable")
+            request, process = self._open_request(request_key)
 
             request["status"] = "responded"
 

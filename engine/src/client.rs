@@ -3,29 +3,34 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::events::Direction;
+use crate::file_batch;
+use crate::file_limits::validate_filename;
 use crate::folder_transfer;
 use crate::protocol::{TransferStatus, Version, expect_status, send_session_header};
 use crate::resume_store::Store;
-use crate::resume_transfer::{self, NEGOTIATION_TIMEOUT};
+use crate::resume_transfer::{self, NEGOTIATION_TIMEOUT, Source};
 use crate::session::{Session, Transport};
 use crate::tls;
 
 pub fn start_client(address: &str, filepaths: &[String]) -> std::io::Result<()> {
     let store = Store::open()?;
+    let mut sources = filepaths
+        .iter()
+        .map(|path| Source::read(Path::new(path)))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let manifest = file_batch::list(&mut sources)?;
+    let names: Vec<_> = manifest.files().map(|file| file.path).collect();
     in_session(
         address,
-        filepaths.len(),
-        Version::V5,
+        Selection::Files(&names),
         || Ok(()),
-        |stream, session| {
-            for (index, filepath) in filepaths.iter().enumerate() {
-                resume_transfer::send_new(
-                    stream,
-                    session,
-                    &store,
-                    Path::new(filepath),
-                    index + 1 == filepaths.len(),
-                )?;
+        |stream, session, version| {
+            if version == Version::V7 {
+                return file_batch::send(stream, session, &store, sources, &manifest);
+            }
+            for (index, source) in sources.into_iter().enumerate() {
+                let last = index + 1 == names.len();
+                resume_transfer::send_new(stream, session, &store, source, last)?;
             }
             Ok(())
         },
@@ -36,10 +41,9 @@ pub fn send_folder(address: &str, path: &str) -> std::io::Result<()> {
     let store = Store::open()?;
     in_session(
         address,
-        1,
-        Version::V6,
+        Selection::Folder,
         || Ok(()),
-        |stream, session| folder_transfer::send_new(stream, session, &store, Path::new(path)),
+        |stream, session, _| folder_transfer::send_new(stream, session, &store, Path::new(path)),
     )
 }
 
@@ -58,17 +62,17 @@ pub fn resume(address: &str, key: &str) -> std::io::Result<()> {
         resume_transfer::report_acknowledged_send(&entry, &metadata, address);
         return Ok(());
     }
-    let version = if metadata.folder.is_some() {
-        Version::V6
+    let names = [metadata.filename.as_str()];
+    let selection = if metadata.folder.is_some() {
+        Selection::Folder
     } else {
-        Version::V5
+        Selection::Files(&names)
     };
     in_session(
         address,
-        1,
-        version,
+        selection,
         || entry.remove(&metadata),
-        |stream, session| {
+        |stream, session, version| {
             if version == Version::V6 {
                 return folder_transfer::resume(stream, session, &entry, metadata.clone());
             }
@@ -77,13 +81,56 @@ pub fn resume(address: &str, key: &str) -> std::io::Result<()> {
     )
 }
 
+/// What one session transfers.
+#[derive(Clone, Copy)]
+enum Selection<'a> {
+    /// The names of single files.
+    Files(&'a [&'a str]),
+    Folder,
+}
+
+impl Selection<'_> {
+    /// Choose the session for what the receiver supports. An older one asks its user
+    /// about every file and knows fewer names. Nothing is sent if it refuses one.
+    fn version(self, protocol: Option<&[u8]>) -> std::io::Result<Version> {
+        let unsupported = |message: String| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                message,
+            ))
+        };
+        match self {
+            Self::Folder if protocol == Some(tls::FOLDER_ALPN) => Ok(Version::V6),
+            Self::Folder => unsupported(
+                "The other device cannot receive folders. Update ONYX Transfer there.".to_owned(),
+            ),
+            Self::Files(names) if protocol == Some(tls::FILES_ALPN) => Ok(if names.len() > 1 {
+                Version::V7
+            } else {
+                Version::V5
+            }),
+            Self::Files(names) => {
+                match names.iter().find(|name| validate_filename(name).is_err()) {
+                    Some(name) => unsupported(format!(
+                        "The other device cannot receive a file named “{name}”. Update ONYX Transfer there."
+                    )),
+                    None => Ok(Version::V5),
+                }
+            }
+        }
+    }
+}
+
 fn in_session(
     address: &str,
-    count: usize,
-    version: Version,
+    selection: Selection<'_>,
     cancel_cleanup: impl FnOnce() -> std::io::Result<()>,
-    send: impl FnOnce(&mut tls::ClientTls, &Session) -> std::io::Result<()>,
+    send: impl FnOnce(&mut tls::ClientTls, &Session, Version) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
+    let (count, protocol) = match selection {
+        Selection::Files(names) => (names.len(), tls::FILES_ALPN),
+        Selection::Folder => (1, tls::FOLDER_ALPN),
+    };
     let mut socket = Transport::new(
         match address.parse::<SocketAddr>() {
             Ok(address) => TcpStream::connect_timeout(&address, Duration::from_secs(5))?,
@@ -99,15 +146,10 @@ fn in_session(
     let session = Session::register(&mut socket)?;
     session.execute(Direction::Send, count, &peer, |session| {
         let result = (|| {
-            let mut stream = tls::connect(socket, version == Version::V6)?;
+            let mut stream = tls::connect(socket, protocol)?;
             eprintln!("Encrypted connection established: {}", address);
 
-            if version == Version::V6 && stream.conn.alpn_protocol() != Some(tls::FOLDER_ALPN) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::Unsupported,
-                    "The other device cannot receive folders. Update ONYX Transfer there.",
-                ));
-            }
+            let version = selection.version(stream.conn.alpn_protocol())?;
             send_session_header(&mut stream, count, version)?;
             expect_status(&mut stream, TransferStatus::Ready).map_err(|error| {
                 if error.kind() == std::io::ErrorKind::Other {
@@ -120,7 +162,7 @@ fn in_session(
                 }
             })?;
             stream.sock.replace_read_timeout(NEGOTIATION_TIMEOUT);
-            send(&mut stream, session)
+            send(&mut stream, session, version)
         })();
         if session.finish()
             && let Err(error) = cancel_cleanup()

@@ -7,8 +7,8 @@ use std::{
 use serde::Serialize;
 
 use crate::{
-    file_limits::{validate_filename, validate_filesize},
-    folder::scan,
+    file_limits::validate_filesize,
+    folder::{check_root, scan},
 };
 
 /// The names of skipped entries that the interface can list.
@@ -75,7 +75,7 @@ fn read_metadata(source: &Path, selected: &mut SelectedFile) -> Result<(), Strin
     }
     selected.bytes = Some(metadata.len());
     open_regular(&canonical).map_err(file_error)?;
-    validate_filename(name).map_err(|error| error.to_string())?;
+    check_root(name).map_err(|problem| format!("{problem}."))?;
     validate_filesize(metadata.len()).map_err(|error| error.to_string())
 }
 
@@ -165,6 +165,21 @@ mod tests {
         assert_eq!(selected.name, "Zażółć 東京.txt");
         assert_eq!(selected.bytes, Some(0));
         assert_eq!(selected.error, None);
+        for (name, error) in [
+            (".env", None),
+            ("report [final] (1) & co.pdf", None),
+            (
+                ".onyx-1.part",
+                Some("ONYX Transfer reserves names that start with “.onyx-”."),
+            ),
+        ] {
+            let path = directory.join(name);
+            fs::write(&path, b"").unwrap();
+            let selected = inspect(path.to_str().unwrap().into());
+            assert_eq!(selected.name, name);
+            assert_eq!(selected.error.as_deref(), error);
+            fs::remove_file(&path).unwrap();
+        }
 
         #[cfg(windows)]
         let sparse = std::process::Command::new("fsutil")

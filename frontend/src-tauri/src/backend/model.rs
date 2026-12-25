@@ -180,6 +180,8 @@ pub struct Transfer {
     /// Only folders have these counts.
     pub file_count: Option<u32>,
     pub files_done: Option<u32>,
+    /// The directory of a completely received file or folder.
+    pub location: Option<String>,
 }
 
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
@@ -207,6 +209,8 @@ pub struct TransferSession {
     pub file_count: u16,
     pub peer: String,
     pub cancel_requested: bool,
+    #[serde(default)]
+    pub awaiting_receiver: bool,
 }
 
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
@@ -250,6 +254,23 @@ pub struct IncomingRequest {
     pub resuming: bool,
     pub file_count: Option<u32>,
     pub saved_name: Option<String>,
+    /// Lists several files that need only one decision.
+    pub files: Option<Vec<OfferedFile>>,
+    /// Existing files, which the transfer will not replace.
+    #[serde(default)]
+    pub taken_names: Vec<String>,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub struct OfferedFile {
+    pub name: String,
+    pub bytes: u64,
+}
+
+#[derive(Deserialize)]
+pub struct ReceivedLocation {
+    pub filename: String,
+    pub location: String,
 }
 
 #[derive(Clone, Deserialize, PartialEq, Serialize)]

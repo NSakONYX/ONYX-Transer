@@ -16,7 +16,7 @@ Development builds can use an absolute `ONYX_BACKEND_EXECUTABLE` for testing the
 
 ## Folder transfers
 
-A folder uses an `ONB6` session, which the engine negotiates through the TLS application protocol `onyx-folders/1`. Sessions with files keep using `ONB5` and `onyx-receipts/1`, so they work with older versions. A sender that finds no folder support on the other device stops before it sends anything.
+A folder uses an `ONB6` session, which the engine negotiates through the TLS application protocol `onyx-folders/1`. A sender that finds no folder support on the other device stops before it sends anything.
 
 The sender scans the folder and builds a manifest with the path, size and modification time of every entry. The receiver compares it with the digest from the offer, applies the same name and path rules as the sender, checks the free disk space and then asks the user once. File contents follow as one stream without an archive. Every file ends with its SHA-256 digest. The sender compares each source file with the manifest before and after reading it.
 
@@ -27,6 +27,20 @@ The resume store treats a folder as one transfer with the usual limits, locks, r
 Deleting the data of a large folder can take longer than the API waits. `resume-discard` therefore only marks it, and the backend runs the engine's `resume-clean` command in the background after a discard, at startup and every 15 minutes.
 
 `POST /api/transfers/send` accepts `files` and `folders`. It starts one job for the files and one for every folder, or none if they exceed the session limit. Transfers, requests, partial transfers and history records of a folder carry `file_count`, and those with progress `files_done`. Both are `null` for a file.
+
+## File sets and names
+
+A sender of files offers the application protocols `onyx-receipts/1` and `onyx-files/1`. A receiver that knows `onyx-files/1` selects it. Older receivers select `onyx-receipts/1` and get an unchanged `ONB5` session with a request for every file.
+
+With `onyx-files/1`, two or more files use an `ONB7` session. The sender first transmits a list in the format of a folder manifest that contains only files. The receiver checks the names and the number of files, asks the user once and makes sure that every name is free. Each file then follows exactly as in an `ONB5` session, with its own checksum, resume entry, receipt and history record, but without another question. The receiver refuses a file whose name or size differs from the accepted list. Single files and resumed transfers use `ONB5`. The formats of `ONB4`, `ONB5` and `ONB6` have not changed.
+
+File names follow the rules for the name of a folder on connections with `onyx-files/1`. Both sides apply the stricter rules of older versions on all other connections. The sender checks this before it sends the session header.
+
+## Receive location
+
+`POST /api/requests/{id}/location` with a `receive_directory` changes where one pending transfer is saved. The backend prepares the directory like the one in the settings and refuses directories inside the profile. The engine then repeats the request with the new directory, the existing files in `taken_names` and, for a folder, the name it will get. It checks the free names and the space again after the approval.
+
+A completed incoming transfer has the directory in `location`, which is `null` for other records. `GET /api/transfers/{id}/location` returns it with the saved name. The desktop command `open_location` takes only the transfer ID, reads the path from this endpoint and lets the file manager select the item. It never opens the item.
 
 ## File receiver
 

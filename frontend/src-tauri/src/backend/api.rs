@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use super::model::{
-    CancelReceipt, History, HistoryQuery, Peer, PublicIdentity, SendReceipt, SendRequest, Settings,
-    SettingsResult, Snapshot,
+    CancelReceipt, History, HistoryQuery, Peer, PublicIdentity, ReceivedLocation, SendReceipt,
+    SendRequest, Settings, SettingsResult, Snapshot,
 };
 
 pub const MAX_RESPONSE: usize = 4 * 1024 * 1024;
@@ -306,6 +306,29 @@ impl BackendApi {
             "submitted",
         )
         .await
+    }
+
+    pub async fn change_location(&self, id: &str, directory: &str) -> Result<(), ApiError> {
+        if !valid_scoped_id(id) {
+            return Err(ApiError::new(
+                "invalid_request",
+                "Invalid incoming request ID.",
+            ));
+        }
+        self.post(
+            &format!("/api/requests/{id}/location"),
+            Some(json!({ "receive_directory": directory })),
+            "submitted",
+        )
+        .await
+    }
+
+    pub async fn received_location(&self, id: &str) -> Result<ReceivedLocation, ApiError> {
+        if !valid_scoped_id(id) {
+            return Err(ApiError::new("invalid_request", "Invalid transfer ID."));
+        }
+        self.request(Method::GET, &format!("/api/transfers/{id}/location"), None)
+            .await
     }
 
     pub async fn cancel_session(&self, id: &str) -> Result<CancelReceipt, ApiError> {

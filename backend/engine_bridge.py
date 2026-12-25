@@ -86,6 +86,17 @@ class EngineBridge:
         )
 
     @staticmethod
+    async def relocate(process, request_id, receive_directory):
+        await EngineBridge.send_command(
+            process,
+            {
+                "command": "relocate",
+                "request_id": request_id,
+                "receive_directory": receive_directory,
+            },
+        )
+
+    @staticmethod
     async def send_stop(process, request_id, drain=False):
         await EngineBridge.send_command(
             process, {"command": "stop", "request_id": request_id, "drain": drain}

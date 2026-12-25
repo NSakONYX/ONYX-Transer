@@ -3,7 +3,7 @@ import test from "node:test";
 
 import { connectionNotice } from "./src/services/connection.ts";
 import { formatBytes, formatEta, formatFiles, formatFilesDone, formatProgress, formatSpeed, progressValue } from "./src/services/format.ts";
-import { authenticatedPeers, findDestination, groupDiscovered, mergeFiles, removeFile, sendBlocker, skipsMore, transferStatus } from "./src/services/transfers.ts";
+import { authenticatedPeers, findDestination, groupDiscovered, mergeFiles, removeFile, sendBlocker, skipsMore, takenNote, transferStatus } from "./src/services/transfers.ts";
 
 const file = (id, path, bytes = 0) => ({ id, path, name: "Zażółć.txt", bytes, error: null, folder: null });
 const folder = (id, skipped = 0) => ({ ...file(id, id, 10), folder: { files: 3, skipped, skipped_paths: [] } });
@@ -38,6 +38,23 @@ test("only paired identities with a local address are selectable", () => {
   assert.match(sendBlocker("connected", [{ ...file("first", "/first"), error: "Missing" }], device), /file errors/);
 });
 
+test("files with the same name need separate sessions", () => {
+  const device = { peer_id: "paired", name: "UDP label", address: "192.168.1.1:7878", receiver_available: true };
+  const named = (id, name) => ({ ...file(id, id), name });
+  const same = [named("/a/notes.txt", "notes.txt"), named("/b/notes.txt", "notes.txt")];
+  assert.match(sendBlocker("connected", same, device), /named “notes.txt”/);
+  assert.equal(sendBlocker("connected", [same[0], named("/b/Notes.txt", "Notes.txt")], device), null);
+  // A folder arrives in its own session and gets a free name.
+  assert.equal(sendBlocker("connected", [same[0], { ...folder("b"), name: "notes.txt" }], device), null);
+});
+
+test("existing files are named until another folder is chosen", () => {
+  assert.equal(takenNote({ resuming: false, taken_names: [] }), null);
+  assert.match(takenNote({ resuming: false, taken_names: ["a"] }), /^“a” already exists in this folder/);
+  assert.match(takenNote({ resuming: false, taken_names: ["a", "b", "c"] }), /^“a” and 2 more already exist in/);
+  assert.equal(takenNote({ resuming: true, taken_names: ["a"] }), null);
+});
+
 test("folders are sent beside files, each in its own session", () => {
   const device = { peer_id: "paired", name: "UDP label", address: "192.168.1.1:7878", receiver_available: true };
   const mixed = mergeFiles([file("first", "/first")], [folder("a"), folder("b")]);
@@ -46,7 +63,8 @@ test("folders are sent beside files, each in its own session", () => {
   assert.equal(sendBlocker("connected", mixed.slice(1), device, 2), null);
   assert.match(sendBlocker("connected", mixed, device, 2), /the limit is 2/);
   // The number of files in a folder does not count towards a session of files.
-  assert.equal(sendBlocker("connected", [...Array(256).fill(file("first", "/first")), folder("a")], device, 2), null);
+  const loose = Array.from({ length: 256 }, (_, index) => ({ ...file(`${index}`, `/${index}`), name: `${index}` }));
+  assert.equal(sendBlocker("connected", [...loose, folder("a")], device, 2), null);
 
   assert.equal(skipsMore([folder("a", 1)], [folder("a", 1)]), false);
   assert.equal(skipsMore([folder("a", 1)], [folder("a", 2)]), true);

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { ChevronLeft, ChevronRight, History as HistoryIcon } from "lucide-react";
 import { EmptyState } from "../components/ui/EmptyState";
+import { OpenLocation } from "../components/ui/OpenLocation";
 import { useBackend } from "../context/BackendProvider";
 import { backendApi, describeError } from "../services/backend";
 import { formatBytes, formatDate, formatFiles, formatFilesDone } from "../services/format";
@@ -53,11 +54,15 @@ function HistoryDetails({ item, close }: { item: HistoryItem; close: () => void 
           <dt>Started</dt><dd>{formatDate(item.started_at, true)}</dd>
           {item.finished_at && <><dt>Finished</dt><dd>{formatDate(item.finished_at, true)}</dd></>}
           {elapsed && <><dt>Duration</dt><dd>{elapsed}</dd></>}
+          {item.location && <><dt>Saved to</dt><dd>{item.location}</dd></>}
           {item.error && <><dt>Error</dt><dd>{item.error}</dd></>}
           {item.file_count !== null && item.status === "completed" && <><dt>SHA-256</dt><dd>Verified for every file</dd></>}
           {item.sha256 && <><dt>SHA-256</dt><dd><code>{item.sha256}</code></dd></>}
         </dl>
-        <div className="button-group"><button className="button" type="submit">Close</button></div>
+        <div className="button-group">
+          <OpenLocation transfer={item} />
+          <button className="button" type="submit">Close</button>
+        </div>
       </form>
     </dialog>
   );
@@ -185,8 +190,11 @@ export function HistoryPage({ active }: { active: boolean }) {
             {page?.items.length ? page.items.map((row) => (
               <tr key={row.id}>
                 <td>
-                  <button className="text-button history-file" type="button" onClick={() => select(row)}
-                    title={row.filename} aria-label={"Show details for " + row.filename}>{row.filename}</button>
+                  <div className="history-item">
+                    <button className="text-button history-file" type="button" onClick={() => select(row)}
+                      title={row.filename} aria-label={"Show details for " + row.filename}>{row.filename}</button>
+                    <OpenLocation transfer={row} icon />
+                  </div>
                 </td>
                 <td>{row.peer_name ?? row.peer}</td>
                 <td>{directionLabel(row)}</td>

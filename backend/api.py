@@ -11,11 +11,12 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from .config import API_TOKEN, lan_ipv4, validate_data_directory
+from .config import API_TOKEN, DATA_DIRECTORY, lan_ipv4, validate_data_directory
 from .models import (
     ApprovalDecision,
     PairingStart,
     PairRequest,
+    RequestLocation,
     SendRequest,
     SettingsUpdate,
 )
@@ -204,6 +205,21 @@ async def send_files(data: SendRequest, request: Request):
 
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
+
+
+@router.get("/transfers/{transfer_id}/location")
+async def get_transfer_location(transfer_id: str, request: Request):
+    try:
+        received = await request.app.state.manager.get_received(transfer_id)
+    except (sqlite3.Error, OSError) as error:
+        raise HTTPException(
+            status_code=503, detail="History database unavailable"
+        ) from error
+    if received is None:
+        raise HTTPException(
+            status_code=404, detail="The location of this transfer was not recorded."
+        )
+    return received
 
 
 @router.post("/sessions/{session_id}/cancel", status_code=202)
@@ -400,6 +416,35 @@ async def get_incoming_requests(request: Request):
     manager = request.app.state.manager
 
     return list(manager.pending_requests.values())
+
+
+def prepare_request_directory(value):
+    directory = Path(prepare_receive_directory(value))
+    # Received files must not mix with the keys and the trusted peers.
+    if directory.is_relative_to(DATA_DIRECTORY):
+        raise ValueError("Choose a folder outside the ONYX Transfer profile.")
+    return str(directory)
+
+
+@router.post("/requests/{request_id}/location")
+async def relocate_request(request_id: str, data: RequestLocation, request: Request):
+    try:
+        directory = await asyncio.to_thread(
+            prepare_request_directory, data.receive_directory
+        )
+    except (ValueError, OSError) as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    try:
+        await request.app.state.manager.relocate_request(request_id, directory)
+    except ValueError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except RuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except OSError as error:
+        raise HTTPException(
+            status_code=503, detail="Unable to communicate with engine"
+        ) from error
+    return {"status": "submitted"}
 
 
 @router.post("/requests/{request_id}/decision")

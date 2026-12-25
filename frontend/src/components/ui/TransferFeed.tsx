@@ -1,5 +1,6 @@
 import { ArrowDownLeft, ArrowLeftRight, ArrowUpRight } from "lucide-react";
 import { EmptyState } from "./EmptyState";
+import { OpenLocation } from "./OpenLocation";
 import { SessionCancel } from "./SessionCancel";
 import { formatBytes, formatEta, formatFilesDone, formatProgress, formatSpeed, progressValue } from "../../services/format";
 import { transferStatus } from "../../services/transfers";
@@ -60,7 +61,8 @@ export function TransferFeed({ view, peers }: { view: BackendView; peers: Peer[]
                 <span>{session.peer}</span>
               </div>
               <span className="field-note">
-                {session.direction === "receive" ? "Waiting for data" : "Preparing transfer"}
+                {session.awaiting_receiver ? "Waiting for receiver"
+                  : session.direction === "receive" ? "Waiting for data" : "Preparing transfer"}
               </span>
               <SessionCancel session={session} online={online} />
             </li>
@@ -94,6 +96,7 @@ export function TransferFeed({ view, peers }: { view: BackendView; peers: Peer[]
                 {moving && <span className="field-note">{formatSpeed(transfer.speed_bps)} · ETA {formatEta(transfer.eta_seconds, transfer.speed_bps)}</span>}
                 {transfer.error && <p className="error-text">{transfer.error}</p>}
                 {session && <SessionCancel session={session} online={online} />}
+                <OpenLocation transfer={transfer} />
               </li>
             );
           })}

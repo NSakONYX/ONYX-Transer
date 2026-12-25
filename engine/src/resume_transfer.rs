@@ -1,15 +1,16 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
-use crate::approval::{self, Offer};
+use crate::approval::{self, Contents, Offer};
 use crate::diagnostics::{self, Recording, Stage, timed};
-use crate::events::{Direction, Event, TransferInfo, emit};
+use crate::events::{Direction, Event, TransferInfo, emit, plain_path};
 use crate::file_limits::{validate_filename, validate_filesize};
+use crate::folder::{self, check_root};
 use crate::protocol::{
     FileHeader, ResumeHeader, TransferStatus, expect_status, receive_header, receive_offset,
     receive_resume_header, resume_confirmed, send_header, send_offset, send_resume_header,
@@ -17,7 +18,7 @@ use crate::protocol::{
 };
 use crate::resume_store::{Entry, Metadata, Store, hex, sync_directory, wire_id};
 use crate::session::Session;
-use crate::tls::{ClientTls, RECEIPT_ALPN, ServerTls};
+use crate::tls::{ClientTls, FILES_ALPN, ServerTls, has_receipts};
 use crate::transfer::{BUFFER_SIZE, copy_range, emit_failure, hash_to_hex, is_interruption};
 
 pub const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(600);
@@ -27,31 +28,50 @@ pub const CHECKPOINT_INTERVAL: u64 = 8 * 1024 * 1024;
 const CHECKPOINT_LIMIT: u64 = 64 * 1024 * 1024;
 const FAST_CHECKPOINT: Duration = Duration::from_secs(1);
 
+/// A file that the user has selected for sending.
+pub struct Source {
+    pub filename: String,
+    pub path: PathBuf,
+    pub size: u64,
+}
+
+impl Source {
+    pub fn read(path: &Path) -> io::Result<Self> {
+        let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
+        let filename = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| invalid("Invalid source filename".to_owned()))?;
+        check_root(filename)
+            .map_err(|reason| invalid(format!("“{filename}” cannot be sent. {reason}.")))?;
+        let path = path.canonicalize()?;
+        let size = fs::metadata(&path)?.len();
+        validate_filesize(size)?;
+        Ok(Self {
+            filename: filename.to_owned(),
+            path,
+            size,
+        })
+    }
+}
+
 pub fn send_new(
     stream: &mut ClientTls,
     session: &Session,
     store: &Store,
-    path: &Path,
+    source: Source,
     last: bool,
 ) -> io::Result<()> {
     session.check()?;
-    let filename = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid source filename"))?;
-    validate_filename(filename)?;
     let peer = std::env::var("ONYX_EXPECTED_PEER").map_err(io::Error::other)?;
-    let path = path.canonicalize()?;
-    let size = fs::metadata(&path)?.len();
-    validate_filesize(size)?;
     let (key, entry) = new_entry(store)?;
     let metadata = Metadata::new(
         key,
-        filename.to_owned(),
+        source.filename,
         peer,
-        size,
+        source.size,
         [0; 32],
-        path,
+        source.path,
         Some(stream.sock.peer_addr()?.to_string()),
     );
     send_file(stream, session, &entry, metadata, false, last)
@@ -89,7 +109,7 @@ pub fn send_file(
     let _recording = Recording::start(&info);
     let mut retained = resume;
     let mut unavailable = false;
-    let recover = resume && stream.conn.alpn_protocol() == Some(RECEIPT_ALPN);
+    let recover = resume && has_receipts(stream.conn.alpn_protocol());
     let result = (|| {
         // A sender waiting for the final ACK can query with the saved digest.
         let source = if recover && metadata.awaiting_receipt {
@@ -211,7 +231,7 @@ pub fn sender_completed(entry: &Entry<'_>, metadata: &Metadata, info: &TransferI
     if let Err(error) = stored {
         eprintln!("Failed to update completed sender metadata: {error}");
     }
-    completed(info, &metadata.sha256);
+    completed(info, metadata);
 }
 
 fn open_source(
@@ -238,6 +258,8 @@ fn open_source(
     Ok((file, actual))
 }
 
+/// Receive a file. The user is asked first, unless it is one of several files that
+/// they have already accepted together.
 pub fn receive_file(
     stream: &mut ServerTls,
     directory: &Path,
@@ -245,11 +267,26 @@ pub fn receive_file(
     store: &Store,
     session: &Session,
     last: bool,
+    accepted: Option<&folder::File<'_>>,
 ) -> io::Result<()> {
     let header = receive_header(stream)?;
-    validate_filename(&header.filename)?;
+    if stream.conn.alpn_protocol() == Some(FILES_ALPN) {
+        check_root(&header.filename)
+            .map_err(|reason| io::Error::new(io::ErrorKind::InvalidData, reason))?;
+    } else {
+        validate_filename(&header.filename)?;
+    }
     validate_filesize(header.filesize)?;
     let resume = receive_resume_header(stream)?;
+    if accepted.is_some_and(|file| {
+        resume.resume || (file.path, file.size) != (header.filename.as_str(), header.filesize)
+    }) {
+        let _ = send_status(stream, TransferStatus::Rejected);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "A file differs from the accepted list",
+        ));
+    }
     let key = format!("r-{peer_id}-{}", hex(&resume.id));
     let entry = store.wait_for_entry(&key).inspect_err(|_| {
         let _ = send_status(stream, TransferStatus::Rejected);
@@ -260,7 +297,7 @@ pub fn receive_file(
             && metadata.sha256 == resume.sha256
             && metadata.peer_id == peer_id
     };
-    let use_receipt = resume.resume && stream.conn.alpn_protocol() == Some(RECEIPT_ALPN);
+    let use_receipt = resume.resume && has_receipts(stream.conn.alpn_protocol());
     let peer = stream.sock.peer_addr()?.to_string();
     // Drop the entry before replying with a terminal status so an immediate retry can lock it.
     match entry.receipt() {
@@ -270,7 +307,7 @@ pub fn receive_file(
             session.commit(last, || Ok(()))?;
             let info = transfer_info(session.id, &metadata, Direction::Receive, &peer);
             drop(entry);
-            completed(&info, &metadata.sha256);
+            completed(&info, &metadata);
             return send_status(stream, TransferStatus::Complete);
         }
         Ok(_) if resume.resume && !use_receipt => {
@@ -326,7 +363,7 @@ pub fn receive_file(
             Ok(true) => {
                 let info = transfer_info(session.id, metadata, Direction::Receive, &peer);
                 drop(entry);
-                completed(&info, &metadata.sha256);
+                completed(&info, metadata);
                 return send_status(
                     stream,
                     if use_receipt {
@@ -358,21 +395,25 @@ pub fn receive_file(
     let mut approved = false;
     let mut publishing = false;
     let mut failure_status = TransferStatus::Rejected;
-    let result = (|| -> io::Result<[u8; 32]> {
-        approval::request(
-            session,
-            stream,
-            &Offer {
-                peer_id,
-                filename: &header.filename,
-                total_bytes: header.filesize,
-                receive_directory: saved
-                    .as_ref()
-                    .map_or(directory, |metadata| metadata.location.as_path()),
-                resuming: saved.is_some(),
-                folder: None,
-            },
-        )?;
+    let result = (|| -> io::Result<()> {
+        let directory = if accepted.is_some() {
+            directory.to_owned()
+        } else {
+            approval::request(
+                session,
+                stream,
+                &Offer {
+                    peer_id,
+                    filename: &header.filename,
+                    total_bytes: header.filesize,
+                    receive_directory: saved
+                        .as_ref()
+                        .map_or(directory, |metadata| metadata.location.as_path()),
+                    resuming: saved.is_some(),
+                    contents: Contents::File,
+                },
+            )?
+        };
         approved = true;
         session.check()?;
 
@@ -385,7 +426,7 @@ pub fn receive_file(
                 metadata,
             )
         } else {
-            fs::create_dir_all(directory)?;
+            fs::create_dir_all(&directory)?;
             let location = directory.canonicalize()?;
             ensure_destination_available(&location.join(&header.filename))?;
             let metadata = Metadata::new(
@@ -512,13 +553,15 @@ pub fn receive_file(
         })?;
         drop(file);
         cleanup_published_part(&entry, metadata);
-        Ok(calculated)
+        Ok(())
     })();
 
     match result {
-        Ok(hash) => {
+        Ok(()) => {
             drop(entry);
-            completed(&info, &hash);
+            if let Some(metadata) = &saved {
+                completed(&info, metadata);
+            }
             send_status(stream, TransferStatus::Complete)
         }
         Err(error) => {
@@ -785,7 +828,7 @@ unsafe fn windows_file_info<T>(
     Ok(unsafe { info.assume_init() })
 }
 
-fn ensure_destination_available(path: &Path) -> io::Result<()> {
+pub fn ensure_destination_available(path: &Path) -> io::Result<()> {
     match path.symlink_metadata() {
         Ok(_) => Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -858,11 +901,20 @@ pub fn transfer_info(
     info
 }
 
-pub fn completed(info: &TransferInfo, hash: &[u8; 32]) {
-    let sha256 = info.file_count.is_none().then(|| hash_to_hex(hash));
+pub fn completed(info: &TransferInfo, metadata: &Metadata) {
+    let sha256 = info
+        .file_count
+        .is_none()
+        .then(|| hash_to_hex(&metadata.sha256));
+    // The location of a sent file is its source.
+    let location = match metadata.address {
+        Some(_) => None,
+        None => plain_path(&metadata.location),
+    };
     emit(Event::TransferCompleted {
         transfer: info,
         sha256: sha256.as_deref(),
+        location: location.as_deref(),
     });
 }
 

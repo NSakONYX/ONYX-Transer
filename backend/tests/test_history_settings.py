@@ -43,6 +43,7 @@ def row(number, **changes):
         "resume_key": None,
         "file_count": None,
         "files_done": None,
+        "location": None,
     } | changes
 
 

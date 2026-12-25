@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::file_limits::{validate_filename, validate_filesize};
+use crate::file_limits::validate_filesize;
 use crate::folder::check_root;
 use crate::resume_transfer::FileId;
 
@@ -136,12 +136,8 @@ impl Metadata {
                 "Invalid partial transfer metadata",
             ));
         }
-        if self.folder.is_some() {
-            check_root(&self.filename)
-                .map_err(|reason| io::Error::new(io::ErrorKind::InvalidData, reason))?;
-        } else {
-            validate_filename(&self.filename)?;
-        }
+        check_root(&self.filename)
+            .map_err(|reason| io::Error::new(io::ErrorKind::InvalidData, reason))?;
         validate_filesize(self.total_bytes)
     }
 }

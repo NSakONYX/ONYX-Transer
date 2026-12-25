@@ -17,6 +17,8 @@ fn main() {
         "restart_receiver",
         "discover_devices",
         "decide_request",
+        "change_request_location",
+        "open_location",
         "inspect_files",
         "send_files",
         "cancel_session",

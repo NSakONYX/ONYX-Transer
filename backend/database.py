@@ -30,6 +30,7 @@ TRANSFER_COLUMNS = (
     "resume_key",
     "file_count",
     "files_done",
+    "location",
 )
 
 # Columns that older profiles do not have.
@@ -38,6 +39,7 @@ ADDED_COLUMNS = {
     "resume_key": "TEXT",
     "file_count": "INTEGER",
     "files_done": "INTEGER",
+    "location": "TEXT",
 }
 
 # Boolean settings that are on by default, also in profiles from older versions.
@@ -98,7 +100,8 @@ class Database:
                     finished_at TEXT,
                     resume_key TEXT,
                     file_count INTEGER,
-                    files_done INTEGER
+                    files_done INTEGER,
+                    location TEXT
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_transfers_started_at_id
@@ -226,6 +229,16 @@ class Database:
                 WHERE direction = 'send' AND status = 'completed'
                     AND resume_key IN ({placeholders})
             """, keys)}
+
+    def get_received(self, transfer_id):
+        """Return where a received file or folder was saved, if that is known."""
+        with closing(self.connect()) as connection:
+            row = connection.execute("""
+                SELECT filename, location FROM transfers
+                WHERE id = ? AND direction = 'receive' AND status = 'completed'
+                    AND location IS NOT NULL
+            """, (transfer_id,)).fetchone()
+            return dict(row) if row else None
 
     def get_history(
         self,

@@ -2,14 +2,17 @@
 
 mod backend;
 mod commands;
+// Only the size limit is needed here. The engine also knows the names of older versions.
+#[allow(dead_code)]
 #[path = "../../../engine/src/file_limits.rs"]
 mod file_limits;
 mod files;
-// Only the scanner is needed here. The engine also encodes and decodes manifests.
+// Only the scanner and the name rules are needed here. The engine also encodes and decodes manifests.
 #[allow(dead_code)]
 #[path = "../../../engine/src/folder.rs"]
 mod folder;
 mod identity;
+mod location;
 mod notifications;
 
 use std::sync::Arc;
@@ -53,6 +56,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::restart_receiver,
             commands::discover_devices,
             commands::decide_request,
+            commands::change_request_location,
+            location::open_location,
             commands::inspect_files,
             commands::send_files,
             commands::cancel_session,

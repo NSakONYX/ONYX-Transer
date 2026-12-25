@@ -35,6 +35,13 @@ const TLS_NAME: &str = "onyx.invalid";
 pub const RECEIPT_ALPN: &[u8] = b"onyx-receipts/1";
 // ONB6 folder sessions. Older receivers select the protocol above instead.
 pub const FOLDER_ALPN: &[u8] = b"onyx-folders/1";
+// ONB7 sessions with several files, receipts, and all portable names in ONB5.
+pub const FILES_ALPN: &[u8] = b"onyx-files/1";
+
+/// Whether the peer can answer a resume offer with Complete.
+pub fn has_receipts(protocol: Option<&[u8]>) -> bool {
+    matches!(protocol, Some(RECEIPT_ALPN | FILES_ALPN))
+}
 
 pub fn tls_provider() -> Arc<CryptoProvider> {
     // The engine enables only the ring provider in Cargo.toml.
@@ -227,7 +234,9 @@ impl ServerSecurity {
                 load_private_key()?,
             )
             .map_err(tls_error)?;
-        config.alpn_protocols = vec![FOLDER_ALPN.to_vec(), RECEIPT_ALPN.to_vec()];
+        // The first one that the sender offers as well is selected.
+        config.alpn_protocols =
+            vec![FOLDER_ALPN.to_vec(), FILES_ALPN.to_vec(), RECEIPT_ALPN.to_vec()];
 
         Ok(Self {
             config: Arc::new(config),
@@ -268,8 +277,9 @@ impl ServerSecurity {
     }
 }
 
-/// Only a folder session offers its protocol, so files negotiate as before.
-pub fn connect(socket: Transport, folder: bool) -> io::Result<ClientTls> {
+/// Offer the protocol that a session needs. An older receiver selects the one for
+/// receipts instead.
+pub fn connect(socket: Transport, protocol: &[u8]) -> io::Result<ClientTls> {
     let mut config = ClientConfig::builder_with_provider(tls_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(tls_error)?
@@ -279,10 +289,7 @@ pub fn connect(socket: Transport, folder: bool) -> io::Result<ClientTls> {
             load_private_key()?,
         )
         .map_err(tls_error)?;
-    config.alpn_protocols = vec![RECEIPT_ALPN.to_vec()];
-    if folder {
-        config.alpn_protocols.push(FOLDER_ALPN.to_vec());
-    }
+    config.alpn_protocols = vec![RECEIPT_ALPN.to_vec(), protocol.to_vec()];
 
     let server_name = ServerName::try_from(TLS_NAME)
         .map_err(tls_error)?

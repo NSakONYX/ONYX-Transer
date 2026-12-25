@@ -89,6 +89,15 @@ pub async fn decide_request(
 }
 
 #[tauri::command]
+pub async fn change_request_location(
+    backend: State<'_, Arc<Backend>>,
+    id: String,
+    directory: String,
+) -> Result<(), ApiError> {
+    backend.api()?.change_location(&id, &directory).await
+}
+
+#[tauri::command]
 pub async fn inspect_files(
     paths: Vec<String>,
 ) -> Result<Vec<crate::files::SelectedFile>, ApiError> {

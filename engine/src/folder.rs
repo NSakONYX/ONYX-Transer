@@ -1,4 +1,5 @@
-//! The contents of a folder that is sent in one ONB6 session.
+//! The contents of a folder that is sent in one ONB6 session. An ONB7 session
+//! lists its files in the same format.
 //!
 //! A manifest lists every directory and file below the root folder. Paths are
 //! relative to the root and use `/` on all systems. The sender builds a manifest
@@ -97,7 +98,7 @@ impl Manifest {
                     // Both values are limited, so this cannot overflow.
                     total_bytes += size;
                     if total_bytes > MAX_TOTAL_SIZE {
-                        return Err(invalid("The folder exceeds the 1 TiB size limit"));
+                        return Err(invalid("The files exceed the 1 TiB size limit together"));
                     }
                     encoded_size += 16;
                 }
@@ -258,14 +259,15 @@ pub fn check_path(path: &str) -> Result<(), &'static str> {
     path.split('/').try_for_each(check_name)
 }
 
-/// Check the name of the folder itself.
+/// Check a name that appears in the receive directory: that of a folder itself or
+/// of a single file.
 pub fn check_root(name: &str) -> Result<(), &'static str> {
     check_name(name)?;
     if name
         .get(..PRIVATE_PREFIX.len())
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PRIVATE_PREFIX))
     {
-        return Err("ONYX Transfer reserves folder names that start with .onyx-");
+        return Err("ONYX Transfer reserves names that start with “.onyx-”");
     }
     Ok(())
 }

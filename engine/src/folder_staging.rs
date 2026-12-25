@@ -65,7 +65,7 @@ impl Failure {
 
     /// Creating an entry of a new folder fails this way only if the disk treats
     /// its name like that of an earlier one.
-    fn creating(path: &str, error: io::Error) -> Self {
+    pub fn creating(path: &str, error: io::Error) -> Self {
         if error.kind() == io::ErrorKind::AlreadyExists {
             return Self::new(
                 TransferStatus::NameCollision,
@@ -647,7 +647,8 @@ fn require_directory(path: &Path) -> Result<(), Failure> {
     }
 }
 
-fn ignores_case(directory: &Path) -> io::Result<bool> {
+/// Find out how the disk treats names. The directory must be a private one.
+pub fn ignores_case(directory: &Path) -> io::Result<bool> {
     let probe = directory.join("case");
     fs::create_dir(&probe)?;
     let result = directory.join("CASE").try_exists();

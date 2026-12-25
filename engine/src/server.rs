@@ -13,6 +13,7 @@ use crate::approval::StopRequest;
 use crate::configuration;
 use crate::discovery::{DISCOVERY_PORT, start_discovery_responder};
 use crate::events::{Direction, Event, emit};
+use crate::file_batch;
 use crate::folder_transfer;
 
 use crate::protocol::{
@@ -25,7 +26,7 @@ use crate::protocol::{
 use crate::session::{Session, Transport};
 use crate::resume_store::Store;
 use crate::resume_transfer::{self, NEGOTIATION_TIMEOUT};
-use crate::tls::{FOLDER_ALPN, ReceiverSecurity};
+use crate::tls::{FILES_ALPN, FOLDER_ALPN, ReceiverSecurity};
 use crate::transfer::receive_file;
 
 pub const TCP_PORT: u16 = 7878;
@@ -180,12 +181,16 @@ fn handle_client(
 
     eprintln!("Authenticated peer: {}", peer_id);
 
-    let negotiated = stream.conn.alpn_protocol() == Some(FOLDER_ALPN);
     let (version, file_count) = match receive_session_header(&mut stream).and_then(|session| {
-        if session.0 == Version::V6 && !negotiated {
+        let required = match session.0 {
+            Version::V4 | Version::V5 => return Ok(session),
+            Version::V6 => FOLDER_ALPN,
+            Version::V7 => FILES_ALPN,
+        };
+        if stream.conn.alpn_protocol() != Some(required) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "Peer did not negotiate folder transfers",
+                "Peer did not negotiate this kind of session",
             ));
         }
         Ok(session)
@@ -223,13 +228,20 @@ fn handle_client(
             );
         }
 
+        if version == Version::V7 {
+            stream.sock.replace_read_timeout(NEGOTIATION_TIMEOUT);
+            return file_batch::receive(
+                &mut stream, &receive_directory, &peer_id, &Store::open()?, session, file_count,
+            );
+        }
+
         if version == Version::V5 {
             let store = Store::open()?;
             stream.sock.replace_read_timeout(NEGOTIATION_TIMEOUT);
             for index in 0..file_count {
                 resume_transfer::receive_file(
                     &mut stream, &receive_directory, &peer_id, &store, session,
-                    index + 1 == file_count,
+                    index + 1 == file_count, None,
                 )?;
             }
             return Ok(());

@@ -1,14 +1,16 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { PropsWithChildren } from "react";
+import { open } from "@tauri-apps/plugin-dialog";
 import { X } from "lucide-react";
 import { useBackend } from "../../context/BackendProvider";
 import { requestElementId } from "../../hooks/useNotificationFocus";
 import { backendApi, describeError } from "../../services/backend";
 import { formatBytes, formatFiles } from "../../services/format";
+import { takenNote } from "../../services/transfers";
 import type { IncomingRequest, RequestResult } from "../../types/backend";
 import { SessionCancel } from "./SessionCancel";
 
-type Decision = { state: "sending" | "submitted" | "closed" | "failed"; error?: string };
+type Decision = { state: "choosing" | "sending" | "submitted" | "closed" | "failed"; error?: string };
 const emptyRequests: IncomingRequest[] = [];
 const outcomes: Record<RequestResult["decision"], string> = {
   rejected: "declined",
@@ -82,6 +84,27 @@ export function IncomingTransfers() {
     }
   }
 
+  // The chosen folder applies to this transfer only.
+  async function changeFolder({ id, receive_directory }: IncomingRequest) {
+    if (locked.current.has(id) || view.status !== "connected") return;
+    locked.current.add(id);
+    setDecisions((current) => ({ ...current, [id]: { state: "choosing" } }));
+    let failure: Decision | undefined;
+    try {
+      const directory = await open({
+        directory: true,
+        multiple: false,
+        defaultPath: receive_directory ?? undefined,
+        title: "Choose a folder for this transfer",
+      });
+      if (directory !== null) await backendApi.changeLocation(id, directory);
+    } catch (error) {
+      failure = { state: "failed", error: describeError(error) };
+    }
+    locked.current.delete(id);
+    setDecisions(({ [id]: _, ...current }) => failure ? { ...current, [id]: failure } : current);
+  }
+
   const visibleResults = results.filter((result) => !dismissed.includes(result.id)).reverse();
   if (!requests.length && !visibleResults.length) return null;
 
@@ -96,15 +119,32 @@ export function IncomingTransfers() {
             const identity = request.peer_id.slice(0, 12);
             const session = request.session_id ? sessions.get(request.session_id) : undefined;
             const unavailable = view.status !== "connected" || session?.cancel_requested
-              || decision?.state === "sending" || decision?.state === "closed";
+              || (decision !== undefined && decision.state !== "failed");
+            const title = request.files ? formatFiles(request.files.length) : request.filename;
+            const taken = takenNote(request);
             return (
               <li className="live-row" key={request.id} id={requestElementId(request.id)} tabIndex={-1}>
                 <div className="file-details">
-                  <strong title={request.filename}>{request.filename}</strong>
+                  <strong title={request.filename}>{title}</strong>
                   {request.resuming && <span>Resume requested</span>}
                   <span title={request.peer_id}>{sender?.name ?? identity} · Verified TLS identity · {
                     request.file_count !== null && `Folder with ${formatFiles(request.file_count)} · `}{formatBytes(request.total_bytes)}</span>
-                  {request.receive_directory && <span title={request.receive_directory}>Save to {request.receive_directory}</span>}
+                  {request.files && <ul className="offered-files" aria-label="Files in this transfer" tabIndex={0}>
+                    {request.files.map((file) => (
+                      <li key={file.name}>
+                        <span title={file.name}>{file.name}</span>
+                        <span>{formatBytes(file.bytes)}</span>
+                      </li>
+                    ))}
+                  </ul>}
+                  {request.receive_directory && <div className="save-location">
+                    <span title={request.receive_directory}>Save to {request.receive_directory}</span>
+                    {!request.resuming && !submitted && (
+                      <button className="text-button" type="button" aria-label={`Change folder for ${title}`}
+                        disabled={unavailable} onClick={() => void changeFolder(request)}>Change folder</button>
+                    )}
+                  </div>}
+                  {taken && <span className="error-text" role="status">{taken}</span>}
                   {request.saved_name && request.saved_name !== request.filename && (
                     <span title={request.saved_name}>The name is taken. The folder will be saved as {request.saved_name}</span>
                   )}
@@ -112,17 +152,17 @@ export function IncomingTransfers() {
                 </div>
                 <div className="button-group">
                   {submitted ? <span className="field-note">Decision submitted</span> : <>
-                    <button className="button" type="button" aria-label={`Decline ${request.filename}`}
+                    <button className="button" type="button" aria-label={`Decline ${title}`}
                       disabled={unavailable}
-                      onClick={() => void decide(request.id, false)}>Decline</button>
-                    <button className="button primary-button" type="button" aria-label={`Accept ${request.filename}`}
-                      disabled={unavailable}
+                      onClick={() => void decide(request.id, false)}>{request.files ? "Decline all" : "Decline"}</button>
+                    <button className="button primary-button" type="button" aria-label={`Accept ${title}`}
+                      disabled={unavailable || taken !== null}
                       onClick={(event) => {
                           // The next request can move under the pointer during a double click.
                           if (event.detail < 2) void decide(request.id, true);
-                        }}>Accept</button>
+                        }}>{request.files ? "Accept all" : "Accept"}</button>
                   </>}
-                  {session && session.file_count > 1 && <SessionCancel session={session} online={view.status === "connected"} />}
+                  {session && session.file_count > 1 && !request.files && <SessionCancel session={session} online={view.status === "connected"} />}
                 </div>
               </li>
             );

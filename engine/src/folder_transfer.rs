@@ -17,9 +17,9 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
-use crate::approval::{self, Offer};
+use crate::approval::{self, Contents, Offer};
 use crate::diagnostics::{self, Recording};
-use crate::events::{Direction, Event, FolderOffer, emit};
+use crate::events::{Direction, Event, TransferInfo, emit};
 use crate::folder::{self, MAX_MANIFEST_SIZE, Manifest, scan};
 use crate::folder_staging::{
     Failure, Staging, available_name, native, recover_publication, require_space,
@@ -122,11 +122,7 @@ fn send(
             Some(manifest) => manifest,
             None => read_same_source(&metadata, session)?,
         };
-        let encoded = manifest.encode();
-        stream.write_all(&(encoded.len() as u32).to_be_bytes())?;
-        stream.write_all(&encoded)?;
-        stream.flush()?;
-        drop(encoded);
+        send_encoded(stream, &manifest.encode())?;
         if confirmed(stream)? {
             return Err(refusal(TransferStatus::Complete as u8));
         }
@@ -426,7 +422,7 @@ pub fn receive_folder(
         Ok(Saved::Published(metadata)) => {
             drop(entry);
             let info = transfer_info(session.id, &metadata, Direction::Receive, &peer);
-            completed(&info, &metadata.sha256);
+            completed(&info, &metadata);
             return send_status(stream, TransferStatus::Complete);
         }
         Ok(Saved::Partial(metadata)) => metadata,
@@ -473,7 +469,7 @@ pub fn receive_folder(
     let result = (|| -> Result<(), Failure> {
         let _recording = Recording::start(&info);
         require_space(&metadata.location, &manifest, metadata.offset)?;
-        approval::request(
+        let chosen = approval::request(
             session,
             stream,
             &Offer {
@@ -482,22 +478,31 @@ pub fn receive_folder(
                 total_bytes: info.total_bytes,
                 receive_directory: &metadata.location,
                 resuming,
-                folder: Some(FolderOffer {
+                contents: Contents::Folder {
                     file_count: info.file_count.unwrap_or(0),
-                    saved_name: &metadata.filename,
-                }),
+                    saved_name: resuming.then_some(&metadata.filename),
+                },
             },
         )?;
         approved = true;
         session.check()?;
+        if chosen != metadata.location {
+            require_space(&chosen, &manifest, 0)?;
+            metadata.filename = available_name(&chosen, manifest.root())?;
+            metadata.location = chosen;
+        }
+        let info = &TransferInfo {
+            filename: metadata.filename.clone(),
+            ..info.clone()
+        };
 
         let mut heartbeat = Heartbeat::new(stream, session);
         let mut beat = || heartbeat.beat();
         let mut staging = if resuming {
             Staging::open(&entry, &manifest, &mut metadata, &mut beat)?
         } else {
-            fs::create_dir_all(directory)?;
-            metadata.location = directory.canonicalize()?;
+            fs::create_dir_all(&metadata.location)?;
+            metadata.location = metadata.location.canonicalize()?;
             entry.create(&metadata).map_err(|error| {
                 let full = error.kind() == io::ErrorKind::StorageFull;
                 let mut failure = Failure::from(error);
@@ -528,11 +533,11 @@ pub fn receive_folder(
         started = true;
         let offset = staging.received_bytes();
         emit(Event::TransferStarted {
-            transfer: &info,
+            transfer: info,
             offset,
             files_done: Some(position.files_done),
         });
-        let mut progress = TransferProgress::of_folder(&info, offset, position.files_done);
+        let mut progress = TransferProgress::of_folder(info, offset, position.files_done);
         stream.sock.replace_read_timeout(DATA_TIMEOUT);
         diagnostics::copy_started(&stream.sock);
         let received = staging.receive(stream, &mut progress, session);
@@ -557,7 +562,7 @@ pub fn receive_folder(
             drop(entry);
             // Another name can have been chosen since the approval.
             info.filename.clone_from(&metadata.filename);
-            completed(&info, &metadata.sha256);
+            completed(&info, &metadata);
             send_status(stream, TransferStatus::Complete)
         }
         Err(Failure {
@@ -650,12 +655,32 @@ fn find_saved(
 }
 
 fn receive_manifest(stream: &mut ServerTls, sha256: &[u8; 32]) -> io::Result<Manifest> {
-    let invalid = |message| io::Error::new(io::ErrorKind::InvalidData, message);
+    let encoded = read_encoded(stream, MAX_MANIFEST_SIZE)?;
+    if Sha256::digest(&encoded)[..] != *sha256 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "The folder manifest does not match its offer",
+        ));
+    }
+    Manifest::decode(&encoded)
+}
+
+/// Transmit an encoded manifest after its length.
+pub fn send_encoded(stream: &mut ClientTls, encoded: &[u8]) -> io::Result<()> {
+    stream.write_all(&(encoded.len() as u32).to_be_bytes())?;
+    stream.write_all(encoded)?;
+    stream.flush()
+}
+
+pub fn read_encoded(stream: &mut ServerTls, limit: usize) -> io::Result<Vec<u8>> {
     let mut length = [0; 4];
     stream.read_exact(&mut length)?;
     let length = u32::from_be_bytes(length);
-    if length as usize > MAX_MANIFEST_SIZE {
-        return Err(invalid("The folder manifest is too large"));
+    if length as usize > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "The list of files is too large",
+        ));
     }
     // The length is a claim, so memory grows only with the received data.
     let mut encoded = Vec::new();
@@ -663,14 +688,11 @@ fn receive_manifest(stream: &mut ServerTls, sha256: &[u8; 32]) -> io::Result<Man
     if encoded.len() != length as usize {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
-    if Sha256::digest(&encoded)[..] != *sha256 {
-        return Err(invalid("The folder manifest does not match its offer"));
-    }
-    Manifest::decode(&encoded)
+    Ok(encoded)
 }
 
 /// Closing a connection with unread data can discard the status on its way.
-fn refuse(stream: &mut ServerTls, status: TransferStatus) {
+pub fn refuse(stream: &mut ServerTls, status: TransferStatus) {
     if send_status(stream, status).is_err() {
         return;
     }

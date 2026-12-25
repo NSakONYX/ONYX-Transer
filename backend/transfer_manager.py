@@ -52,6 +52,8 @@ class TransferManager:
                 "status": "active",
                 "awaiting_receiver": event_type == "transfer_awaiting_receiver",
                 "sha256": None,
+                # The directory of a received file or folder.
+                "location": None,
                 "error": None,
                 "started_at": datetime.now(UTC).isoformat(),
                 "finished_at": None,
@@ -92,6 +94,7 @@ class TransferManager:
 
                 transfer["eta_seconds"] = 0.0
                 transfer["sha256"] = event["sha256"]
+                transfer["location"] = event.get("location")
 
                 transfer["finished_at"] = datetime.now(UTC).isoformat()
 

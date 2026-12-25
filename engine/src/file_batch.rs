@@ -1,0 +1,279 @@
+//! ONB7 sessions, which transfer several files after one approval.
+//!
+//! 1. The sender transmits a folder manifest that lists only files, without any
+//!    directories. The receiver checks it, asks its user once and answers.
+//! 2. The files follow in the order of the manifest, each like in an ONB5 session
+//!    but without another question. The receiver refuses a file whose name or size
+//!    differs from the accepted list.
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use crate::approval::{self, Contents, Offer};
+use crate::events::{Direction, Event, TransferInfo, emit};
+use crate::folder::{Entry, Kind, Manifest, check_root};
+use crate::folder_staging::{Failure, ignores_case, require_space};
+use crate::folder_transfer::{read_encoded, refuse, send_encoded};
+use crate::protocol::{TransferStatus, expect_status, send_status};
+use crate::resume_store::Store;
+use crate::resume_transfer::{self, Source};
+use crate::session::Session;
+use crate::tls::{ClientTls, ServerTls};
+use crate::transfer::{emit_failure, is_interruption};
+
+/// More than 256 files with the longest names need.
+const MAX_LIST_SIZE: usize = 128 * 1024;
+/// The format requires a name, but the files have no common folder.
+const ROOT: &str = "Files";
+
+/// Put the selected files into the order in which they are sent, and list them.
+pub fn list(sources: &mut [Source]) -> io::Result<Manifest> {
+    sources.sort_by(|a, b| a.filename.cmp(&b.filename));
+    if let Some(pair) = sources
+        .windows(2)
+        .find(|pair| pair[0].filename == pair[1].filename)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Two selected files are named “{}”. Send them separately.",
+                pair[0].filename
+            ),
+        ));
+    }
+    let entries = sources
+        .iter()
+        .map(|source| Entry {
+            path: source.filename.clone(),
+            // Zero stands for an unknown time. The receiver does not use it.
+            kind: Kind::File {
+                size: source.size,
+                modified: 0,
+            },
+        })
+        .collect();
+    Manifest::new(ROOT.to_owned(), entries)
+}
+
+/// Accept only a list of files that are saved directly in the receive directory.
+fn check(manifest: &Manifest, count: usize) -> io::Result<()> {
+    let invalid = |reason| io::Error::new(io::ErrorKind::InvalidData, reason);
+    if manifest.directories().next().is_some() || manifest.files().count() != count {
+        return Err(invalid("The list of files does not match its session"));
+    }
+    manifest
+        .files()
+        .try_for_each(|file| check_root(file.path))
+        .map_err(invalid)
+}
+
+/// Stands for all files as long as none of them has started.
+fn batch_info(session: &Session, manifest: &Manifest, direction: Direction, peer: &str) -> TransferInfo {
+    let mut files = manifest.files();
+    let first = files.next().map_or("", |file| file.path);
+    let name = match files.count() {
+        0 => first.to_owned(),
+        more => format!("{first} and {more} more"),
+    };
+    TransferInfo::new(session.id, &name, manifest.total_bytes(), direction, peer)
+}
+
+pub fn send(
+    stream: &mut ClientTls,
+    session: &Session,
+    store: &Store,
+    sources: Vec<Source>,
+    manifest: &Manifest,
+) -> io::Result<()> {
+    let peer = stream.sock.peer_addr()?.to_string();
+    let info = batch_info(session, manifest, Direction::Send, &peer);
+    let awaiting = |awaiting| {
+        emit(Event::SessionAwaitingReceiver {
+            session_id: session.id,
+            awaiting,
+        });
+    };
+    let accepted = (|| {
+        send_encoded(stream, &manifest.encode())?;
+        awaiting(true);
+        expect_status(stream, TransferStatus::Ready)?;
+        session.check()
+    })();
+    if let Err(error) = accepted {
+        let cancelled = session.finish();
+        emit_failure(&info, &error, cancelled);
+        return Err(error);
+    }
+    awaiting(false);
+
+    let count = sources.len();
+    for (index, source) in sources.into_iter().enumerate() {
+        resume_transfer::send_new(stream, session, store, source, index + 1 == count)?;
+    }
+    Ok(())
+}
+
+pub fn receive(
+    stream: &mut ServerTls,
+    directory: &Path,
+    peer_id: &str,
+    store: &Store,
+    session: &Session,
+    count: usize,
+) -> io::Result<()> {
+    let manifest = read_encoded(stream, MAX_LIST_SIZE)
+        .and_then(|encoded| Manifest::decode(&encoded))
+        .and_then(|manifest| check(&manifest, count).map(|()| manifest))
+        .inspect_err(|error| {
+            if !is_interruption(error) {
+                refuse(stream, TransferStatus::Rejected);
+            }
+        })?;
+    let peer = stream.sock.peer_addr()?.to_string();
+    let mut info = batch_info(session, &manifest, Direction::Receive, &peer);
+    info.peer_id = Some(peer_id.to_owned());
+
+    let mut approved = false;
+    let prepared = (|| -> Result<PathBuf, Failure> {
+        let directory = approval::request(
+            session,
+            stream,
+            &Offer {
+                peer_id,
+                filename: &info.filename,
+                total_bytes: info.total_bytes,
+                receive_directory: directory,
+                resuming: false,
+                contents: Contents::Files(&manifest),
+            },
+        )?;
+        approved = true;
+        let directory = prepare(&directory, &manifest)?;
+        session.check()?;
+        send_status(stream, TransferStatus::Ready)?;
+        Ok(directory)
+    })();
+    let directory = match prepared {
+        Ok(directory) => directory,
+        Err(Failure { status, error, .. }) => {
+            let cancelled = session.finish();
+            if approved || cancelled {
+                emit_failure(&info, &error, cancelled);
+            }
+            if !cancelled && !is_interruption(&error) {
+                refuse(stream, status);
+            }
+            return Err(error);
+        }
+    };
+
+    for (index, file) in manifest.files().enumerate() {
+        resume_transfer::receive_file(
+            stream,
+            &directory,
+            peer_id,
+            store,
+            session,
+            index + 1 == count,
+            Some(&file),
+        )?;
+    }
+    Ok(())
+}
+
+/// Find out before the first file arrives whether all of them can be saved.
+fn prepare(directory: &Path, manifest: &Manifest) -> Result<PathBuf, Failure> {
+    require_space(directory, manifest, 0)?;
+    fs::create_dir_all(directory)?;
+    let directory = directory.canonicalize()?;
+    for file in manifest.files() {
+        resume_transfer::ensure_destination_available(&directory.join(file.path)).map_err(
+            |error| match error.kind() {
+                io::ErrorKind::AlreadyExists => io::Error::new(
+                    error.kind(),
+                    format!("“{}” already exists in the receive folder", file.path),
+                ),
+                _ => error,
+            },
+        )?;
+    }
+    if let Some((_, second)) = manifest.case_collisions().first() {
+        let private = tempfile::Builder::new()
+            .prefix(".onyx-")
+            .tempdir_in(&directory)?;
+        if ignores_case(private.path())? {
+            return Err(Failure::creating(
+                second,
+                io::ErrorKind::AlreadyExists.into(),
+            ));
+        }
+    }
+    Ok(directory)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source(filename: &str, size: u64) -> Source {
+        Source {
+            filename: filename.to_owned(),
+            path: PathBuf::from(filename),
+            size,
+        }
+    }
+
+    fn entry(path: &str, kind: Kind) -> Entry {
+        Entry {
+            path: path.to_owned(),
+            kind,
+        }
+    }
+
+    const FILE: Kind = Kind::File {
+        size: 1,
+        modified: 0,
+    };
+
+    #[test]
+    fn selected_files_are_listed_in_the_order_in_which_they_are_sent() {
+        let mut sources = [
+            source("report (1).pdf", 5),
+            source(".env", 0),
+            source("Zażółć 東京.txt", 7),
+        ];
+        let manifest = list(&mut sources).unwrap();
+        let decoded = Manifest::decode(&manifest.encode()).unwrap();
+        assert!(check(&decoded, 3).is_ok());
+        assert_eq!(decoded.total_bytes(), 12);
+        let listed: Vec<_> = decoded
+            .files()
+            .map(|file| (file.path.to_owned(), file.size))
+            .collect();
+        let sent: Vec<_> = sources
+            .iter()
+            .map(|source| (source.filename.clone(), source.size))
+            .collect();
+        assert_eq!(listed, sent);
+        assert_eq!(listed[0].0, ".env");
+
+        let error = list(&mut [source("same", 1), source("b", 1), source("same", 2)]).unwrap_err();
+        assert!(error.to_string().contains("named “same”"));
+    }
+
+    #[test]
+    fn a_received_list_holds_only_the_announced_files() {
+        let manifest = |entries| Manifest::new(ROOT.to_owned(), entries).unwrap();
+        assert!(check(&manifest(vec![entry("a", FILE), entry("b", FILE)]), 2).is_ok());
+        assert!(check(&manifest(vec![entry("a", FILE)]), 2).is_err());
+        assert!(check(&manifest(vec![entry("a", Kind::Directory), entry("b", FILE)]), 1).is_err());
+        assert!(check(&manifest(vec![entry("a", Kind::Directory), entry("a/b", FILE)]), 1).is_err());
+        // These names belong to unfinished transfers.
+        assert!(check(&manifest(vec![entry(".onyx-1.part", FILE)]), 1).is_err());
+        // The longest possible list fits.
+        let files = (0..256)
+            .map(|id| entry(&format!("{id:0255}"), FILE))
+            .collect();
+        assert!(manifest(files).encode().len() <= MAX_LIST_SIZE);
+    }
+}

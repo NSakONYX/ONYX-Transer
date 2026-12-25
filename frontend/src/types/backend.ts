@@ -97,6 +97,8 @@ export interface Transfer {
   /** Only folders have these counts. */
   file_count: number | null;
   files_done: number | null;
+  /** The directory of a completely received file or folder. */
+  location: string | null;
 }
 
 export interface TransferSession {
@@ -106,6 +108,8 @@ export interface TransferSession {
   file_count: number;
   peer: string;
   cancel_requested: boolean;
+  /** The receiver decides about all files of the session at once. */
+  awaiting_receiver: boolean;
 }
 
 export interface ResumeEntry {
@@ -138,6 +142,15 @@ export interface IncomingRequest {
   file_count: number | null;
   /** Differs from the filename of a folder if that name is already taken. */
   saved_name: string | null;
+  /** Several files that need only one decision. */
+  files: OfferedFile[] | null;
+  /** Existing files, which the transfer will not replace. */
+  taken_names: string[];
+}
+
+export interface OfferedFile {
+  name: string;
+  bytes: number;
 }
 
 export interface RequestResult {

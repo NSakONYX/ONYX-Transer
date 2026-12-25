@@ -53,6 +53,14 @@ class RateSamples:
         }
 
 
+def offered_files(request):
+    # Several files arrive as one request that lists them.
+    listed = request.get("files") or [
+        {"name": request["filename"], "bytes": request["total_bytes"]}
+    ]
+    return {file["name"]: file["bytes"] for file in listed}
+
+
 class Measurements:
     def __init__(self, direction, files, peer):
         self.direction = direction
@@ -70,7 +78,7 @@ class Measurements:
         event_type = event["event"]
         at = message["at"]
         if (self.direction == "receive" and event_type == "incoming_request" and self.started is None
-                and event["peer_id"] == self.peer and event["filename"] in self.files):
+                and event["peer_id"] == self.peer and offered_files(event).keys() <= self.files.keys()):
             self.started = at
         if event_type == "session_started" and event["direction"] == self.direction:
             self.sessions[(message["pid"], event["session_id"])] = [at, None]
@@ -274,18 +282,22 @@ def receive(backend, args, measurements):
 def approve_request(backend, args, measurements, request, approvals):
     name = request["filename"]
     resumed = request["resuming"]
-    file = measurements.files.get(name)
+    offered = offered_files(request)
     eligible = (
-        file is not None and request["peer_id"] == args.peer
-        and request["total_bytes"] == file["size_bytes"] and (name, resumed) not in approvals
+        request["peer_id"] == args.peer
+        and all(
+            file in measurements.files and measurements.files[file]["size_bytes"] == size
+            for file, size in offered.items()
+        )
+        and not any((file, resumed) in approvals for file in offered)
         and (not resumed or (args.scenario == "resume" and (name, False) in approvals))
     )
     accept = False
     if eligible:
         label = "resume" if resumed else "receive"
-        accept = args.approve or input(f"Approve {label} {name!r} ({file['size_bytes']} B)? [y/N] ").strip().lower() == "y"
+        accept = args.approve or input(f"Approve {label} {name!r} ({request['total_bytes']} B)? [y/N] ").strip().lower() == "y"
         if accept:
-            approvals.add((name, resumed))
+            approvals.update((file, resumed) for file in offered)
     backend.post(f"requests/{request['id']}/decision", {"accept": accept})
     if not accept:
         print(f"Rejected request for {name!r}", flush=True)

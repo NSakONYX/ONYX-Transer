@@ -29,6 +29,8 @@ export const backendApi = {
   restartReceiver: () => invoke<void>("restart_receiver"),
   discover: () => invoke<void>("discover_devices"),
   decide: (id: string, accept: boolean) => invoke<void>("decide_request", { id, accept }),
+  changeLocation: (id: string, directory: string) => invoke<void>("change_request_location", { id, directory }),
+  openLocation: (id: string) => invoke<"item" | "directory">("open_location", { id }),
 };
 
 export function describeError(error: unknown): string {
