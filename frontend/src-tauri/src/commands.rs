@@ -6,8 +6,10 @@ use crate::backend::{
     Backend,
     api::ApiError,
     model::{
-        CancelReceipt, History, HistoryQuery, Peer, SendReceipt, SendRequest, Settings,
-        SettingsResult, View,
+        CancelReceipt, DeviceGroup, DeviceProfile, FolderVersion, GroupRequest, History,
+        HistoryDevice, HistoryFilter, HistoryPage, HistorySource, Peer, Priority, ProfileChanges,
+        QueueDirection, SendReceipt, SendRequest, Settings, SettingsResult, Statistics,
+        StatisticsQuery, View,
     },
 };
 
@@ -56,9 +58,82 @@ pub async fn get_pairing_code(backend: State<'_, Arc<Backend>>, id: String) -> R
 #[tauri::command]
 pub async fn get_history(
     backend: State<'_, Arc<Backend>>,
-    query: HistoryQuery,
+    filter: HistoryFilter,
+    page: HistoryPage,
 ) -> Result<History, ApiError> {
-    backend.api()?.history(query).await
+    backend.api()?.history(filter, page).await
+}
+
+#[tauri::command]
+pub async fn get_history_devices(
+    backend: State<'_, Arc<Backend>>,
+) -> Result<Vec<HistoryDevice>, ApiError> {
+    backend.api()?.history_devices().await
+}
+
+#[tauri::command]
+pub async fn get_history_source(
+    backend: State<'_, Arc<Backend>>,
+    id: String,
+) -> Result<HistorySource, ApiError> {
+    backend.api()?.history_source(&id).await
+}
+
+#[tauri::command]
+pub async fn delete_history_entry(
+    backend: State<'_, Arc<Backend>>,
+    id: String,
+) -> Result<(), ApiError> {
+    backend.api()?.delete_history_entry(&id).await
+}
+
+#[tauri::command]
+pub async fn get_statistics(
+    backend: State<'_, Arc<Backend>>,
+    query: StatisticsQuery,
+) -> Result<Statistics, ApiError> {
+    backend.api()?.statistics(query).await
+}
+
+#[tauri::command]
+pub async fn change_profile(
+    backend: State<'_, Arc<Backend>>,
+    fingerprint: String,
+    changes: ProfileChanges,
+) -> Result<DeviceProfile, ApiError> {
+    backend.api()?.change_profile(&fingerprint, changes).await
+}
+
+#[tauri::command]
+pub async fn save_group(
+    backend: State<'_, Arc<Backend>>,
+    group: GroupRequest,
+) -> Result<DeviceGroup, ApiError> {
+    backend.api()?.save_group(group).await
+}
+
+#[tauri::command]
+pub async fn delete_group(backend: State<'_, Arc<Backend>>, id: String) -> Result<(), ApiError> {
+    backend.api()?.delete_group(&id).await
+}
+
+#[tauri::command]
+pub async fn connect_by_ip(
+    backend: State<'_, Arc<Backend>>,
+    address: String,
+    expected: Option<String>,
+) -> Result<String, ApiError> {
+    backend.api()?.connect(&address, expected).await
+}
+
+#[tauri::command]
+pub async fn cancel_connection(backend: State<'_, Arc<Backend>>) -> Result<(), ApiError> {
+    backend.api()?.cancel_connection().await
+}
+
+#[tauri::command]
+pub async fn dismiss_connection(backend: State<'_, Arc<Backend>>) -> Result<(), ApiError> {
+    backend.api()?.dismiss_connection().await
 }
 
 #[tauri::command]
@@ -84,8 +159,17 @@ pub async fn decide_request(
     backend: State<'_, Arc<Backend>>,
     id: String,
     accept: bool,
+    base: Option<String>,
 ) -> Result<(), ApiError> {
-    backend.api()?.decide(&id, accept).await
+    backend.api()?.decide(&id, accept, base).await
+}
+
+#[tauri::command]
+pub async fn get_folder_versions(
+    backend: State<'_, Arc<Backend>>,
+    id: String,
+) -> Result<Vec<FolderVersion>, ApiError> {
+    backend.api()?.folder_versions(&id).await
 }
 
 #[tauri::command]
@@ -137,6 +221,54 @@ pub async fn resume_queued(backend: State<'_, Arc<Backend>>, id: String) -> Resu
 #[tauri::command]
 pub async fn remove_queued(backend: State<'_, Arc<Backend>>, id: String) -> Result<(), ApiError> {
     backend.api()?.remove_queued(&id).await
+}
+
+#[tauri::command]
+pub async fn clear_queue(backend: State<'_, Arc<Backend>>) -> Result<u64, ApiError> {
+    backend.api()?.clear_queue().await
+}
+
+#[tauri::command]
+pub async fn prioritize_queued(
+    backend: State<'_, Arc<Backend>>,
+    id: String,
+    priority: Priority,
+) -> Result<(), ApiError> {
+    backend.api()?.prioritize_queued(&id, priority).await
+}
+
+#[tauri::command]
+pub async fn move_queued(
+    backend: State<'_, Arc<Backend>>,
+    id: String,
+    direction: QueueDirection,
+) -> Result<(), ApiError> {
+    backend.api()?.move_queued(&id, direction).await
+}
+
+#[tauri::command]
+pub async fn cancel_operation(
+    backend: State<'_, Arc<Backend>>,
+    id: String,
+) -> Result<(), ApiError> {
+    backend.api()?.cancel_operation(&id).await
+}
+
+#[tauri::command]
+pub async fn retry_operation(
+    backend: State<'_, Arc<Backend>>,
+    id: String,
+    peer_id: String,
+) -> Result<(), ApiError> {
+    backend.api()?.retry_operation(&id, &peer_id).await
+}
+
+#[tauri::command]
+pub async fn remove_operation(
+    backend: State<'_, Arc<Backend>>,
+    id: String,
+) -> Result<(), ApiError> {
+    backend.api()?.remove_operation(&id).await
 }
 
 #[tauri::command]

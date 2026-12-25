@@ -150,7 +150,8 @@ pub fn receive(
                 resuming: false,
                 contents: Contents::Files(&manifest),
             },
-        )?;
+        )?
+        .directory;
         approved = true;
         let directory = prepare(&directory, &manifest)?;
         session.check()?;

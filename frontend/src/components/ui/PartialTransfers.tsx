@@ -1,7 +1,8 @@
 import { SavedTransferControls } from "./SavedTransferControls";
 import { formatBytes, formatFiles, formatFilesDone } from "../../services/format";
 import { shownInFeed } from "../../services/transfers";
-import type { BackendView, Peer, ResumeEntry } from "../../types/backend";
+import { useDeviceNames } from "../../hooks/useDevices";
+import type { BackendView, ResumeEntry } from "../../types/backend";
 
 function PartialTransfer({ item, peer, online }: { item: ResumeEntry; peer: string; online: boolean }) {
   const kind = item.file_count === null ? "file" : "folder";
@@ -26,19 +27,19 @@ function PartialTransfer({ item, peer, online }: { item: ResumeEntry; peer: stri
   );
 }
 
-export function PartialTransfers({ view, peers }: { view: BackendView; peers: Peer[] }) {
+export function PartialTransfers({ view }: { view: BackendView }) {
+  const names = useDeviceNames();
   const elsewhere = shownInFeed(view.snapshot);
   const items = view.snapshot?.resume_entries.filter((item) => !elsewhere.has(item.id)) ?? [];
   const error = view.snapshot?.resume_error;
   if (!items.length && !error) return null;
-  const peerNames = new Map(peers.map(({ fingerprint, name }) => [fingerprint, name]));
   return (
     <section className="page-section separated" aria-labelledby="partials-heading">
       <div className="section-heading"><h2 id="partials-heading">Partial transfers</h2></div>
       {error && <p className="error-text" role="alert">{error}</p>}
       <ul className="live-list">
         {items.map((item) => <PartialTransfer key={item.id} item={item}
-          peer={peerNames.get(item.peer_id) ?? item.peer_id.slice(0, 12)}
+          peer={names.get(item.peer_id) ?? item.peer_id.slice(0, 12)}
           online={view.status === "connected" && !error} />)}
       </ul>
     </section>

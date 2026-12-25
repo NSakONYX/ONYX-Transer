@@ -3,24 +3,37 @@ import json
 import re
 import secrets
 import sqlite3
+from contextlib import contextmanager
+from datetime import date, timedelta
 from pathlib import Path
-from tempfile import TemporaryFile
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from .config import API_TOKEN, DATA_DIRECTORY, validate_address, validate_data_directory
+from .config import API_TOKEN, validate_address
+from .directories import prepare_receive_directory, prepare_request_directory
+from .history_export import check_target, write_history
+from .incoming import prepare_base
 from .models import (
     ApprovalDecision,
+    DirectConnect,
+    GroupUpdate,
+    HistoryExport,
+    OperationRetry,
     PairingStart,
     PairRequest,
+    ProfileUpdate,
+    QueueMove,
+    QueuePriority,
     RequestLocation,
     SendRequest,
     SettingsUpdate,
 )
 from .security import AlreadyPairedError
+from .transfer_queue import start_error
+from .transfer_statistics import day_start, get_statistics
 
 security = HTTPBearer(auto_error=False)
 
@@ -39,6 +52,32 @@ router = APIRouter(prefix="/api", dependencies=[Depends(require_token)])
 
 MAX_HISTORY_OFFSET = 2**63 - 1
 QUEUE_UNAVAILABLE = "Unable to save the transfer queue"
+HISTORY_UNAVAILABLE = "History database unavailable"
+
+
+@contextmanager
+def api_errors(unavailable=None):
+    """Turn the errors of an operation into responses. The message is for storage."""
+    try:
+        yield
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except RuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    except (sqlite3.Error, OSError) as error:
+        raise HTTPException(status_code=503, detail=unavailable or str(error)) from error
+
+
+def check_id(value):
+    if re.fullmatch(r"[0-9a-f]{32}", value) is None:
+        raise HTTPException(status_code=400, detail="Invalid ID")
+
+
+def check_fingerprint(value):
+    if re.fullmatch(r"[0-9a-f]{64}", value) is None:
+        raise HTTPException(status_code=400, detail="Invalid device identity")
 
 
 def validate_source(value):
@@ -52,7 +91,7 @@ def validate_source(value):
 
 def validate_send_request(data):
     try:
-        address = validate_address(data.address)
+        address = validate_address(data.address) if data.address else None
         files = []
         folders = []
 
@@ -152,6 +191,7 @@ async def discover_devices(request: Request):
     manager = request.app.state.manager
 
     try:
+        await manager.direct.probe()
         job_id = await manager.discover()
 
         return {"job_id": job_id, "status": "accepted"}
@@ -182,19 +222,28 @@ async def send_files(data: SendRequest, request: Request):
 
     address, files, folders = await asyncio.to_thread(validate_send_request, data)
 
+    operation_id = None
+    options = {"priority": data.priority, "update": data.update}
     try:
-        job_ids = await manager.send_files(address, files, folders, data.peer_id)
+        if address is None:
+            job_ids, operation_id = await manager.send(
+                data.recipients, files, folders, **options
+            )
+        else:
+            job_ids = await manager.send_files(
+                address, files, folders, data.peer_id, **options
+            )
 
-        return {"job_id": job_ids[0], "job_ids": job_ids, "status": "accepted"}
+        return {
+            "job_id": job_ids[0], "job_ids": job_ids, "operation_id": operation_id,
+            "status": "accepted",
+        }
 
     except RuntimeError as error:
         raise HTTPException(status_code=409, detail=str(error))
 
     except OSError as error:
-        message = str(error)
-        if getattr(error, "winerror", None) == 206:
-            message = "The combined file paths are too long for one Windows session. Send in smaller batches."
-        raise HTTPException(status_code=503, detail=message) from error
+        raise HTTPException(status_code=503, detail=start_error(error)) from error
 
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
@@ -272,6 +321,52 @@ async def resume_queued(task_id: str, request: Request):
     return {"status": "accepted"}
 
 
+@router.put("/queue/{task_id}/priority")
+async def prioritize_queued(task_id: str, data: QueuePriority, request: Request):
+    check_id(task_id)
+    with api_errors(QUEUE_UNAVAILABLE):
+        await request.app.state.manager.prioritize_queued(task_id, data.priority)
+    return {"status": "changed"}
+
+
+@router.post("/queue/{task_id}/move")
+async def move_queued(task_id: str, data: QueueMove, request: Request):
+    check_id(task_id)
+    with api_errors(QUEUE_UNAVAILABLE):
+        await request.app.state.manager.move_queued(task_id, data.direction)
+    return {"status": "moved"}
+
+
+@router.delete("/queue")
+async def clear_queue(request: Request):
+    with api_errors(QUEUE_UNAVAILABLE):
+        return {"removed": await request.app.state.manager.clear_queue()}
+
+
+@router.post("/operations/{operation_id}/cancel", status_code=202)
+async def cancel_operation(operation_id: str, request: Request):
+    check_id(operation_id)
+    with api_errors("Unable to cancel every transfer"):
+        await request.app.state.manager.cancel_operation(operation_id)
+    return {"status": "submitted"}
+
+
+@router.post("/operations/{operation_id}/retry", status_code=202)
+async def retry_operation(operation_id: str, data: OperationRetry, request: Request):
+    check_id(operation_id)
+    with api_errors():
+        await request.app.state.manager.retry_operation(operation_id, data.peer_id)
+    return {"status": "accepted"}
+
+
+@router.delete("/operations/{operation_id}")
+async def remove_operation(operation_id: str, request: Request):
+    check_id(operation_id)
+    with api_errors():
+        await request.app.state.manager.remove_operation(operation_id)
+    return {"status": "removed"}
+
+
 def validate_partial_key(key):
     if re.fullmatch(r"(?:s-|r-[0-9a-f]{64}-)[0-9a-f]{32}", key) is None:
         raise HTTPException(status_code=400, detail="Invalid partial transfer ID")
@@ -309,34 +404,100 @@ async def discard_transfer(key: str, request: Request):
     return {"status": "discarded"}
 
 
-@router.get("/history")
-async def get_history(
-    request: Request,
-    limit: int = Query(default=50, ge=1, le=200),
-    offset: int = Query(default=0, ge=0, le=MAX_HISTORY_OFFSET),
+def history_filter(
     search: str = Query(default="", max_length=128),
     direction: Literal["send", "receive"] | None = None,
     status: Literal[
         "active", "completed", "failed", "interrupted", "cancelled", "paused"
     ] | None = None,
+    peer: str | None = Query(default=None, pattern=r"^(id:[a-f0-9]{64}|name:.{1,100})$"),
+    mode: Literal["file", "folder", "update"] | None = None,
+    first: date | None = None,
+    last: date | None = None,
+):
+    """Filters that the history and its export share. Dates are local days."""
+    try:
+        return {
+            "search": search,
+            "direction": direction,
+            "status": status,
+            "peer": peer,
+            "mode": mode,
+            "since": day_start(first) if first else None,
+            "until": day_start(last + timedelta(days=1)) if last else None,
+        }
+    except (OverflowError, OSError, ValueError) as error:
+        raise HTTPException(status_code=400, detail="Invalid date") from error
+
+
+HistoryFilter = Annotated[dict, Depends(history_filter)]
+
+
+@router.get("/history")
+async def get_history(
+    request: Request,
+    filters: HistoryFilter,
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0, le=MAX_HISTORY_OFFSET),
+    sort: Literal["date", "size", "name", "device", "duration"] = "date",
     order: Literal["asc", "desc"] = "desc",
 ):
-    manager = request.app.state.manager
-
-    try:
-        return await manager.get_history(
-            limit,
-            offset,
-            search=search,
-            direction=direction,
-            status=status,
-            order=order,
+    with api_errors(HISTORY_UNAVAILABLE):
+        return await request.app.state.manager.get_history(
+            limit, offset, sort=sort, order=order, **filters
         )
 
-    except (sqlite3.Error, OSError) as error:
-        raise HTTPException(
-            status_code=503, detail="History database unavailable"
-        ) from error
+
+@router.get("/history/devices")
+async def get_history_devices(request: Request):
+    with api_errors(HISTORY_UNAVAILABLE):
+        return await asyncio.to_thread(request.app.state.manager.database.history_devices)
+
+
+@router.post("/history/export")
+async def export_history(data: HistoryExport, request: Request, filters: HistoryFilter):
+    """Write the entries that match the filters to a file that the user has chosen."""
+    manager = request.app.state.manager
+    try:
+        target = await asyncio.to_thread(check_target, data.path, data.format)
+        entries = manager.read_history(**filters)
+        count = await asyncio.to_thread(
+            write_history, entries, target, data.format, dict(manager.profiles.profiles)
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    except sqlite3.Error as error:
+        raise HTTPException(status_code=503, detail=HISTORY_UNAVAILABLE) from error
+    except OSError as error:
+        raise HTTPException(status_code=503, detail="Unable to write the file") from error
+    return {"exported": count}
+
+
+@router.get("/history/{transfer_id}/source")
+async def get_history_source(transfer_id: str, request: Request):
+    with api_errors(HISTORY_UNAVAILABLE):
+        return await request.app.state.manager.history_source(transfer_id)
+
+
+@router.delete("/history/{transfer_id}")
+async def delete_history_entry(transfer_id: str, request: Request):
+    """Delete an entry of the list. The received files always stay."""
+    with api_errors(HISTORY_UNAVAILABLE):
+        await request.app.state.manager.delete_history_entry(transfer_id)
+    return {"status": "deleted"}
+
+
+@router.get("/statistics")
+async def get_transfer_statistics(
+    request: Request,
+    range: Literal["today", "week", "month", "all", "custom"] = "week",
+    first: date | None = None,
+    last: date | None = None,
+):
+    with api_errors(HISTORY_UNAVAILABLE):
+        return await asyncio.to_thread(
+            get_statistics, request.app.state.manager.database, range, first, last
+        )
 
 
 @router.get("/settings")
@@ -344,19 +505,6 @@ async def get_settings(request: Request):
     manager = request.app.state.manager
 
     return {"settings": dict(manager.settings)}
-
-
-def prepare_receive_directory(value):
-    directory = Path(value).expanduser()
-    if not directory.is_absolute():
-        raise ValueError("Absolute directory path required")
-
-    directory = directory.resolve()
-    validate_data_directory(directory)
-    directory.mkdir(parents=True, exist_ok=True)
-    with TemporaryFile(dir=directory):
-        pass
-    return str(directory)
 
 
 @router.put("/settings")
@@ -452,19 +600,71 @@ async def remove_peer(fingerprint: str, request: Request):
     return {"status": "removed"}
 
 
+@router.put("/peers/{fingerprint}/profile")
+async def change_profile(fingerprint: str, data: ProfileUpdate, request: Request):
+    check_fingerprint(fingerprint)
+    changes = data.model_dump(exclude_unset=True)
+    if directory := changes.get("receive_directory"):
+        with api_errors():
+            try:
+                changes["receive_directory"] = await asyncio.to_thread(
+                    prepare_request_directory, directory
+                )
+            except OSError as error:
+                raise ValueError(str(error)) from error
+    elif "receive_directory" in changes:
+        changes["receive_directory"] = None
+    with api_errors("Unable to save the device settings"):
+        return await request.app.state.manager.change_profile(fingerprint, changes)
+
+
+@router.post("/groups")
+async def create_group(data: GroupUpdate, request: Request):
+    with api_errors("Unable to save the group"):
+        return await request.app.state.manager.save_group(data.name, data.members)
+
+
+@router.put("/groups/{group_id}")
+async def update_group(group_id: str, data: GroupUpdate, request: Request):
+    check_id(group_id)
+    with api_errors("Unable to save the group"):
+        return await request.app.state.manager.save_group(data.name, data.members, group_id)
+
+
+@router.delete("/groups/{group_id}")
+async def delete_group(group_id: str, request: Request):
+    """Delete only the group. Its devices stay paired."""
+    check_id(group_id)
+    with api_errors("Unable to delete the group"):
+        await request.app.state.manager.delete_group(group_id)
+    return {"status": "deleted"}
+
+
+@router.post("/connection", status_code=202)
+async def connect_by_address(data: DirectConnect, request: Request):
+    """Look for a device at an address. The state reports the result."""
+    with api_errors():
+        connection_id = request.app.state.manager.direct.start(data.address, data.expected)
+    return {"id": connection_id, "status": "accepted"}
+
+
+@router.post("/connection/cancel")
+async def cancel_connection(request: Request):
+    request.app.state.manager.direct.cancel()
+    return {"status": "cancelled"}
+
+
+@router.delete("/connection")
+async def dismiss_connection(request: Request):
+    request.app.state.manager.direct.dismiss()
+    return {"status": "dismissed"}
+
+
 @router.get("/requests")
 async def get_incoming_requests(request: Request):
     manager = request.app.state.manager
 
     return list(manager.pending_requests.values())
-
-
-def prepare_request_directory(value):
-    directory = Path(prepare_receive_directory(value))
-    # Received files must not mix with the keys and the trusted peers.
-    if directory.is_relative_to(DATA_DIRECTORY):
-        raise ValueError("Choose a folder outside the ONYX Transfer profile.")
-    return str(directory)
 
 
 @router.post("/requests/{request_id}/location")
@@ -488,12 +688,32 @@ async def relocate_request(request_id: str, data: RequestLocation, request: Requ
     return {"status": "submitted"}
 
 
+@router.get("/requests/{request_id}/versions")
+async def get_folder_versions(request_id: str, request: Request):
+    """Return earlier versions of an offered folder that are still on this device."""
+    try:
+        return await request.app.state.manager.folder_versions(request_id)
+    except ValueError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except RuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except (sqlite3.Error, OSError) as error:
+        raise HTTPException(status_code=503, detail=HISTORY_UNAVAILABLE) from error
+
+
 @router.post("/requests/{request_id}/decision")
 async def decide_request(request_id: str, data: ApprovalDecision, request: Request):
     manager = request.app.state.manager
 
+    base = None
+    if data.base is not None:
+        try:
+            base = await asyncio.to_thread(prepare_base, data.base)
+        except (ValueError, OSError) as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
     try:
-        await manager.approve_request(request_id, data.accept)
+        await manager.approve_request(request_id, data.accept, base)
 
     except ValueError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error

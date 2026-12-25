@@ -39,6 +39,14 @@ export function formatEta(seconds: number | null | undefined, speed: number | nu
   return rest ? decimal.format(hours) + " h " + rest + " min" : decimal.format(hours) + " h";
 }
 
+export function formatDuration(seconds: number | null | undefined): string {
+  if (!valid(seconds)) return "—";
+  if (seconds < 1) return "<1 s";
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor(seconds / 60) % 60;
+  return [hours ? hours + " h" : "", minutes ? minutes + " min" : "", Math.floor(seconds) % 60 + " s"].filter(Boolean).join(" ");
+}
+
 export function progressValue(percentage: number | null | undefined): number | undefined {
   return valid(percentage) ? Math.min(100, percentage) : undefined;
 }

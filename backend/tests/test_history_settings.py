@@ -53,7 +53,7 @@ def insert_rows(database, rows):
     with closing(database.connect()) as connection, connection:
         connection.executemany(
             f"INSERT INTO transfers ({columns}) VALUES ({placeholders})",
-            (tuple(record[column] for column in TRANSFER_COLUMNS) for record in rows),
+            (tuple(record.get(column) for column in TRANSFER_COLUMNS) for record in rows),
         )
 
 

@@ -11,6 +11,7 @@ from .pairing_protocol import (
     MAX_FRAME,
     Channel,
     PairingFailure,
+    answer_identify,
     attempt_context,
     client_attempt,
     hello,
@@ -169,7 +170,8 @@ class Pairing:
                 and device["address"] == address
                 and device.get("pairing_available")
             ),
-            None,
+            # The user can also have found the device by its address.
+            self.manager.direct.offer(fingerprint, address),
         )
         if device is None:
             raise ValueError("This device is no longer available for LAN pairing.")
@@ -390,7 +392,10 @@ class Pairing:
         security = self.manager.security
         async with asyncio.timeout(HANDSHAKE_SECONDS):
             local = await asyncio.to_thread(self.local_identity)
-            message = await channel.receive("hello")
+            message = await channel.receive("hello", "identify")
+            if message["type"] == "identify":
+                await answer_identify(security, channel, local, message)
+                return
             offer = await asyncio.to_thread(
                 validate_hello, security, message, local["fingerprint"]
             )
@@ -500,10 +505,12 @@ class Pairing:
                     )
                     session.staged = None
                     session.committed = True
+                    await manager.profiles.paired(session.fingerprint, session.name)
                 elif action == "confirm":
                     await asyncio.to_thread(security.confirm_peer, session.fingerprint)
                 else:
                     await asyncio.to_thread(security.remove_peer, session.fingerprint)
+                    await manager.profiles.forget(session.fingerprint)
                     session.committed = False
                 manager.trust_revision += 1
                 manager.notify()

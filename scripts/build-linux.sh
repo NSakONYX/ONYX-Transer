@@ -50,6 +50,10 @@ if ! pkg-config --print-errors --exists 'gtk+-3.0 >= 3.24' 'webkit2gtk-4.1 >= 2.
     printf 'Install the GTK 3 and WebKitGTK 4.1 development packages from README.md.\n' >&2
     exit 1
 fi
+if ! pkg-config --print-errors --exists ayatana-appindicator3-0.1; then
+    printf 'Install the Ayatana AppIndicator development package from docs/building.md.\n' >&2
+    exit 1
+fi
 if [[ ${formats[0]} == appimage ]] && ! command -v patchelf >/dev/null; then
     printf 'AppImage packaging requires patchelf.\n' >&2
     exit 1

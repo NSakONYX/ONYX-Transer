@@ -47,6 +47,10 @@ def from_hex(value, size):
     return bytes.fromhex(value)
 
 
+def validate_name(name):
+    return isinstance(name, str) and re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", name) is not None
+
+
 def validate_hello(security, message, target, expected_peer=None):
     if type(message.get("version")) is not int or message["version"] != VERSION:
         raise PairingFailure("verification_failed")
@@ -57,7 +61,7 @@ def validate_hello(security, message, target, expected_peer=None):
     if not isinstance(identity, dict):
         raise PairingFailure("verification_failed")
     name = identity.get("name")
-    if not isinstance(name, str) or re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", name) is None:
+    if not validate_name(name):
         raise PairingFailure("verification_failed")
     fingerprint = from_hex(identity.get("fingerprint"), 32).hex()
     if expected_peer is not None and not secrets.compare_digest(
@@ -172,6 +176,55 @@ class Channel:
         if kind not in expected:
             raise PairingFailure("verification_failed")
         return message
+
+
+def identity_binding(nonce, identity):
+    return hashlib.sha256(
+        DOMAIN + b"\x00identify\x00" + canonical([nonce, identity])
+    ).digest()
+
+
+async def answer_identify(security, channel, identity, message):
+    """Tell a device that knows only this address who this one is.
+
+    The answer is public, like an announcement, but signed for this request. It starts no
+    pairing and establishes no trust.
+    """
+    nonce = from_hex(message.get("nonce"), 16).hex()
+    proof = await asyncio.to_thread(
+        sign_proof, security, "identify", identity_binding(nonce, identity)
+    )
+    await channel.send("identity", identity=identity, signature=proof)
+
+
+async def identify(security, host, port):
+    """Ask the pairing service at an address for the verified identity of its device.
+
+    Older versions answer with an error, because they need to know the identity first.
+    """
+    reader, writer = await asyncio.open_connection(host, port, limit=MAX_FRAME)
+    try:
+        channel = Channel(reader, writer, "initiator")
+        nonce = secrets.token_hex(16)
+        await channel.send("identify", version=VERSION, nonce=nonce)
+        message = await channel.receive("identity")
+        identity = message.get("identity")
+        if not isinstance(identity, dict) or not validate_name(identity.get("name")):
+            raise PairingFailure("verification_failed")
+        fingerprint = from_hex(identity.get("fingerprint"), 32).hex()
+        try:
+            certificate = security.load_certificate(identity.get("certificate_pem") or "")
+        except (AttributeError, ValueError) as error:
+            raise PairingFailure("verification_failed") from error
+        if security.fingerprint(certificate) != fingerprint:
+            raise PairingFailure("verification_failed")
+        await asyncio.to_thread(
+            verify_proof, security, identity, "identify",
+            identity_binding(nonce, identity), message.get("signature"),
+        )
+        return identity
+    finally:
+        writer.close()
 
 
 @asynccontextmanager

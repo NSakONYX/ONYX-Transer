@@ -1,143 +1,146 @@
-import { ArrowDownLeft, ArrowLeftRight, ArrowUpRight } from "lucide-react";
+import { useId, useState } from "react";
+import type { PropsWithChildren, ReactNode } from "react";
+import { ArrowLeftRight, ArrowUpRight } from "lucide-react";
+import { useAction } from "../../hooks/useAction";
+import { useDeviceNames } from "../../hooks/useDevices";
+import { backendApi } from "../../services/backend";
+import { arrangeFeed, jobOf } from "../../services/transfers";
+import type { SpeedLog } from "../../services/speed";
+import type { BackendView, Snapshot, Transfer } from "../../types/backend";
 import { EmptyState } from "./EmptyState";
-import { OpenLocation } from "./OpenLocation";
+import { OperationRow } from "./OperationRow";
 import { QueuedTransferRow } from "./QueuedTransferRow";
-import { SavedTransferControls } from "./SavedTransferControls";
 import { SessionControls } from "./SessionControls";
-import { formatBytes, formatEta, formatFiles, formatFilesDone, formatProgress, formatSpeed, progressValue } from "../../services/format";
-import { transferStatus } from "../../services/transfers";
-import type { BackendView, Peer } from "../../types/backend";
+import { TransferRow } from "./TransferRow";
 
-export function TransferFeed({ view, peers }: { view: BackendView; peers: Peer[] }) {
-  const transfers = view.snapshot?.transfers ?? [];
-  const jobs = view.snapshot?.jobs ?? [];
-  const online = view.status === "connected";
-  const sessions = new Map(view.snapshot?.sessions.map((session) => [session.id, session]));
-  const active = transfers.filter((transfer) => transfer.status === "active");
-  const recent = transfers.filter((transfer) =>
-    transfer.status !== "active" && transfer.status !== "paused").slice(-12).reverse();
-  const queue = view.snapshot?.queue ?? [];
-  const saved = new Map(view.snapshot?.resume_entries.map((entry) => [entry.id, entry]));
-  const resuming = new Set(queue.filter((item) => item.kind === "resume").map((item) => item.resume_key));
-  const paused = transfers.filter((transfer) => transfer.status === "paused" && !resuming.has(transfer.resume_key));
-  const pausedKeys = new Set(paused.map((transfer) => transfer.resume_key));
-  // The unsent files of a paused session belong to the card of its paused file.
-  const unsent = new Map(queue.filter((item) => item.state === "paused" && pausedKeys.has(item.resume_key))
-    .map((item) => [item.resume_key, item.file_count ?? 1]));
-  const waiting = queue.filter((item) => item.state === "queued" || !unsent.has(item.resume_key));
-  const names = new Map(peers.map((peer) => [peer.fingerprint, peer.name]));
-  const sends = new Map(jobs.filter((job) => job.kind === "send").map((job) => [job.id, job]));
-  const jobErrors = new Map<string, Set<string>>();
-  const jobsWithTransfers = new Set<string>();
-  for (const transfer of transfers) {
-    const jobId = transfer.id.split(":", 1)[0] ?? transfer.id;
-    jobsWithTransfers.add(jobId);
-    if (!transfer.error) continue;
-    const errors = jobErrors.get(jobId) ?? new Set<string>();
-    errors.add(transfer.error);
-    jobErrors.set(jobId, errors);
-  }
-  const sessionsWithFiles = new Set([
-    ...active.map((transfer) => transfer.session_id),
-    ...(view.snapshot?.pending_requests ?? []).map((request) => request.session_id),
-  ]);
-  const jobsWithSessions = new Set([...sessions.values()].map((session) => session.job_id));
-  const idleSessions = [...sessions.values()].filter((session) => !sessionsWithFiles.has(session.id));
-  const preparing = [...sends.values()].filter((job) =>
-    (job.status === "starting" || job.status === "running") && !jobsWithTransfers.has(job.id)
-    && !jobsWithSessions.has(job.id));
-  const failures = jobs.filter((job) =>
-    // The receiver reports its own status outside the transfer list.
-    job.kind !== "server" && job.status === "failed" && job.error && !jobErrors.get(job.id)?.has(job.error)).slice(-6).reverse();
-
+function FeedGroup({ title, count, actions, children }: PropsWithChildren<{ title: string; count: number; actions?: ReactNode }>) {
+  const heading = useId();
+  if (!count) return null;
   return (
-    <section className="page-section separated" aria-labelledby="transfers-heading">
-      <div className="section-heading"><h2 id="transfers-heading">Transfers</h2></div>
-      {active.length || waiting.length || paused.length || recent.length || preparing.length || idleSessions.length || failures.length ? (
-        <ul className="live-list">
-          {preparing.map((job) => (
-            <li className="live-row" key={job.id}>
-              <ArrowUpRight size={17} aria-hidden="true" />
-              <div className="file-details">
-                <strong>{job.filename ?? "Outgoing session"}</strong>
-                <span>{(job.peer_id && names.get(job.peer_id)) || job.address}</span>
-              </div>
-              <span className="field-note">Connecting</span>
-            </li>
-          ))}
-          {idleSessions.map((session) => (
-            <li className="live-row transfer-row" key={session.id}>
-              <div className="transfer-heading">
-                <strong>{sends.get(session.job_id)?.filename ??
-                  (session.direction === "send" ? "Outgoing session" : "Incoming session")}</strong>
-                <span>{session.peer}</span>
-              </div>
+    <section className="feed-group" aria-labelledby={heading}>
+      <div className="section-heading">
+        <h3 id={heading}>{title} <span className="count">{count}</span></h3>
+        {actions}
+      </div>
+      <ul className="live-list">{children}</ul>
+    </section>
+  );
+}
+
+function ClearQueue({ count, online }: { count: number; online: boolean }) {
+  const [confirming, setConfirming] = useState(false);
+  const { pending, error, run } = useAction();
+  const disabled = !online || pending !== null;
+  if (!confirming) {
+    return <button className="text-button" type="button" disabled={disabled} onClick={() => setConfirming(true)}>Remove all</button>;
+  }
+  return (
+    <div className="button-group confirmation" role="group" aria-label="Remove all waiting transfers">
+      <span className={error ? "error-text" : "field-note"} role={error ? "alert" : undefined}>
+        {error || (count === 1 ? "Remove the waiting transfer?" : `Remove all ${count} waiting transfers?`)}
+      </span>
+      <button className="button" type="button" disabled={disabled} onClick={() => setConfirming(false)}>Keep</button>
+      <button className="button" type="button" disabled={disabled}
+        onClick={() => void run("clear", async () => { await backendApi.clearQueue(); setConfirming(false); })}>
+        {pending ? "Removing…" : "Remove all"}
+      </button>
+    </div>
+  );
+}
+
+function Feed({ snapshot, online, speeds }: { snapshot: Snapshot; online: boolean; speeds: SpeedLog }) {
+  const names = useDeviceNames();
+  const feed = arrangeFeed(snapshot);
+  const jobs = new Map(snapshot.jobs.map((job) => [job.id, job]));
+  const sessions = new Map(snapshot.sessions.map((session) => [session.id, session]));
+  const saved = new Map(snapshot.resume_entries.map((entry) => [entry.id, entry]));
+  const running = feed.connecting.length + feed.idle.length + feed.running.length + feed.active.length;
+  const finished = feed.finished.length + feed.recent.length + feed.failures.length;
+
+  function row(transfer: Transfer) {
+    const fingerprint = transfer.peer_id ?? jobs.get(jobOf(transfer.id))?.peer_id;
+    const paused = transfer.status === "paused";
+    return <TransferRow key={transfer.id} transfer={transfer} online={online}
+      name={(fingerprint && names.get(fingerprint)) || transfer.peer}
+      session={transfer.status === "active" && transfer.session_id ? sessions.get(transfer.session_id) : undefined}
+      entry={paused && transfer.resume_key ? saved.get(transfer.resume_key) : undefined}
+      unsent={paused ? feed.unsent.get(transfer.resume_key) ?? 0 : 0}
+      samples={speeds.get(transfer.id)} />;
+  }
+
+  const operation = (item: Snapshot["operations"][number]) =>
+    <OperationRow key={item.id} operation={item} snapshot={snapshot} names={names} online={online} speeds={speeds} />;
+  const queued = (item: Snapshot["queue"][number]) => <QueuedTransferRow key={item.id} item={item} online={online}
+    peer={names.get(item.peer_id) ?? item.peer_name ?? item.address ?? item.peer_id.slice(0, 12)} />;
+
+  if (!running && !feed.waiting.length && !feed.paused.length && !finished) {
+    return <EmptyState icon={ArrowLeftRight} label="No transfers yet" />;
+  }
+  return (
+    <>
+      <FeedGroup title="Active" count={running}>
+        {feed.running.map(operation)}
+        {feed.connecting.map((job) => (
+          <li className="live-row" key={job.id}>
+            <ArrowUpRight size={17} aria-hidden="true" />
+            <div className="file-details">
+              <strong>{job.filename ?? "Outgoing session"}</strong>
+              <span>{(job.peer_id && names.get(job.peer_id)) || job.address}</span>
+            </div>
+            <span className="field-note">Connecting</span>
+          </li>
+        ))}
+        {feed.idle.map((session) => (
+          <li className="live-row transfer-row" key={session.id}>
+            <div className="transfer-heading">
+              <strong>{jobs.get(session.job_id)?.filename ??
+                (session.direction === "send" ? "Outgoing session" : "Incoming session")}</strong>
+              <span>{session.peer}</span>
+            </div>
+            <div className="row-actions">
               <span className="field-note">
                 {session.awaiting_receiver ? "Waiting for receiver"
                   : session.direction === "receive" ? "Waiting for data" : "Preparing transfer"}
               </span>
               <SessionControls session={session} online={online} />
-            </li>
-          ))}
-          {[...active, ...waiting, ...paused, ...recent].map((transfer) => {
-            if ("state" in transfer) {
-              return <QueuedTransferRow key={transfer.id} item={transfer} online={online}
-                peer={names.get(transfer.peer_id) ?? transfer.peer_name ?? transfer.address} />;
-            }
-            const receiving = transfer.direction === "receive";
-            const job = sends.get(transfer.id.split(":", 1)[0] ?? transfer.id);
-            const fingerprint = transfer.peer_id ?? job?.peer_id;
-            const name = fingerprint && names.get(fingerprint);
-            const progress = progressValue(transfer.percentage);
-            const status = transferStatus(transfer);
-            const moving = status === "Transferring";
-            const session = transfer.status === "active" && transfer.session_id
-              ? sessions.get(transfer.session_id) : undefined;
-            const entry = transfer.status === "paused" && transfer.resume_key
-              ? saved.get(transfer.resume_key) : undefined;
-            const left = transfer.status === "paused" ? unsent.get(transfer.resume_key) ?? 0 : 0;
-            const Icon = receiving ? ArrowDownLeft : ArrowUpRight;
-            return (
-              <li className="live-row transfer-row" key={transfer.id}>
-                <div className="transfer-heading">
-                  <strong title={transfer.filename}>{transfer.filename}</strong>
-                  <span>{status}</span>
-                </div>
-                {progress !== undefined && !transfer.awaiting_receiver && (
-                  <progress aria-label={`Progress for ${transfer.filename}`} max={100} value={progress} />
-                )}
-                <div className="transfer-heading">
-                  <span title={transfer.peer}>
-                    <Icon size={13} aria-hidden="true" /> {receiving ? "From " : "To "}{name || transfer.peer}
-                  </span>
-                  <span>{transfer.file_count !== null && `${formatFilesDone(transfer.files_done, transfer.file_count)} · `}{formatBytes(transfer.transferred_bytes)} / {formatBytes(transfer.total_bytes)} · {formatProgress(progress)}</span>
-                </div>
-                {moving && <span className="field-note">{formatSpeed(transfer.speed_bps)} · ETA {formatEta(transfer.eta_seconds, transfer.speed_bps)}</span>}
-                {transfer.error && <p className="error-text">{transfer.error}</p>}
-                {session && <SessionControls session={session} online={online} />}
-                {left > 0 && <span className="field-note">{formatFiles(left)} of this session not sent yet</span>}
-                {entry && !receiving && !entry.source_available && !entry.awaiting_receipt && (
-                  <span className="field-note">The source is missing or unavailable.</span>
-                )}
-                {entry && <SavedTransferControls item={entry} online={online} unsent={left} />}
-                <OpenLocation transfer={transfer} />
-              </li>
-            );
-          })}
-          {failures.map((job) => (
-            <li className="live-row transfer-row" key={job.id}>
-              <div className="transfer-heading">
-                <strong>{job.filename ?? (job.kind === "send" ? "Outgoing session" : "Discovery")}</strong>
-                <span>Failed</span>
-              </div>
-              {job.address && <span className="field-note">{(job.peer_id && names.get(job.peer_id)) || job.address}</span>}
-              <p className="error-text">{job.error}</p>
-            </li>
-          ))}
-        </ul>
-      ) : (
-        <EmptyState icon={ArrowLeftRight} label={view.status === "connected" ? "No transfers yet" : "Connect to view transfers."} />
-      )}
+            </div>
+          </li>
+        ))}
+        {feed.active.map(row)}
+      </FeedGroup>
+      <FeedGroup title="Waiting" count={feed.waiting.length}
+        actions={<ClearQueue count={feed.waiting.length} online={online} />}>
+        {feed.waiting.map(queued)}
+      </FeedGroup>
+      <FeedGroup title="Paused" count={feed.paused.length}>
+        {feed.paused.map((item) => "state" in item ? queued(item) : row(item))}
+      </FeedGroup>
+      <FeedGroup title="Recent" count={finished}>
+        {feed.finished.map(operation)}
+        {feed.recent.map(row)}
+        {feed.failures.map((job) => (
+          <li className="live-row transfer-row" key={job.id}>
+            <div className="transfer-heading">
+              <strong>{job.filename ?? (job.kind === "send" ? "Outgoing session" : "Discovery")}</strong>
+              <span className="transfer-status" data-status="failed">Failed</span>
+            </div>
+            {(job.peer_id || job.address) && (
+              <span className="field-note">{(job.peer_id && names.get(job.peer_id)) || job.address}</span>
+            )}
+            <p className="error-text">{job.error}</p>
+          </li>
+        ))}
+      </FeedGroup>
+    </>
+  );
+}
+
+export function TransferFeed({ view, speeds }: { view: BackendView; speeds: SpeedLog }) {
+  return (
+    <section className="page-section separated" aria-labelledby="transfers-heading">
+      <div className="section-heading"><h2 id="transfers-heading">Transfers</h2></div>
+      {view.snapshot ? <Feed snapshot={view.snapshot} online={view.status === "connected"} speeds={speeds} />
+        : <EmptyState icon={ArrowLeftRight} label="Connect to view transfers." />}
     </section>
   );
 }

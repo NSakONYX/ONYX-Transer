@@ -2,8 +2,17 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { connectionNotice } from "./src/services/connection.ts";
-import { formatBytes, formatEta, formatFiles, formatFilesDone, formatProgress, formatSpeed, progressValue } from "./src/services/format.ts";
-import { authenticatedPeers, findDestination, groupDiscovered, mergeFiles, parseLimit, queueNote, removeFile, sendBlocker, shownInFeed, skipsMore, takenNote, transferStatus } from "./src/services/transfers.ts";
+import { byteAxis, countAxis, labelledPeriods, periodLabel } from "./src/services/charts.ts";
+import {
+  deviceNames, groupNote, olderNote, pairedDevices, parseSize, recipientNote, searchDevices, splitSize, toggleRecipients,
+} from "./src/services/devices.ts";
+import { formatBytes, formatDuration, formatEta, formatFiles, formatFilesDone, formatProgress, formatSpeed, progressValue } from "./src/services/format.ts";
+import { elapsedSeconds, emptyFilter, historyType, isFiltered } from "./src/services/history.ts";
+import { MAX_SAMPLES, SpeedLog } from "./src/services/speed.ts";
+import {
+  arrangeFeed, authenticatedPeers, groupDiscovered, isMoving, isUnfinished, localCandidates, mergeFiles, operationNote, parseLimit,
+  queueNote, recipientProgress, removeFile, savedShare, sendBlocker, shownInFeed, skipsMore, stepProgress, takenNote, transferStatus,
+} from "./src/services/transfers.ts";
 
 const file = (id, path, bytes = 0) => ({ id, path, name: "Zażółć.txt", bytes, error: null, folder: null });
 const folder = (id, skipped = 0) => ({ ...file(id, id, 10), folder: { files: 3, skipped, skipped_paths: [] } });
@@ -21,31 +30,81 @@ test("adds one or multiple files, deduplicates aliases and removes by ID", () =>
   assert.deepEqual(mergeFiles(files, [deleted]), [second, deleted]);
 });
 
-test("only paired identities with a local address are selectable", () => {
-  const peers = [{ fingerprint: "paired", name: "Trusted" }];
-  const device = { peer_id: "paired", name: "UDP label", address: "192.168.1.1:7878", receiver_available: true };
-  assert.equal(findDestination("paired", [device], peers), device);
-  assert.equal(findDestination("paired", [{ ...device, address: "8.8.8.8:7878" }], peers), undefined);
-  assert.equal(findDestination("paired", [device], []), undefined);
-  assert.equal(findDestination("paired", [{ ...device, peer_id: "other" }], peers), undefined);
-  assert.equal(findDestination("paired", [{ ...device, address: "127.0.0.1:0" }], peers), undefined);
-  assert.equal(findDestination("paired", [{ ...device, receiver_available: false }], peers), undefined);
-  assert.equal(findDestination("paired", [], peers), undefined);
-  assert.equal(sendBlocker("connected", [file("first", "/first")], device), null);
-  assert.match(sendBlocker("reconnecting", [file("first", "/first")], device), /backend/);
-  assert.match(sendBlocker("connected", [file("first", "/first")], undefined), /paired device/);
-  assert.match(sendBlocker("connected", Array(257).fill(file("first", "/first")), device), /256/);
-  assert.match(sendBlocker("connected", [{ ...file("first", "/first"), error: "Missing" }], device), /file errors/);
+const peers = [{ fingerprint: "a", name: "LAPTOP" }, { fingerprint: "b", name: "DESKTOP" }, { fingerprint: "c", name: "NAS" }];
+const profile = (fingerprint, changes = {}) => ({ fingerprint, alias: null, favorite: false, address: null, folder_updates: null, ...changes });
+const announced = (peer_id, address, changes = {}) => ({ peer_id, name: "UDP label", address, receiver_available: true, ...changes });
+const state = (changes = {}) => ({
+  devices: [], device_profiles: [], jobs: [], transfers: [], sessions: [], queue: [], operations: [], pending_requests: [],
+  settings: { automatic_discovery: true }, ...changes,
+});
+
+test("a transfer needs valid files and at least one device", () => {
+  assert.equal(sendBlocker("connected", [file("first", "/first")], 1), null);
+  assert.match(sendBlocker("reconnecting", [file("first", "/first")], 1), /backend/);
+  assert.match(sendBlocker("connected", [], 1), /Add files/);
+  assert.match(sendBlocker("connected", [file("first", "/first")], 0), /at least one device/);
+  assert.match(sendBlocker("connected", [file("first", "/first")], 33), /up to 32 devices/);
+  assert.match(sendBlocker("connected", Array(257).fill(file("first", "/first")), 1), /256/);
+  assert.match(sendBlocker("connected", [{ ...file("first", "/first"), error: "Missing" }], 1), /file errors/);
+});
+
+test("only trusted devices are listed, and only a local address makes them available", () => {
+  const found = (devices, changes) => pairedDevices(peers.slice(0, 1), state({ devices, ...changes }))[0];
+  assert.equal(found([announced("a", "192.168.1.1:7878")]).availability, "available");
+  assert.equal(found([announced("a", "8.8.8.8:7878")]).availability, "not_receiving");
+  assert.equal(found([announced("a", "192.168.1.1:7878", { receiver_available: false })]).availability, "not_receiving");
+  assert.equal(found([announced("other", "192.168.1.1:7878")]).availability, "away");
+  // Without discovery, a missing announcement says nothing.
+  assert.equal(found([], { settings: { automatic_discovery: false } }).availability, "unknown");
+  assert.equal(found([], { device_profiles: [profile("a", { address: "192.168.1.7:7878" })] }).address, "192.168.1.7:7878");
+  assert.deepEqual(pairedDevices([], state({ devices: [announced("a", "192.168.1.1:7878")] })), []);
+});
+
+test("favorites come first, and an alias never hides the real name", () => {
+  const devices = pairedDevices(peers, state({
+    devices: [announced("b", "192.168.1.2:7878")],
+    device_profiles: [profile("c", { favorite: true, alias: "Backup" }), profile("gone", { alias: "Removed" })],
+  }));
+  assert.deepEqual(devices.map((device) => device.name), ["Backup", "DESKTOP", "LAPTOP"]);
+  assert.equal(devices[0].realName, "NAS");
+  assert.deepEqual(searchDevices(devices, "nas").map((device) => device.fingerprint), ["c"]);
+  assert.deepEqual(searchDevices(devices, " BACK ").map((device) => device.fingerprint), ["c"]);
+  assert.deepEqual([...deviceNames(peers, [profile("c", { alias: "Backup" }), profile("gone", { alias: "Removed" })])],
+    [["a", "LAPTOP"], ["b", "DESKTOP"], ["c", "Backup"]]);
+});
+
+test("devices and groups select every recipient once", () => {
+  assert.deepEqual(toggleRecipients(["a"], ["a", "b"]), ["a", "b"]);
+  assert.deepEqual(toggleRecipients(["a", "b", "c"], ["a", "b"]), ["c"]);
+  assert.deepEqual(toggleRecipients([], ["a"]), ["a"]);
+  const devices = pairedDevices(peers, state({ devices: [announced("a", "192.168.1.1:7878")],
+    device_profiles: [profile("b", { folder_updates: false })] }));
+  assert.equal(groupNote({ id: "1", name: "Office", members: ["a", "b"] }, devices), "2 devices · 1 available");
+  assert.equal(groupNote({ id: "1", name: "Office", members: [] }, devices), "No devices");
+  const [available, ...rest] = devices;
+  assert.equal(recipientNote([available]), null);
+  assert.match(recipientNote([available, rest[0]]), /DESKTOP is not available now/);
+  assert.match(recipientNote(devices), /^2 devices are not available/);
+  assert.match(olderNote(devices), /^DESKTOP did not support/);
+  assert.equal(olderNote([available]), null);
+});
+
+test("size limits have a unit and a range", () => {
+  assert.equal(parseSize("1.5", "GiB"), 1.5 * 1024 ** 3);
+  assert.deepEqual(splitSize(1024 ** 3), { value: "1", unit: "GiB" });
+  assert.deepEqual(splitSize(200 * 1024 ** 2), { value: "200", unit: "MiB" });
+  for (const [value, unit] of [["", "MiB"], ["0", "MiB"], ["-1", "GiB"], ["1025", "GiB"], ["many", "MiB"]]) {
+    assert.throws(() => parseSize(value, unit), /between 1 MiB and 1024 GiB/);
+  }
 });
 
 test("files with the same name need separate sessions", () => {
-  const device = { peer_id: "paired", name: "UDP label", address: "192.168.1.1:7878", receiver_available: true };
   const named = (id, name) => ({ ...file(id, id), name });
   const same = [named("/a/notes.txt", "notes.txt"), named("/b/notes.txt", "notes.txt")];
-  assert.match(sendBlocker("connected", same, device), /named “notes.txt”/);
-  assert.equal(sendBlocker("connected", [same[0], named("/b/Notes.txt", "Notes.txt")], device), null);
+  assert.match(sendBlocker("connected", same, 1), /named “notes.txt”/);
+  assert.equal(sendBlocker("connected", [same[0], named("/b/Notes.txt", "Notes.txt")], 1), null);
   // A folder arrives in its own session and gets a free name.
-  assert.equal(sendBlocker("connected", [same[0], { ...folder("b"), name: "notes.txt" }], device), null);
+  assert.equal(sendBlocker("connected", [same[0], { ...folder("b"), name: "notes.txt" }], 1), null);
 });
 
 test("existing files are named until another folder is chosen", () => {
@@ -56,17 +115,16 @@ test("existing files are named until another folder is chosen", () => {
 });
 
 test("folders are sent beside files, each in its own session", () => {
-  const device = { peer_id: "paired", name: "UDP label", address: "192.168.1.1:7878", receiver_available: true };
   const mixed = mergeFiles([file("first", "/first")], [folder("a"), folder("b")]);
   assert.equal(mixed.length, 3);
   // Sessions above the limit wait in the queue.
-  assert.equal(sendBlocker("connected", mixed, device), null);
+  assert.equal(sendBlocker("connected", mixed, 1), null);
   const folders = Array.from({ length: 17 }, (_, index) => folder(`${index}`));
-  assert.equal(sendBlocker("connected", folders.slice(1), device), null);
-  assert.match(sendBlocker("connected", folders, device), /up to 16 folders/);
+  assert.equal(sendBlocker("connected", folders.slice(1), 1), null);
+  assert.match(sendBlocker("connected", folders, 1), /up to 16 folders/);
   // The number of files in a folder does not count towards a session of files.
   const loose = Array.from({ length: 256 }, (_, index) => ({ ...file(`${index}`, `/${index}`), name: `${index}` }));
-  assert.equal(sendBlocker("connected", [...loose, folder("a")], device), null);
+  assert.equal(sendBlocker("connected", [...loose, folder("a")], 1), null);
 
   assert.equal(skipsMore([folder("a", 1)], [folder("a", 1)]), false);
   assert.equal(skipsMore([folder("a", 1)], [folder("a", 2)]), true);
@@ -102,7 +160,9 @@ test("paused and queued transfers are told apart and shown once", () => {
 
   const queued = { state: "queued", kind: "resume", position: 2, waiting: "session", resume_key: "s-2" };
   assert.equal(queueNote(queued), "Position 2 · Waiting for a free session");
-  assert.equal(queueNote({ ...queued, waiting: "device" }), "Position 2 · Waiting for the device");
+  assert.equal(queueNote({ ...queued, waiting: "device" }), "Position 2 · The device is not available");
+  assert.equal(queueNote({ ...queued, waiting: "earlier" }), "Position 2 · Waiting for earlier transfers");
+  assert.equal(queueNote({ ...queued, waiting: null }), "Position 2 · Starting soon");
   assert.equal(queueNote({ ...queued, state: "paused", position: null, waiting: null }), "Not sent yet");
   const interrupted = { ...transfer, status: "interrupted", resume_key: "s-3" };
   const rest = { ...queued, state: "paused", kind: "files", resume_key: "s-4" };
@@ -134,7 +194,6 @@ test("100 percent remains active until the terminal backend event", () => {
 
 
 test("discovery groups observations by fingerprint and keeps all usable addresses", () => {
-  const trusted = [{ fingerprint: "a", name: "Same name" }, { fingerprint: "b", name: "Same name" }];
   const reports = [
     { peer_id: "a", name: "UDP label", address: "192.168.1.7:7878", receiver_available: true },
     { peer_id: "a", name: "UDP label", address: "192.168.1.5:7878", receiver_available: true },
@@ -143,11 +202,8 @@ test("discovery groups observations by fingerprint and keeps all usable addresse
   const grouped = groupDiscovered([...reports, reports[0]]);
   assert.equal(grouped.size, 2);
   assert.deepEqual(grouped.get("a"), reports.slice(0, 2));
-  assert.equal(findDestination("a", reports, trusted), reports[0]);
-  assert.equal(findDestination("a", reports, trusted, reports[1].address), reports[1]);
-  assert.equal(findDestination("a", [reports[1], reports[2]], trusted, reports[0].address), reports[1]);
-  assert.equal(findDestination("a", reports, [trusted[1]]), undefined);
-  assert.equal(findDestination("a", [{ ...reports[0], address: "8.8.8.8:7878" }], trusted), undefined);
+  assert.deepEqual(localCandidates("a", reports), reports.slice(0, 2));
+  assert.deepEqual(localCandidates("a", [{ ...reports[0], address: "8.8.8.8:7878" }]), []);
 });
 
 
@@ -175,4 +231,105 @@ test("the connection status is hidden while connected and offers a restart after
   const reason = "The local backend exited. You can restart it.";
   assert.deepEqual(connectionNotice({ status: "error", message: reason }), { text: reason, failed: true });
   assert.ok(connectionNotice({ status: "error", message: null }).text);
+});
+
+const running = (changes) => ({
+  id: "job:1", session_id: "session", resume_key: null, filename: "a.txt", direction: "send", peer: "LAPTOP", peer_id: "a",
+  total_bytes: 100, transferred_bytes: 40, percentage: 40, speed_bps: 5, status: "active", error: null, awaiting_receiver: false,
+  file_count: null, operation_id: null, phase: null, ...changes,
+});
+
+test("local steps of a folder update never look like a network transfer", () => {
+  const copying = running({ file_count: 3, phase: { name: "copying", done_bytes: 30, total_bytes: 60 } });
+  assert.equal(transferStatus(copying), "Copying identical files locally");
+  assert.equal(isMoving(copying), false);
+  assert.equal(stepProgress(copying), 50);
+  assert.equal(stepProgress({ ...copying, phase: { name: "analysing", done_bytes: 0, total_bytes: 0 } }), null);
+  assert.equal(stepProgress(running()), 40);
+  assert.equal(isMoving(running()), true);
+  assert.equal(isMoving(running({ awaiting_receiver: true })), false);
+  assert.equal(savedShare({ identical_bytes: 75, needed_bytes: 25 }), 75);
+  assert.equal(savedShare({ identical_bytes: 0, needed_bytes: 0 }), 0);
+
+  const log = new SpeedLog();
+  log.record([copying], 0);
+  assert.deepEqual(log.get("job:1"), []);
+  for (let second = 0; second < MAX_SAMPLES + 5; second += 1) log.record([running()], second * 1000);
+  log.record([running()], (MAX_SAMPLES + 4) * 1000 + 100);
+  assert.equal(log.get("job:1").length, MAX_SAMPLES);
+  assert.equal(log.get("job:1").at(-1).time, (MAX_SAMPLES + 4) * 1000);
+  log.record([], 0);
+  assert.deepEqual(log.get("job:1"), []);
+});
+
+test("transfers to several devices appear once, in their operation", () => {
+  const part = (id, peer_id, status) => ({ id, peer_id, kind: "files", mode: null, filename: "a.txt", status, error: null });
+  const operation = {
+    id: "operation", label: "a.txt", recipients: ["a", "b", "c"], update: false,
+    parts: [part("one", "a", "active"), part("two", "b", "queued"), part("three", "c", "completed")],
+  };
+  const queued = { id: "two", state: "queued", kind: "files", resume_key: null, operation_id: "operation" };
+  const alone = running({ id: "other:1", session_id: "other" });
+  const snapshot = state({
+    operations: [operation],
+    transfers: [running({ id: "one:1", operation_id: "operation" }), alone],
+    jobs: [
+      { id: "one", kind: "send", status: "running", operation_id: "operation" },
+      { id: "new", kind: "send", status: "starting", operation_id: null },
+    ],
+    sessions: [{ id: "session", job_id: "one" }, { id: "other", job_id: "other" }],
+    queue: [queued],
+  });
+  const feed = arrangeFeed(snapshot);
+  assert.deepEqual(feed.running, [operation]);
+  assert.deepEqual(feed.active, [alone]);
+  assert.deepEqual(feed.waiting, [queued]);
+  assert.deepEqual(feed.connecting.map((job) => job.id), ["new"]);
+  assert.deepEqual(feed.idle, []);
+  assert.deepEqual(feed.finished, []);
+
+  const recipients = recipientProgress(operation, snapshot);
+  assert.deepEqual(recipients.map(({ status, progress }) => [status, progress]), [["active", 40], ["queued", 0], ["completed", 100]]);
+  assert.equal(operationNote(recipients), "1 completed · 1 active · 1 waiting");
+  assert.equal(isUnfinished(operation), true);
+  // A dismissed operation leaves its transfers in the list.
+  assert.equal(arrangeFeed({ ...snapshot, operations: [] }).active.length, 2);
+});
+
+test("a paused session shows its unsent files with the paused file", () => {
+  const paused = running({ status: "paused", resume_key: "s-1", session_id: null });
+  const rest = { id: "rest", state: "paused", kind: "files", resume_key: "s-1", file_count: 4, operation_id: null };
+  const other = { ...rest, id: "other", resume_key: null };
+  const feed = arrangeFeed(state({ transfers: [paused], queue: [rest, other] }));
+  assert.deepEqual(feed.paused, [other, paused]);
+  assert.equal(feed.unsent.get("s-1"), 4);
+  assert.deepEqual(feed.waiting, []);
+});
+
+test("history entries without a measurement stay empty", () => {
+  assert.equal(elapsedSeconds({ started_at: "2026-01-01T10:00:00+00:00", finished_at: "2026-01-01T11:01:05+00:00" }), 3665);
+  assert.equal(elapsedSeconds({ started_at: "2026-01-01T10:00:00+00:00", finished_at: null }), null);
+  assert.equal(formatDuration(3665), "1 h 1 min 5 s");
+  assert.equal(formatDuration(null), "—");
+  assert.equal(historyType({ mode: "update", file_count: 2 }), "Smart Folder Update");
+  assert.equal(historyType({ mode: null, file_count: null }), "File");
+  assert.equal(isFiltered(emptyFilter), false);
+  assert.equal(isFiltered({ ...emptyFilter, first: "2026-01-01" }), true);
+});
+
+test("chart axes cover their values with round labels", () => {
+  assert.deepEqual(countAxis(0).values, [0, 1]);
+  assert.deepEqual(countAxis(7).values, [0, 2, 4, 6, 8]);
+  assert.deepEqual(byteAxis(0).labels, ["0", "1 MiB"]);
+  for (const maximum of [1, 900, 1500, 1024 ** 2, 3.7 * 1024 ** 3, 12 * 1024 ** 4]) {
+    const { values, labels } = byteAxis(maximum);
+    assert.ok(values.at(-1) >= maximum && values.length <= 7, `${maximum}: ${values}`);
+    assert.equal(new Set(labels).size, labels.length);
+  }
+  assert.match(byteAxis(3.7 * 1024 ** 3).labels.at(-1), /GiB$/);
+  assert.equal(periodLabel("2026-12-25T09", "hour"), "09:00");
+  assert.equal(periodLabel("2026-12", "month"), "Dec 2026");
+  assert.equal(periodLabel("2026-12-25", "day"), "Dec 25");
+  assert.deepEqual(labelledPeriods(4, 1000), [0, 1, 2, 3]);
+  assert.ok(labelledPeriods(30, 600).length <= 9);
 });

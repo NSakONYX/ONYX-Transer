@@ -1,7 +1,7 @@
 import { open } from "@tauri-apps/plugin-dialog";
 import { Check } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
-import type { FormEvent } from "react";
+import { useEffect, useId, useRef, useState } from "react";
+import type { FormEvent, PropsWithChildren } from "react";
 import { productName, version } from "../../src-tauri/tauri.conf.json";
 import { useTheme } from "../context/ThemeProvider";
 import { useBackend } from "../context/BackendProvider";
@@ -30,6 +30,18 @@ const limits = [
   { field: "receive_limit", label: "Receive limit (MiB/s)" },
 ] as const;
 
+type Toggle = "automatic_discovery" | "incoming_pairing" | "incoming_transfers" | "notifications" | "minimize_to_tray";
+
+function Section({ title, first = false, children }: PropsWithChildren<{ title: string; first?: boolean }>) {
+  const heading = useId();
+  return (
+    <section className={first ? "page-section" : "page-section separated"} aria-labelledby={heading}>
+      <div className="section-heading"><h2 id={heading}>{title}</h2></div>
+      {children}
+    </section>
+  );
+}
+
 function toDraft(settings: Settings): Draft {
   return {
     ...settings,
@@ -43,7 +55,7 @@ function settingsKey(settings: Settings | undefined): string {
   return settings ? JSON.stringify([
     settings.device_name, settings.receive_directory, settings.max_outgoing_sessions,
     settings.automatic_discovery, settings.incoming_pairing, settings.incoming_transfers,
-    settings.notifications, settings.send_limit, settings.receive_limit,
+    settings.notifications, settings.minimize_to_tray, settings.send_limit, settings.receive_limit,
   ]) : "";
 }
 
@@ -56,6 +68,7 @@ export function SettingsPage() {
   const [saved, setSaved] = useState<{ connection: number; before: string; settings: Settings } | null>(null);
   const [notice, setNotice] = useState<{ kind: "success" | "error"; text: string } | null>(null);
   const [permission, setPermission] = useState<NotificationPermission | null>(null);
+  const [tray, setTray] = useState<boolean | null>(null);
   const operation = useRef(false);
   const [pending, setPending] = useState<"choose" | "save" | null>(null);
 
@@ -75,9 +88,11 @@ export function SettingsPage() {
     values.incoming_pairing !== baseline.incoming_pairing ||
     values.incoming_transfers !== baseline.incoming_transfers ||
     values.notifications !== baseline.notifications ||
+    values.minimize_to_tray !== baseline.minimize_to_tray ||
     limits.some(({ field }) => values[field] !== baseline[field])
   );
   const online = view.status === "connected" && !!settings;
+  const disabled = !online || pending !== null;
 
   useEffect(() => {
     if (saved && !acknowledged) setSaved(null);
@@ -98,6 +113,12 @@ export function SettingsPage() {
       current = false;
       window.removeEventListener("focus", check);
     };
+  }, []);
+
+  useEffect(() => {
+    let current = true;
+    backendApi.hasTray().then((value) => { if (current) setTray(value); }, () => undefined);
+    return () => { current = false; };
   }, []);
 
   function edit(changes: Partial<Draft>) {
@@ -164,63 +185,45 @@ export function SettingsPage() {
     });
   }
 
+  function toggle(field: Toggle, label: string, note?: string, blocked = false) {
+    const id = field.replaceAll("_", "-");
+    return (
+      <>
+        <div className="settings-row">
+          <label htmlFor={id}>{label}</label>
+          <input id={id} className="settings-checkbox" type="checkbox" aria-describedby={note && `${id}-note`}
+            checked={values?.[field] ?? false} disabled={disabled || blocked}
+            onChange={(event) => edit({ [field]: event.currentTarget.checked })} />
+        </div>
+        {note && <p className="field-note settings-note" id={`${id}-note`}>{note}</p>}
+      </>
+    );
+  }
+
   return (
     <>
       <header className="page-header"><h1>Settings</h1></header>
       <form onSubmit={saveSettings}>
-        <section className="page-section" aria-labelledby="device-settings-heading">
-          <div className="section-heading"><h2 id="device-settings-heading">Device</h2></div>
+        <Section title="General" first>
           <div className="settings-row">
             <label htmlFor="device-name">Device name</label>
             <input id="device-name" value={values?.device_name ?? ""} placeholder="Unavailable offline"
-              required maxLength={64} pattern="[a-zA-Z0-9._\-]+" disabled={!online || pending !== null}
+              required maxLength={64} pattern="[a-zA-Z0-9._\-]+" disabled={disabled}
               onChange={(event) => edit({ device_name: event.currentTarget.value })} />
           </div>
-          <div className="settings-row">
-            <label htmlFor="automatic-discovery">Automatic LAN discovery</label>
-            <input id="automatic-discovery" className="settings-checkbox" type="checkbox"
-              checked={values?.automatic_discovery ?? false} disabled={!online || pending !== null}
-              onChange={(event) => edit({ automatic_discovery: event.currentTarget.checked })} />
-          </div>
-          <div className="settings-row">
-            <label htmlFor="incoming-pairing">Allow incoming LAN pairing requests</label>
-            <input id="incoming-pairing" className="settings-checkbox" type="checkbox"
-              checked={values?.incoming_pairing ?? false} disabled={!online || pending !== null}
-              onChange={(event) => edit({ incoming_pairing: event.currentTarget.checked })} />
-          </div>
-          <div className="settings-row">
-            <label htmlFor="notifications">Notify me about incoming requests</label>
-            <input id="notifications" className="settings-checkbox" type="checkbox" aria-describedby="notifications-note"
-              checked={values?.notifications ?? false} disabled={!online || pending !== null}
-              onChange={(event) => edit({ notifications: event.currentTarget.checked })} />
-          </div>
-          <p className="field-note" id="notifications-note">
-            {values?.notifications && permission && permission !== "allowed" ? permissionNotes[permission]
-              : "Shown while the window is minimized or in the background. You still answer every request in the app."}
-          </p>
+          {toggle("automatic_discovery", "Automatic LAN discovery")}
+          {toggle("incoming_pairing", "Allow incoming LAN pairing requests")}
+          {toggle("minimize_to_tray", "Minimize to tray", tray === false
+            ? "Your desktop has no area for tray icons, so the window stays in the taskbar."
+            : "A minimized window hides behind the tray icon. Transfers, the queue and receiving continue. Closing the window still quits.",
+          tray === false && !values?.minimize_to_tray)}
           {snapshot?.pairing.listener_error && <p className="error-text" role="status">{snapshot.pairing.listener_error}</p>}
-        </section>
-        <section className="page-section separated" aria-labelledby="transfer-settings-heading">
-          <div className="section-heading"><h2 id="transfer-settings-heading">Transfers</h2></div>
-          <div className="settings-row">
-            <label htmlFor="incoming-transfers">Allow incoming transfers</label>
-            <input id="incoming-transfers" className="settings-checkbox" type="checkbox"
-              checked={values?.incoming_transfers ?? false} disabled={!online || pending !== null}
-              onChange={(event) => edit({ incoming_transfers: event.currentTarget.checked })} />
-          </div>
-          <div className="settings-row">
-            <label htmlFor="receive-directory">Receive directory</label>
-            <div className="directory-field">
-              <input id="receive-directory" value={values?.receive_directory ?? ""} placeholder="Unavailable offline"
-                required title={values?.receive_directory} disabled={!online || pending !== null}
-                onChange={(event) => edit({ receive_directory: event.currentTarget.value })} />
-              <button className="button" type="button" disabled={!online || pending !== null} onClick={chooseFolder}>Browse</button>
-            </div>
-          </div>
+        </Section>
+        <Section title="Transfers">
           <div className="settings-row">
             <label htmlFor="outgoing-sessions">Maximum outgoing sessions</label>
             <input id="outgoing-sessions" type="number" min={1} max={16} step={1} required
-              value={values?.max_outgoing_sessions ?? ""} placeholder="Unavailable offline" disabled={!online || pending !== null}
+              value={values?.max_outgoing_sessions ?? ""} placeholder="Unavailable offline" disabled={disabled}
               onChange={(event) => edit({ max_outgoing_sessions: event.currentTarget.value })} />
           </div>
           {limits.map(({ field, label }) => (
@@ -228,27 +231,43 @@ export function SettingsPage() {
               <label htmlFor={field}>{label}</label>
               <input id={field} type="number" min={1} max={MAX_BANDWIDTH} step={1} aria-describedby="limits-note"
                 value={values?.[field] ?? ""} placeholder={online ? "Unlimited" : "Unavailable offline"}
-                disabled={!online || pending !== null}
-                onChange={(event) => edit({ [field]: event.currentTarget.value })} />
+                disabled={disabled} onChange={(event) => edit({ [field]: event.currentTarget.value })} />
             </div>
           ))}
           <p className="field-note" id="limits-note">
-            All transfers in one direction share its limit. Leave a field empty for no limit.
+            All transfers in one direction share its limit, also those to several devices. Leave a field empty for no limit.
           </p>
-          <div className="settings-actions">
-            {notice && <span className={notice.kind === "error" ? "error-text" : "field-note"}
-              role={notice.kind === "error" ? "alert" : "status"}>{notice.text}</span>}
-            {dirty && !notice && <span className="field-note" role="status">Unsaved changes</span>}
-            <button className="button" type="button" disabled={!draft || pending !== null}
-              onClick={() => { setDraft(null); setNotice(null); }}>Cancel</button>
-            <button className="button primary-button" type="submit" disabled={!online || !dirty || pending !== null}>
-              {pending === "save" ? "Saving\u2026" : "Save changes"}
-            </button>
+        </Section>
+        <Section title="Receiving">
+          {toggle("incoming_transfers", "Allow incoming transfers")}
+          <div className="settings-row">
+            <label htmlFor="receive-directory">Receive directory</label>
+            <div className="directory-field">
+              <input id="receive-directory" value={values?.receive_directory ?? ""} placeholder="Unavailable offline"
+                required title={values?.receive_directory} disabled={disabled}
+                onChange={(event) => edit({ receive_directory: event.currentTarget.value })} />
+              <button className="button" type="button" disabled={disabled} onClick={chooseFolder}>Browse</button>
+            </div>
           </div>
-        </section>
+          <p className="field-note">A folder for a single device and Auto-Accept are in its profile on the Devices page.</p>
+        </Section>
+        <Section title="Notifications">
+          {toggle("notifications", "Notify me about incoming requests", values?.notifications && permission && permission !== "allowed"
+            ? permissionNotes[permission]
+            : "Shown while the window is minimized or in the background. Requests that need your approval are answered in the app.")}
+        </Section>
+        <div className="settings-actions">
+          {notice && <span className={notice.kind === "error" ? "error-text" : "field-note"}
+            role={notice.kind === "error" ? "alert" : "status"}>{notice.text}</span>}
+          {dirty && !notice && <span className="field-note" role="status">Unsaved changes</span>}
+          <button className="button" type="button" disabled={!draft || pending !== null}
+            onClick={() => { setDraft(null); setNotice(null); }}>Cancel</button>
+          <button className="button primary-button" type="submit" disabled={!online || !dirty || pending !== null}>
+            {pending === "save" ? "Saving\u2026" : "Save changes"}
+          </button>
+        </div>
       </form>
-      <section className="page-section separated" aria-labelledby="appearance-heading">
-        <div className="section-heading"><h2 id="appearance-heading">Appearance</h2></div>
+      <Section title="Appearance">
         <fieldset className="theme-options">
           <legend className="visually-hidden">Color theme</legend>
           {themes.map(({ id, label }) => (
@@ -274,16 +293,15 @@ export function SettingsPage() {
             </label>
           ))}
         </fieldset>
-      </section>
-      <section className="page-section separated" aria-labelledby="about-heading">
-        <div className="section-heading"><h2 id="about-heading">About</h2></div>
+      </Section>
+      <Section title="About">
         <div className="settings-about"><strong>{productName}</strong><span>Version {version}</span></div>
         <dl className="about-status">
           <dt>Local backend</dt><dd>{backendStatusLabels[view.status]}</dd>
           <dt>File receiver</dt><dd>{receiver ? receiverStatusLabels[receiver.status] : "Unavailable"}
             {receiver?.error && <span className="error-text">{receiver.error}</span>}</dd>
         </dl>
-      </section>
+      </Section>
     </>
   );
 }

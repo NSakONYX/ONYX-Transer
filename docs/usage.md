@@ -7,19 +7,77 @@ Install the desktop application using the [installation guide](installation.md),
 1. In **Devices**, find the other computer under **Discovered devices** and select **Pair device**.
 2. On the other computer, accept the pairing request. Read the eight-digit code and enter it on the first computer within two minutes. Use a private channel or read the code directly from the other screen.
 3. After verification, select **Confirm** on the first computer and then **Confirm** on the other computer. Both devices save trust in their profiles.
-4. Choose **Use for transfer** or select the device in **Transfer**. It is available while the other app is open and allows incoming transfers. The recipient must accept each incoming transfer in the dialog that opens on any tab. If a device has multiple discovered addresses, choose one in **Details** or **Transfer**.
+4. Choose **Send** next to the device or select it in **Transfer**. It is available while the other app is open and allows incoming transfers. The recipient must accept each incoming transfer in the dialog that opens on any tab, unless the recipient has set up [Auto-Accept](#accept-transfers-automatically) for your device.
 
 The pairing panel appears on every tab. **Allow incoming LAN pairing requests** in **Settings** controls the pairing listener. The file receiver and incoming pairing have separate settings.
 
+### Connect by IP
+
+If automatic discovery is off or does not reach a computer, select **Connect by IP** in **Devices** and enter its local IPv4 address, for example `192.168.1.20`. The attempt can be cancelled and ends on its own after a few seconds. The result is one of these:
+
+- **Paired device found**: the device has proved the identity from an earlier pairing. Select **Use for transfer**.
+- **Unknown device found**: compare its fingerprint, or select **Pair device** and continue with the one-time code as above.
+- **A different device answers here**: another device now has the last address of a paired one. The app never sends to it instead.
+- **Device not available**: nothing answers, another program answers or a firewall blocks the connection.
+- **Unsupported version or settings**: the device runs ONYX Transfer but cannot be identified. Turn on incoming transfers there or update it.
+
+An address never makes a device trusted. The app remembers the last address of a paired device and uses it to look for the device when announcements do not arrive. **Check connection** in the profile of a device tries that address again.
+
+## Organize devices
+
+The star in **Devices** marks a favorite. Favorites come first there and in **Transfer**. **Details** opens the profile of a paired device. It shows the trust state, the last address, the last activity and whether the device supports Smart Folder Update, as far as this is known. There you can also set:
+
+- **Local name**: a name that only this computer shows. The name on the device stays visible in the profile.
+- **Priority of transfers to it**: the default for new transfers to the device.
+- **Folder** and **Subfolders**: where files from this device are saved, on request in a new folder for each day or month. This replaces the receive folder from **Settings**. The folder that you choose in a request still takes precedence.
+- **Auto-Accept**: see [below](#accept-transfers-automatically).
+
+**New group** collects several devices under a name, for example *Office computers*. A device can be in several groups. Groups, names and profiles stay on this computer and belong to the verified identity of a device, not to its address. Deleting a group keeps its devices paired. **Remove trust** deletes the profile of the device, its Auto-Accept rule and its place in groups.
+
+You can drop files and folders on a device or a group in **Devices**. This only prepares the transfer in **Transfer**.
+
 ## Send files and folders
 
-In **Transfer**, drop files and folders on the window or use **Select files** and **Select folders**. Both can be combined in one selection. Selected files share one session with up to 256 files. Every folder is sent in a session of its own, which counts towards the outgoing session limit in **Settings**. Sessions above the limit wait in the [queue](#queue-transfers).
+In **Transfer**, drop files and folders on the window or use **Select files** and **Select folders**. Then choose one or more devices under **Send to** and select **Send**. Files and folders can be combined in one selection. Selected files share one session with up to 256 files. Every folder is sent in a session of its own, which counts towards the outgoing session limit in **Settings**. Sessions above the limit wait in the [queue](#queue-transfers).
 
 File names can contain spaces, brackets and Unicode characters and can start with a dot. As in folders, a name must be valid on Windows, Linux and macOS. The app never renames a file. If a name is not allowed, the list explains why. Two files with the same name cannot share a session. Older versions of ONYX Transfer accept fewer names. If the other device cannot receive one of the selected names, the transfer stops before anything is sent.
+
+### Send to several devices
+
+Select several devices or a group. A device that is in more than one selected group gets the files once. Up to 32 devices are possible. The line next to **Send** shows the number of files, the size and the recipients, and a note names the devices that are not available now. Their transfers wait in the [queue](#queue-transfers).
+
+The transfers appear as one entry. **Details** lists every device with its own progress and result. A device that declines, fails or runs out of space does not affect the others. You can cancel a single transfer, **Cancel all** that have not finished or **Retry** a device whose transfer failed. Every recipient still approves its transfer. The session and bandwidth limits from **Settings** apply to all of them together.
+
+### Send with ONYX
+
+The installers for Windows and the DEB and RPM packages add **Send with ONYX** to the file manager. Select files or folders, open the context menu and choose the entry. The app opens or comes to the front and shows the selection in **Transfer**. Nothing is sent until you choose a device and select **Send**.
+
+- **Windows Explorer**: on Windows 11 the entry is under **Show more options**. Explorer passes at most about 100 selected items this way. The entry belongs to your user account and is removed with the app.
+- **Dolphin** on KDE Plasma: the entry is in the context menu or its **Actions** submenu.
+- The AppImage and the macOS version do not add an entry. Drag files into the window there.
+
+### Folder rules
 
 A folder is scanned when you add it and again when you send it. The list shows its size, the number of files and the links and special files that will be skipped, because links are never followed. A folder cannot be sent if it contains a name that Windows, Linux and macOS cannot all store, or an entry that cannot be read. The list names the first such entry. Empty folders and modification times of files are kept. File permissions and other attributes are not. A folder can hold up to 100,000 entries and 1 TiB in at most 64 levels.
 
 The recipient accepts a folder once. If its name is already taken in the receive directory, the folder is saved with a number after the name. Nothing is ever merged or replaced. Both devices need a version of ONYX Transfer that supports folders.
+
+### Smart Folder Update
+
+If the recipient already has an earlier version of a folder, select **Smart Folder Update** before you send it. Only new and changed files then cross the network.
+
+1. The recipient sees that this is an update and chooses the earlier version. The request suggests folders that were received from your device under the same name. The recipient can choose another folder or **Receive the whole folder** instead. The choice stays on that computer, and you cannot see which folders exist there.
+2. Your device reads the folder and sends a SHA-256 checksum of every file. The other device compares the files that have the same path and size. The status shows **Comparing files**.
+3. Identical files are copied on the recipient's disk (**Copying identical files locally**), and the rest is transferred. The local copying is never shown as network speed.
+4. The complete folder is checked against your list and checksums (**Verifying**) and then appears under a free name.
+
+**Details** shows the number and size of identical, new and changed files, the data to transfer and the share that was saved.
+
+The earlier version is only read. It is never changed, replaced or deleted, and files that you removed are simply missing in the new folder. The recipient therefore needs free space for the whole folder. Renamed and moved files count as new. Cancelling deletes only the unfinished new folder. An interrupted update can be resumed like any other folder, and all copied files are then checked again.
+
+Both devices need a version that supports Smart Folder Update. An older version gets nothing, and the transfer ends with a message. Send the folder without the option in that case. If the recipient has no earlier version, the whole folder is transferred, and the app says so.
+
+### Interrupted transfers
 
 An interrupted transfer stays under **Partial transfers** for seven days. The sender can resume it, also after both apps have been restarted, and the recipient must accept it again. Saved data is checked before the transfer continues. A folder can be resumed only while its contents are unchanged. **Discard** deletes the saved data.
 
@@ -37,23 +95,41 @@ The statuses have different meanings:
 
 ## Queue transfers
 
-When all outgoing sessions are in use, new and resumed transfers are listed as **Queued** with their position. The next one starts as soon as a session is free. **Remove** takes a transfer out of the queue. The queue is saved in the profile, so it continues after a restart. Closing the app does not wait for it.
+When all outgoing sessions are in use, new and resumed transfers are listed under **Waiting** with their position and the reason. The next one starts as soon as a session is free. **Remove** takes a transfer out of the queue, and **Remove all** does so for every waiting transfer after a confirmation. The queue is saved in the profile with its order and priorities, so it continues after a restart. Closing the app does not wait for it.
 
-A queued transfer also waits while its device is offline, does not allow incoming transfers or is busy with other transfers. Meanwhile, transfers to other devices can go ahead. This needs **Automatic LAN discovery**. Without it, a queued transfer uses the last known address and fails if the device cannot be reached there. If a device is visible but refuses three connections in a row, the transfer fails and shows the reason.
+A transfer has a **High**, **Normal** or **Low** priority. Choose it before sending or change it while the transfer waits. The arrows move a waiting transfer. Transfers with a higher priority start first, and the order counts within a priority. A priority never stops a transfer that is already running. So that low priorities are not postponed forever, a transfer moves up one priority after four others have overtaken it.
+
+A queued transfer also waits while its device is offline, does not allow incoming transfers or is busy with other transfers. Meanwhile, transfers to other devices can go ahead. If **Automatic LAN discovery** is off, a queued transfer uses the last known address and fails if the device cannot be reached there. If a device is visible but refuses three connections in a row, the transfer fails and shows the reason.
 
 A transfer that has reached the other device is never sent again automatically, whatever its result. Removing trust in a device also removes its queued transfers.
 
 ## Receive files
 
-The app receives files from paired devices while it is open. **Transfer** and **Devices** show the current status under **Incoming transfers**. Unpaired devices are refused before a request appears, and nothing is saved without your approval. A request expires after 60 seconds.
+The app receives files from paired devices while it is open. **Transfer** and **Devices** show the current status under **Incoming transfers**. Unpaired devices are refused before a request appears, and nothing is saved without your approval or a rule that you have set up. A request expires after 60 seconds.
 
 Several files that are sent together arrive as one request. It lists their names and sizes and the total size. **Accept all** and **Decline all** apply to the whole set. If the sender uses an older version, every file has its own request.
 
-A request shows where the transfer will be saved. The default is the folder from **Settings**. **Change folder** selects another one for this transfer only and restarts the 60 seconds. A resumed transfer keeps its folder. Existing files are never replaced. If a file with the same name is already there, the request names it and you can accept the transfer only after you choose another folder.
+A request shows where the transfer will be saved. The default is the folder from the profile of the device or from **Settings**. **Change folder** selects another one for this transfer only and restarts the 60 seconds. A resumed transfer keeps its folder. Existing files are never replaced. If a file with the same name is already there, the request names it and you can accept the transfer only after you choose another folder.
 
 After a file or folder has been received, **Open location** shows it in the file manager. The button is also in **History**. It never opens the file itself. If the file was moved or deleted, its folder opens instead and a note says so. Transfers from before this feature have no recorded location.
 
 While the window is minimized or in the background, a system notification announces each transfer or pairing request. It does not name the file or the device. Click it to open the request, then answer it in the app. Turn off **Notify me about incoming requests** in **Settings** to stop these notifications. A note under the setting tells you if your system blocks them.
+
+### Accept transfers automatically
+
+**Auto-Accept** in the profile of a paired device accepts its transfers without a question. It is off by default, also after an update of the app, and applies to that one device. You set the largest transfer that is accepted this way. A folder or a set of files counts as a whole, together with other transfers from the device that were accepted automatically and are still running.
+
+You are still asked when:
+
+- the transfer exceeds the limit,
+- it resumes an earlier transfer or is a Smart Folder Update,
+- a file with the same name already exists,
+- the folder for the device is not available, or less than 256 MiB would stay free on its disk,
+- the pairing was not confirmed by the other device.
+
+The request then says why Auto-Accept did not apply. **Allow incoming transfers** must be on, and all checks of names, paths, limits and checksums stay the same. Received files are never opened or run. Every automatically accepted transfer shows a notice with its folder, and **Turn off Auto-Accept** there or in the profile ends the rule at once.
+
+### Turn receiving off
 
 Turn off **Allow incoming transfers** in **Settings** to stop receiving. New connections are refused at once and transfers in progress can finish. The setting is saved in the profile.
 
@@ -69,16 +145,45 @@ To revoke local trust, let transfers finish. Open the paired device's **Details*
 
 An `.onyxidentity` file is a versioned JSON document with `format: "onyx-identity"`, `version: 1`, `name`, a 64-digit SHA-256 `fingerprint`, `certificate_pem`, and `ca_pem`. Import accepts at most 128 KiB. The document contains public certificates only and exchanging it does not establish trust. The trust list is stored in the local profile and survives restart.
 
-Automatic LAN discovery starts with the app and runs even while incoming transfers are turned off. **Online** indicates a recent announcement or current authenticated transfer activity. Announcements expire after about 16 seconds. Paired devices stay in the saved list when offline. UDP names, addresses, fingerprints and availability flags are unverified. Pairing verifies the selected identity and the transfer connection checks the saved certificate.
+Automatic LAN discovery starts with the app and runs even while incoming transfers are turned off. **Available** indicates a recent announcement or current authenticated transfer activity, and **Online, not receiving** a device whose receiver is turned off. Announcements expire after about 16 seconds. Paired devices stay in the saved list when they are not available. With automatic discovery turned off, the status of other devices is unknown. UDP names, addresses, fingerprints and availability flags are unverified. Pairing verifies the selected identity and the transfer connection checks the saved certificate.
 
 Turn off **Automatic LAN discovery** in **Settings** to stop background discovery and announcements. **Refresh devices** remains available. Discovery uses IPv4 on the local network and requires multicast for automatic updates. Older ONYX receivers can still be found with a manual refresh while they are listening.
 
-## Transfer history and settings
+## Keep the app in the tray
 
-**History** shows 50 transfers per page from the local SQLite database. Search matches file names, recorded device names and peer addresses regardless of case. Direction, status and chronological order can be combined with search. Select a filename to see the recorded timestamps, duration, error and SHA-256 checksum when available. The device name comes from the authenticated peer's trust entry at transfer time. Older records with only an address continue to show that address. Removing trust leaves the recorded history intact.
+The app has a tray icon while it runs. Its menu shows whether transfers are active and contains **Open ONYX Transfer** and **Quit**. A click on the icon opens the window on Windows. On Linux and macOS the click opens the menu.
+
+Turn on **Minimize to tray** in **Settings** to hide a minimized window behind the icon. Receiving, active transfers, the queue and notifications continue. Closing the window still quits the app, and quitting during a transfer still asks first. The app does not start with the system.
+
+On Linux the icon needs a desktop with a tray, such as KDE Plasma. GNOME needs an extension for it. Wayland does not tell apps that a window was minimized, so the menu also has **Hide window** there. If no icon is visible, start ONYX Transfer again to bring a hidden window back.
+
+## Transfer history
+
+**History** shows 50 transfers per page from the local SQLite database. Search matches file and folder names, device names, local names and addresses regardless of case. Filter by device, direction, status, type and date, and sort by date, size, name, device or duration. Select a name to see what was recorded: timestamps, duration, speeds, network data, how often the transfer was resumed, the result of a Smart Folder Update, the saved location, the error and the checksum. Values that an older version did not record are left out. The device name comes from the authenticated peer's trust entry at transfer time. Older records with only an address continue to show that address. Removing trust leaves the recorded history intact.
+
+**Send again** in the details of a sent transfer checks whether the file or folder still exists and whether it has changed, as far as this can be told. It then adds the source and the device to **Transfer**, where you can change both. Nothing is sent before you select **Send**. For transfers from older versions the source is unknown.
+
+**Remove entry** deletes the record from the history and the statistics. It never deletes the file.
+
+**Export** writes the entire history or the entries that match the current filters to a CSV or JSON file. It contains names, sizes, times, devices, addresses, locations and checksums, but no fingerprints, keys, codes or tokens. In CSV files, text that a spreadsheet would run as a formula starts with an apostrophe.
 
 An open History page refreshes after a terminal record is committed or the WebSocket reconnects. It keeps the selected filters and page number and returns to the last available page if the result count shrinks. New matching records can move individual rows between pages as the result set changes.
 
+## Statistics
+
+**Statistics** summarizes the history on this computer for today, the last 7 or 30 days, all time or a range of your choice. Nothing leaves the computer. Select a device in the table to open its profile, or its history if it is no longer paired.
+
+- **Total sent** and **Total received** are the full sizes of completed transfers. A Smart Folder Update counts with the size of the whole folder.
+- The **network data** under *How these numbers are counted* is the content that was actually transferred, including failed attempts and data that was sent again. Protocol overhead is not included.
+- **Saved by Smart Folder Update** is the size of the files that were copied locally instead of being transferred, in both directions.
+- A transfer counts once, when it finishes, no matter how often it was paused and resumed. Paused and active transfers are not included.
+- **Failed** includes interrupted transfers and those that the recipient declined. Cancelled transfers have a number of their own.
+- The **average speed** divides the network data by the time in which data was transferred. Pauses, waiting for approval and local copying do not count. The **peak speed** is the highest speed measured over at least one second.
+
+Transfers from older versions count with their size and result, but they have no network data or speeds. A note shows how many there are.
+
+## Settings
+
 Use **Settings** to edit the device name, receive directory, maximum concurrent outgoing sessions (1–16) and bandwidth limits. **Browse** opens the system directory picker on Windows and Linux. You can also enter an absolute path. On save, the backend creates missing directories and checks that it can create a temporary file there. **Cancel** discards the draft. Changes to the device name or receive directory apply at once. Transfers in progress keep their original folder. A higher outgoing session limit starts queued transfers at once, and a lower one does not stop active transfers. The ONYX, Dark and Light themes take effect immediately and persist locally in the desktop interface. About shows the version from the Tauri configuration.
 
-**Send limit** and **Receive limit** restrict the bandwidth in whole MiB/s from 1 to 10,000. All transfers in one direction share its limit. An empty field means **Unlimited**, which is the default. A change also applies to active transfers, and the estimated time adapts to the new speed.
+**Send limit** and **Receive limit** restrict the bandwidth in whole MiB/s from 1 to 10,000. All transfers in one direction share its limit, also those that send to several devices. An empty field means **Unlimited**, which is the default. A change also applies to active transfers, and the estimated time adapts to the new speed.

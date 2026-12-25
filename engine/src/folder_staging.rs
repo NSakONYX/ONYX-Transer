@@ -13,14 +13,15 @@ use sha2::{Digest, Sha256};
 use crate::diagnostics::{self, Stage, timed};
 use crate::file_limits::MAX_FILENAME_LENGTH;
 use crate::folder::{self, Manifest};
-use crate::progress::TransferProgress;
+use crate::folder_update::{Base, Found, Hash, decode_reused, encode_reused, ordered};
+use crate::progress::{PhaseProgress, TransferProgress};
 use crate::protocol::{FolderPosition, TransferStatus};
-use crate::resume_store::{Entry, Metadata, sync_directory};
+use crate::resume_store::{Entry, Metadata, UpdateState, sync_directory};
 use crate::resume_transfer::{
     CHECKPOINT_INTERVAL, FileId, digest, file_identity, hash_prefix, next_limit, open_incoming_file,
 };
 use crate::session::Session;
-use crate::transfer::{copy_file, is_interruption};
+use crate::transfer::{BUFFER_SIZE, copy_file, is_interruption};
 
 /// Received files that are not durable yet.
 const MAX_PENDING: usize = 64;
@@ -30,6 +31,10 @@ const SAVE_INTERVAL: Duration = Duration::from_secs(1);
 const PUBLISH_RETRY: Duration = Duration::from_secs(15);
 /// The usual allocation unit of a disk.
 const BLOCK: u64 = 4096;
+/// A long copy is made durable in parts, so that no single flush takes too long.
+const COPY_FLUSH: u64 = 256 * 1024 * 1024;
+/// The list of files that were copied from an earlier version, beside the contents.
+const REUSED_FILES: &str = "reused";
 
 /// Why a folder cannot be received, and what the sender is told about it.
 pub struct Failure {
@@ -97,7 +102,12 @@ impl From<io::Error> for Failure {
 pub struct Staging<'a> {
     entry: &'a Entry<'a>,
     manifest: &'a Manifest,
+    /// In the order of transmission.
     files: Vec<folder::File<'a>>,
+    /// The digests that the sender has announced for an update, in the same order.
+    announced: Option<Vec<Hash>>,
+    /// Which files of the manifest were copied from an earlier version.
+    reused: Vec<bool>,
     metadata: &'a mut Metadata,
     contents: PathBuf,
 }
@@ -140,6 +150,7 @@ impl<'a> Staging<'a> {
         entry: &'a Entry<'a>,
         manifest: &'a Manifest,
         metadata: &'a mut Metadata,
+        announced: Option<Vec<Hash>>,
         beat: &mut dyn FnMut() -> io::Result<()>,
     ) -> Result<Self, Failure> {
         let part = entry.part_path(metadata);
@@ -160,6 +171,14 @@ impl<'a> Staging<'a> {
         }
 
         let mut staging = Self::new(entry, manifest, metadata, contents);
+        if let Some(hashes) = announced {
+            let encoded = fs::read(part.join(REUSED_FILES))
+                .map_err(|_| Failure::invalid_partial().discard())?;
+            let reused = decode_reused(&encoded, hashes.len())
+                .map_err(|_| Failure::invalid_partial().discard())?;
+            staging.arrange(&hashes, reused);
+            staging.forget_changed()?;
+        }
         let done = staging.state().files_done as usize;
         let intact = staging.intact_files(beat)?;
         let mut offset = 0;
@@ -188,9 +207,161 @@ impl<'a> Staging<'a> {
             entry,
             manifest,
             files: manifest.files().collect(),
+            announced: None,
+            reused: Vec::new(),
             metadata,
             contents,
         }
+    }
+
+    /// Put the copied files before those that the sender transmits.
+    fn arrange(&mut self, announced: &[Hash], reused: Vec<bool>) {
+        let files: Vec<_> = self.manifest.files().collect();
+        self.files = ordered(&files, &reused);
+        self.announced = Some(ordered(announced, &reused));
+        self.reused = reused;
+    }
+
+    /// Keep only complete files whose digest the sender still announces.
+    fn forget_changed(&mut self) -> Result<(), Failure> {
+        let mut saved = Vec::new();
+        self.entry.open_hashes()?.read_to_end(&mut saved)?;
+        let (saved, _) = saved.as_chunks::<32>();
+        let done = self.state().files_done as usize;
+        let announced = self.announced.as_deref().unwrap_or_default();
+        let same = saved
+            .iter()
+            .zip(announced)
+            .take(done)
+            .take_while(|(saved, announced)| saved == announced)
+            .count();
+        if same < done {
+            self.roll_back(same, 0)?;
+        }
+        Ok(())
+    }
+
+    /// Copy the files that an earlier version already has. Every copy is checked against
+    /// the digest from the sender, and the earlier version is only read.
+    pub fn reuse(
+        &mut self,
+        base: &Path,
+        announced: &[Hash],
+        phase: &mut PhaseProgress<'_>,
+        beat: &mut dyn FnMut() -> io::Result<()>,
+    ) -> Result<(), Failure> {
+        let base = Base::new(base, self.manifest).map_err(|_| {
+            Failure::new(
+                TransferStatus::Rejected,
+                io::ErrorKind::NotFound,
+                "The folder chosen as the earlier version is not available",
+            )
+        })?;
+        let found = self.while_saving(|staging, pending| {
+            staging
+                .files
+                .iter()
+                .zip(announced)
+                .map(|(file, hash)| staging.copy_identical(&base, file, hash, pending, phase, beat))
+                .collect::<Result<Vec<_>, _>>()
+        })?;
+        let count = |kind| found.iter().filter(|found| **found == kind).count() as u32;
+        let reused: Vec<_> = found.iter().map(|found| *found == Found::Identical).collect();
+        let list = self.entry.part_path(self.metadata).join(REUSED_FILES);
+        let mut output = File::create_new(&list)?;
+        output.write_all(&encode_reused(&reused))?;
+        output.sync_all()?;
+        let state = self.metadata.folder.as_mut().expect("a folder has a state");
+        state.update = Some(UpdateState {
+            based: true,
+            identical_files: count(Found::Identical),
+            identical_bytes: self.metadata.offset,
+            new_files: count(Found::New),
+            changed_files: count(Found::Changed),
+        });
+        self.entry.save(self.metadata)?;
+        self.arrange(announced, reused);
+        Ok(())
+    }
+
+    fn copy_identical(
+        &self,
+        base: &Base<'_>,
+        file: &folder::File<'_>,
+        announced: &Hash,
+        pending: &mut Pending,
+        phase: &mut PhaseProgress<'_>,
+        beat: &mut dyn FnMut() -> io::Result<()>,
+    ) -> Result<Found, Failure> {
+        beat()?;
+        let mut source = match base.open(file) {
+            Ok(source) => source,
+            Err(found) => {
+                phase.advance(file.size);
+                return Ok(found);
+            }
+        };
+        let path = native(&self.contents, file.path);
+        let mut output = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|error| Failure::creating(file.path, error))?;
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0; BUFFER_SIZE.min(file.size as usize + 1)];
+        let mut copied = 0;
+        let mut flushed = 0;
+        while copied <= file.size {
+            beat()?;
+            // A file that cannot be read any more is transferred like a changed one.
+            let Ok(bytes) = source.read(&mut buffer) else {
+                break;
+            };
+            if bytes == 0 {
+                break;
+            }
+            hasher.update(&buffer[..bytes]);
+            output.write_all(&buffer[..bytes])?;
+            copied += bytes as u64;
+            phase.advance((bytes as u64).min(file.size));
+            if copied - flushed >= COPY_FLUSH {
+                output.sync_data()?;
+                flushed = copied;
+            }
+        }
+        let sha256 = digest(&hasher);
+        if copied != file.size || sha256 != *announced {
+            drop(output);
+            fs::remove_file(&path)?;
+            return Ok(Found::Changed);
+        }
+        pending.submit(
+            file.size - flushed,
+            Job::Finished {
+                file: output,
+                size: file.size,
+                modified: file.modified,
+                sha256,
+            },
+        )?;
+        Ok(Found::Identical)
+    }
+
+    pub fn update(&self) -> Option<&UpdateState> {
+        self.state().update.as_ref()
+    }
+
+    /// The list of copied files for the sender, or nothing without an earlier version.
+    pub fn reused_files(&self) -> Option<Vec<u8>> {
+        self.announced.as_ref().map(|_| encode_reused(&self.reused))
+    }
+
+    /// How much of the present data comes from an earlier version.
+    pub fn reused_bytes(&self) -> Option<u64> {
+        let update = self.update()?;
+        let files = self.state().files_done.min(update.identical_files) as usize;
+        Some(self.files[..files].iter().map(|file| file.size).sum())
     }
 
     fn state(&self) -> &crate::resume_store::FolderState {
@@ -293,6 +464,16 @@ impl<'a> Staging<'a> {
         progress: &mut TransferProgress<'_>,
         session: &Session,
     ) -> Result<(), Failure> {
+        self.while_saving(|staging, pending| {
+            staging.receive_files(stream, progress, session, pending)
+        })
+    }
+
+    /// Run a step that produces complete files, which another thread makes durable.
+    fn while_saving<T>(
+        &mut self,
+        step: impl FnOnce(&Self, &mut Pending) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
         let mut hashes = self.entry.open_hashes()?;
         hashes.seek(SeekFrom::End(0))?;
         let (entry, metadata) = (self.entry, self.metadata.clone());
@@ -313,7 +494,7 @@ impl<'a> Staging<'a> {
                 bytes: 0,
                 limit: CHECKPOINT_INTERVAL,
             };
-            let received = self.receive_files(stream, progress, session, &mut pending);
+            let received = step(self, &mut pending);
             drop(pending);
             let saved = saver
                 .join()
@@ -335,7 +516,8 @@ impl<'a> Staging<'a> {
         pending: &mut Pending,
     ) -> Result<(), Failure> {
         let mut offset = self.state().file_offset;
-        for file in &self.files[self.state().files_done as usize..] {
+        let done = self.state().files_done as usize;
+        for (index, file) in self.files.iter().enumerate().skip(done) {
             let path = native(&self.contents, file.path);
             let mut hasher = Sha256::new();
             let mut output = if offset == 0 {
@@ -383,7 +565,8 @@ impl<'a> Staging<'a> {
                 return Err(error.into());
             }
             let sha256 = digest(&hasher);
-            if trailer != sha256 {
+            let expected = self.announced.as_ref().map_or(&trailer, |hashes| &hashes[index]);
+            if trailer != sha256 || *expected != sha256 {
                 return Err(Failure::new(
                     TransferStatus::InvalidPartial,
                     io::ErrorKind::InvalidData,
@@ -686,7 +869,11 @@ pub fn require_space(directory: &Path, manifest: &Manifest, saved: u64) -> Resul
         .files()
         .map(|file| file.size.next_multiple_of(BLOCK))
         .sum();
-    let needed = (directories + files).saturating_sub(saved);
+    require_bytes(directory, (directories + files).saturating_sub(saved))
+}
+
+/// Check the space for a number of bytes.
+pub fn require_bytes(directory: &Path, needed: u64) -> Result<(), Failure> {
     let Some(available) = directory
         .ancestors()
         .find(|path| path.is_dir())

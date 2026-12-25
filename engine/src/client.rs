@@ -38,13 +38,16 @@ pub fn start_client(address: &str, filepaths: &[String]) -> std::io::Result<()> 
     )
 }
 
-pub fn send_folder(address: &str, path: &str) -> std::io::Result<()> {
+/// An update transfers only what an earlier version on the other device lacks.
+pub fn send_folder(address: &str, path: &str, update: bool) -> std::io::Result<()> {
     let store = Store::open()?;
     in_session(
         address,
-        Selection::Folder,
+        if update { Selection::Update } else { Selection::Folder },
         || Ok(()),
-        |stream, session, _| folder_transfer::send_new(stream, session, &store, Path::new(path)),
+        |stream, session, _| {
+            folder_transfer::send_new(stream, session, &store, Path::new(path), update)
+        },
     )
 }
 
@@ -64,17 +67,17 @@ pub fn resume(address: &str, key: &str) -> std::io::Result<()> {
         return Ok(());
     }
     let names = [metadata.filename.as_str()];
-    let selection = if metadata.folder.is_some() {
-        Selection::Folder
-    } else {
-        Selection::Files(&names)
+    let selection = match &metadata.folder {
+        Some(folder) if folder.update.is_some() => Selection::Update,
+        Some(_) => Selection::Folder,
+        None => Selection::Files(&names),
     };
     in_session(
         address,
         selection,
         || entry.remove(&metadata),
         |stream, session, version| {
-            if version == Version::V6 {
+            if matches!(version, Version::V6 | Version::V8) {
                 return folder_transfer::resume(stream, session, &entry, metadata.clone());
             }
             resume_transfer::send_file(stream, session, &entry, metadata.clone(), true, true)
@@ -88,6 +91,8 @@ enum Selection<'a> {
     /// The names of single files.
     Files(&'a [&'a str]),
     Folder,
+    /// A folder of which the receiver can have an earlier version.
+    Update,
 }
 
 impl Selection<'_> {
@@ -104,6 +109,11 @@ impl Selection<'_> {
             Self::Folder if protocol == Some(tls::FOLDER_ALPN) => Ok(Version::V6),
             Self::Folder => unsupported(
                 "The other device cannot receive folders. Update ONYX Transfer there.".to_owned(),
+            ),
+            Self::Update if protocol == Some(tls::UPDATE_ALPN) => Ok(Version::V8),
+            Self::Update => unsupported(
+                "The other device does not support Smart Folder Update. Update ONYX Transfer there, or send the whole folder."
+                    .to_owned(),
             ),
             Self::Files(names) if protocol == Some(tls::FILES_ALPN) => Ok(if names.len() > 1 {
                 Version::V7
@@ -131,6 +141,7 @@ fn in_session(
     let (count, protocol) = match selection {
         Selection::Files(names) => (names.len(), tls::FILES_ALPN),
         Selection::Folder => (1, tls::FOLDER_ALPN),
+        Selection::Update => (1, tls::UPDATE_ALPN),
     };
     let connection = match address.parse::<SocketAddr>() {
         Ok(address) => TcpStream::connect_timeout(&address, Duration::from_secs(5)),

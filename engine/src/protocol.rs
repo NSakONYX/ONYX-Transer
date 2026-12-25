@@ -5,6 +5,7 @@ const SESSION_MAGIC: &[u8; 4] = b"ONB4";
 const RESUME_SESSION_MAGIC: &[u8; 4] = b"ONB5";
 const FOLDER_SESSION_MAGIC: &[u8; 4] = b"ONB6";
 const BATCH_SESSION_MAGIC: &[u8; 4] = b"ONB7";
+const UPDATE_SESSION_MAGIC: &[u8; 4] = b"ONB8";
 use crate::file_limits::MAX_FILENAME_LENGTH;
 const FILE_HEADER_SIZE: usize = 14;
 const MAX_FILES_PER_SESSION: usize = 256;
@@ -23,6 +24,8 @@ pub enum Version {
     V6,
     /// Several files that the receiver accepts together.
     V7,
+    /// One folder of which the receiver can have an earlier version.
+    V8,
 }
 
 pub struct ResumeHeader {
@@ -313,6 +316,7 @@ pub fn send_session_header(
         Version::V5 => RESUME_SESSION_MAGIC,
         Version::V6 => FOLDER_SESSION_MAGIC,
         Version::V7 => BATCH_SESSION_MAGIC,
+        Version::V8 => UPDATE_SESSION_MAGIC,
     });
     buffer[4..].copy_from_slice(&(file_count as u16).to_be_bytes());
 
@@ -332,6 +336,7 @@ pub fn receive_session_header(
         RESUME_SESSION_MAGIC => Version::V5,
         FOLDER_SESSION_MAGIC => Version::V6,
         BATCH_SESSION_MAGIC => Version::V7,
+        UPDATE_SESSION_MAGIC => Version::V8,
         _ => return Err(io::Error::new(io::ErrorKind::Unsupported, "Incompatible transfer protocol version")),
     };
 
@@ -342,7 +347,7 @@ pub fn receive_session_header(
 
     if file_count == 0
         || file_count > MAX_FILES_PER_SESSION
-        || (version == Version::V6 && file_count != 1)
+        || (matches!(version, Version::V6 | Version::V8) && file_count != 1)
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -412,7 +417,12 @@ mod session_tests {
         send_session_header(&mut buffer, 256, Version::V7).unwrap();
         assert_eq!(buffer, b"ONB7\x01\0");
         assert!(matches!(receive_session_header(&mut &buffer[..]), Ok((Version::V7, 256))));
-        for signature in [b"ONB3", b"ONB8"] {
+        buffer.clear();
+        send_session_header(&mut buffer, 1, Version::V8).unwrap();
+        assert_eq!(buffer, b"ONB8\0\x01");
+        assert!(matches!(receive_session_header(&mut &buffer[..]), Ok((Version::V8, 1))));
+        assert!(receive_session_header(&mut &b"ONB8\0\x02"[..]).is_err());
+        for signature in [b"ONB3", b"ONB9"] {
             let error = receive_session_header(&mut &signature[..]).err().unwrap();
             assert_eq!(error.kind(), io::ErrorKind::Unsupported);
         }

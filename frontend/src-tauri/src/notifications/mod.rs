@@ -1,6 +1,7 @@
 //! Native notifications for requests that need an answer while the window is in
-//! the background. A notification only leads back to the app. It carries no
-//! peer-supplied text and has no buttons that could answer the request.
+//! the background, and for transfers that Auto-Accept has answered. A notification
+//! only leads back to the app. It carries no peer-supplied text and has no buttons
+//! that could answer the request.
 #[cfg(target_os = "linux")]
 #[path = "linux.rs"]
 mod platform;
@@ -14,12 +15,13 @@ mod platform;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter};
 
 use crate::backend::{
     api::ApiError,
     model::{ApprovalStatus, Snapshot, Status, View},
 };
+use crate::tray;
 
 const OPENED_EVENT: &str = "notification-opened";
 
@@ -36,6 +38,7 @@ pub enum Permission {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
     Transfer,
+    AutoAccepted,
     Pairing,
 }
 
@@ -46,6 +49,10 @@ impl Kind {
             Self::Transfer => (
                 "Incoming transfer request",
                 "A paired device wants to send you a file or folder. Open ONYX Transfer to review it.",
+            ),
+            Self::AutoAccepted => (
+                "Transfer accepted automatically",
+                "A paired device is sending you a file or folder. Open ONYX Transfer to see it.",
             ),
             Self::Pairing => (
                 "Pairing request",
@@ -100,13 +107,17 @@ fn requests(snapshot: &Snapshot) -> Vec<Request> {
         .iter()
         .filter(|request| request.status == ApprovalStatus::Pending)
         .map(|request| (request.id.clone(), Kind::Transfer));
+    let accepted = snapshot
+        .auto_accepted
+        .iter()
+        .map(|transfer| (transfer.id.clone(), Kind::AutoAccepted));
     let pairing = snapshot
         .pairing
         .sessions
         .iter()
         .filter(|session| session.role == "receiver" && session.phase == "request")
         .map(|session| (session.id.clone(), Kind::Pairing));
-    transfers.chain(pairing).collect()
+    transfers.chain(accepted).chain(pairing).collect()
 }
 
 #[derive(Default)]
@@ -152,11 +163,7 @@ pub fn initialize(app: &AppHandle) {
 // The request may have expired by now. The page then has nothing to focus and
 // shows the outcome instead.
 fn open(app: &AppHandle, id: &str) {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
-    }
+    tray::show_window(app);
     let _ = app.emit_to("main", OPENED_EVENT, id);
 }
 
@@ -206,7 +213,7 @@ mod tests {
     fn each_open_request_is_shown_once_and_withdrawn_when_it_closes() {
         let mut state = State::default();
         let first = snapshot(
-            &[("job:1", "pending"), ("job:2", "responded")],
+            &[("job:1", "pending"), ("job:2", "responded"), ("job:3", "preparing")],
             &[("in", "receiver", "request"), ("out", "initiator", "waiting")],
         );
         let changes = state.apply(Status::Connected, Some(&first));
@@ -244,8 +251,20 @@ mod tests {
         let changes = state.apply(Status::Connected, Some(&second));
         assert_eq!(ids(&changes.show), ["job:2"]);
 
+        // A transfer that needs no answer is reported once under its own text.
+        let mut accepted = second.clone();
+        accepted.pending_requests.pop();
+        accepted.auto_accepted = serde_json::from_value(serde_json::json!([{
+            "id": "job:3", "peer_id": "a", "filename": "secret plans.txt", "total_bytes": 1,
+            "receive_directory": "/tmp", "accepted_at": ""
+        }]))
+        .unwrap();
+        let changes = state.apply(Status::Connected, Some(&accepted));
+        assert_eq!(changes.show, [("job:3".into(), Kind::AutoAccepted)]);
+        assert!(state.apply(Status::Connected, Some(&accepted)).show.is_empty());
+
         second.settings.notifications = false;
-        second.pending_requests[0].id = "job:3".into();
+        second.pending_requests[0].id = "job:4".into();
         assert!(state.apply(Status::Connected, Some(&second)).show.is_empty());
     }
 }

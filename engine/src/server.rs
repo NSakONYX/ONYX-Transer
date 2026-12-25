@@ -27,7 +27,9 @@ use crate::protocol::{
 use crate::session::{Session, Transport};
 use crate::resume_store::Store;
 use crate::resume_transfer::{self, NEGOTIATION_TIMEOUT};
-use crate::tls::{FILES_ALPN, FOLDER_ALPN, ReceiverSecurity, ServerTls, recognize_pause};
+use crate::tls::{
+    FILES_ALPN, FOLDER_ALPN, ReceiverSecurity, ServerTls, UPDATE_ALPN, recognize_pause,
+};
 use crate::transfer::receive_file;
 
 pub const TCP_PORT: u16 = 7878;
@@ -187,6 +189,7 @@ fn handle_client(
             Version::V4 | Version::V5 => return Ok(session),
             Version::V6 => FOLDER_ALPN,
             Version::V7 => FILES_ALPN,
+            Version::V8 => UPDATE_ALPN,
         };
         if stream.conn.alpn_protocol() != Some(required) {
             return Err(io::Error::new(
@@ -236,10 +239,10 @@ fn receive_session(
 ) -> io::Result<()> {
     send_status(stream, TransferStatus::Ready)?;
 
-    if version == Version::V6 {
+    if matches!(version, Version::V6 | Version::V8) {
         stream.sock.replace_read_timeout(NEGOTIATION_TIMEOUT);
         return folder_transfer::receive_folder(
-            stream, directory, peer_id, &Store::open()?, session,
+            stream, directory, peer_id, &Store::open()?, session, version == Version::V8,
         );
     }
 

@@ -18,7 +18,7 @@ from backend.engine_manager import EngineManager
 from backend.tests import test_folders, test_resume
 from backend.tests.test_desktop import wait_for
 from backend.tests.test_folders import MIB, tree
-from backend.transfer_queue import BUSY_DELAY
+from backend.transfer_queue import BUSY_DELAY, OVERTAKEN_LIMIT
 
 PEER = "a" * 64
 ADDRESS = "192.168.1.20:7878"
@@ -253,7 +253,7 @@ class TransferControlTests(unittest.TestCase):
             queue = api("state")[1]["queue"]
             self.assertEqual([item["id"] for item in queue], jobs[1:])
             self.assertEqual([item["position"] for item in queue], [1, 2, 3, 4])
-            self.assertEqual({item["waiting"] for item in queue}, {"session"})
+            self.assertEqual([item["waiting"] for item in queue], ["session"] + ["earlier"] * 3)
 
             self.assertEqual(api(f"queue/{jobs[2]}", method="DELETE")[0], 200)
             self.assertEqual(api(f"queue/{jobs[2]}", method="DELETE")[0], 404)
@@ -375,7 +375,9 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
         job = self.manager.jobs[job_id]
         job.update(details, finished_at=datetime.now(UTC).isoformat())
         del self.manager.processes[job_id]
+        task = self.queue.running[job_id]
         waiting = self.queue.finished(job)
+        await self.manager.record_part(task, job, waiting)
         if waiting:
             del self.manager.jobs[job_id]
         await self.advance()
@@ -417,7 +419,7 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await self.finish(first, unreachable="busy", status="failed"))
             self.announce()
             await self.advance()
-            self.assertEqual(self.shown(), [("1.txt", "device"), ("2.txt", "device")])
+            self.assertEqual(self.shown(), [("1.txt", "busy"), ("2.txt", "busy")])
             self.queue.holds[PEER] = (
                 datetime.fromisoformat(self.queue.holds[PEER]) - BUSY_DELAY - timedelta(seconds=1)
             ).isoformat()
@@ -435,7 +437,7 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(self.database.load_queue())
             self.assertTrue(await self.finish(lost, unreachable="connect", status="failed"))
             # The same announcement is not enough for another attempt.
-            self.assertEqual(self.shown(), [("1.txt", "device")])
+            self.assertEqual(self.shown(), [("1.txt", "connection")])
             self.assertEqual(self.database.load_queue()[0]["id"], lost)
             await asyncio.sleep(0.02)
             self.announce()
@@ -507,6 +509,121 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
         job = self.manager.jobs[dropped]
         self.assertEqual(job["status"], "failed")
         self.assertIn("Trust in this device was removed", job["error"])
+
+    async def order(self, *priorities):
+        """Queue one file for each priority behind a running transfer."""
+        await self.manager.send([PEER], ["C:/running.txt"], [])
+        for number, priority in enumerate(priorities, 1):
+            await self.manager.send([PEER], [f"C:/{number}.txt"], [], priority=priority)
+        return [item["filename"] for item in self.queue.snapshot()]
+
+    async def test_priorities_order_waiting_transfers_and_survive_a_restart(self):
+        self.announce()
+        self.assertEqual(
+            await self.order("low", "normal", "high", "normal", "high"),
+            ["3.txt", "5.txt", "2.txt", "4.txt", "1.txt"],
+        )
+        self.assertEqual(len(self.manager.processes), 1)
+        waiting = [item["waiting"] for item in self.queue.snapshot()]
+        self.assertEqual(waiting, ["session", *["earlier"] * 4])
+        items = {item["filename"]: item for item in self.queue.snapshot()}
+        self.assertFalse(items["2.txt"]["can_move_up"])
+        self.assertTrue(items["2.txt"]["can_move_down"])
+
+        # Transfers change places only within their priority.
+        await self.manager.move_queued(items["4.txt"]["id"], "up")
+        with self.assertRaises(RuntimeError):
+            await self.manager.move_queued(items["4.txt"]["id"], "up")
+        await self.manager.prioritize_queued(items["1.txt"]["id"], "high")
+        expected = ["1.txt", "3.txt", "5.txt", "4.txt", "2.txt"]
+        self.assertEqual([item["filename"] for item in self.queue.snapshot()], expected)
+
+        self.open()
+        await self.queue.start()
+        self.addAsyncCleanup(self.close_queue)
+        self.assertEqual([item["filename"] for item in self.queue.snapshot()], expected)
+        self.assertEqual(self.queue.snapshot()[0]["priority"], "high")
+
+    async def close_queue(self):
+        self.manager.closing = True
+        await self.queue.close()
+
+    async def test_a_low_priority_starts_after_a_limited_number_of_others(self):
+        self.announce()
+        await self.order("low")
+        started = []
+        for number in range(2 * OVERTAKEN_LIMIT + 2):
+            await self.manager.send([PEER], [f"C:/high {number}.txt"], [], priority="high")
+            job_id = next(iter(self.manager.processes))
+            await self.finish(job_id, status="completed")
+            started.append(self.manager.jobs[next(iter(self.manager.processes))]["filename"])
+        self.assertEqual(started.index("1.txt"), 2 * OVERTAKEN_LIMIT)
+
+    async def test_one_selection_goes_to_every_device_on_its_own(self):
+        other, away = "b" * 64, "c" * 64
+        self.manager.settings["max_outgoing_sessions"] = 2
+        self.announce()
+        self.manager.discovery.observe({
+            "name": "Other", "address": "192.168.1.60:7878", "peer_id": other,
+            "receiver_available": True, "pairing_available": False,
+        })
+        job_ids, operation_id = await self.manager.send(
+            [PEER, other, away], ["C:/a.txt", "C:/b.txt"], []
+        )
+        self.assertEqual(len(job_ids), 3)
+        self.assertEqual(self.statuses(), ["active", "active", "queued"])
+        self.assertEqual(
+            {self.manager.jobs[job_id]["address"] for job_id in self.manager.processes},
+            {ADDRESS, "192.168.1.60:7878"},
+        )
+        await self.finish(job_ids[0], status="failed", error="The device declined.")
+        await self.finish(job_ids[1], status="completed")
+        self.assertEqual(self.statuses(), ["failed", "completed", "queued"])
+        # The absent device does not stop another transfer.
+        later, _ = await self.manager.send([other], ["C:/c.txt"], [])
+        self.assertIn(later[0], self.manager.processes)
+
+        with self.assertRaises(RuntimeError):
+            await self.manager.remove_operation(operation_id)
+        await self.manager.cancel_operation(operation_id)
+        self.assertEqual(self.statuses(), ["failed", "completed", "cancelled"])
+        self.assertFalse(self.queue.tasks)
+        with self.assertRaises(RuntimeError):
+            await self.manager.retry_operation(operation_id, other)
+        with (
+            patch("backend.engine_manager.Path.exists", return_value=True),
+            patch("backend.engine_manager.Path.is_dir", return_value=False),
+        ):
+            await self.manager.retry_operation(operation_id, PEER)
+        self.assertEqual(self.statuses(), ["completed", "cancelled", "active"])
+
+        # The list survives a restart, but a transfer that was active did not finish.
+        self.open()
+        await self.manager.operations.load()
+        await self.manager.operations.review()
+        self.assertEqual(self.statuses(), ["completed", "cancelled", "interrupted"])
+
+    def statuses(self):
+        operation, = self.manager.operations.snapshot()
+        return [part["status"] for part in operation["parts"]]
+
+    async def test_clearing_the_queue_keeps_paused_and_active_transfers(self):
+        self.announce()
+        await self.order("normal", "high")
+        self.queue.tasks[0]["state"] = "paused"
+        self.assertEqual(await self.manager.clear_queue(), 1)
+        self.assertEqual([item["filename"] for item in self.queue.snapshot()], ["1.txt"])
+        self.assertEqual(len(self.manager.processes), 1)
+
+    async def test_a_device_without_an_address_needs_discovery(self):
+        self.manager.settings["automatic_discovery"] = False
+        with self.assertRaises(ValueError):
+            await self.manager.send([PEER], ["C:/a.txt"], [])
+        # The last known address is enough, but it still has to prove its identity.
+        self.manager.profiles.names[PEER] = "Laptop"
+        self.manager.profiles.seen(PEER, ADDRESS)
+        (job_id,), _ = await self.manager.send([PEER], ["C:/a.txt"], [])
+        self.assertEqual(self.manager.jobs[job_id]["address"], ADDRESS)
 
     async def test_a_queue_that_cannot_be_saved_starts_nothing(self):
         running = await self.send("0.txt")

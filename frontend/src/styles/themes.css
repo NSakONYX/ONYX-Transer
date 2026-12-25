@@ -18,6 +18,11 @@
   --inactive-primary-text: #c4b5d8;
   --error: #f2a3ae;
   --pairing-success: #72d6a1;
+  --warning: #e3b866;
+  --chart-sent: #8f74f0;
+  --chart-received: #1f9e86;
+  --chart-completed: #77738c;
+  --chart-failed: #dc3c3d;
 }
 
 :root[data-theme="dark"],
@@ -39,6 +44,12 @@
   --inactive-primary: #333333;
   --inactive-primary-text: #cccccc;
   --error: #f2a3ae;
+  --pairing-success: #72d6a1;
+  --warning: #e3b866;
+  --chart-sent: #8f74f0;
+  --chart-received: #1f9e86;
+  --chart-completed: #7a7a7a;
+  --chart-failed: #dc3c3d;
 }
 
 :root[data-theme="light"],
@@ -61,4 +72,9 @@
   --inactive-primary-text: #53536d;
   --error: #9c2946;
   --pairing-success: #206847;
+  --warning: #855a0c;
+  --chart-sent: #6a4fc4;
+  --chart-received: #0f8a6c;
+  --chart-completed: #858397;
+  --chart-failed: #dc3c3d;
 }

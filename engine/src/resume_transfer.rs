@@ -11,6 +11,7 @@ use crate::diagnostics::{self, Recording, Stage, timed};
 use crate::events::{Direction, Event, TransferInfo, emit, plain_path};
 use crate::file_limits::{validate_filename, validate_filesize};
 use crate::folder::{self, check_root};
+use crate::folder_staging::require_bytes;
 use crate::protocol::{
     FileHeader, ResumeHeader, TransferStatus, expect_status, receive_header, receive_offset,
     receive_resume_header, resume_confirmed, send_header, send_offset, send_resume_header,
@@ -174,6 +175,7 @@ pub fn send_file(
             transfer: &info,
             offset,
             files_done: None,
+            reused_bytes: None,
         });
         diagnostics::copy_started(&stream.sock);
         let copied = copy_range(&mut file, stream, &info, &mut hasher, offset, |_, _| {
@@ -419,9 +421,16 @@ pub fn receive_file(
                     contents: Contents::File,
                 },
             )?
+            .directory
         };
         approved = true;
         session.check()?;
+        // The files of a batch were checked together.
+        if accepted.is_none() {
+            let kept = saved.as_ref().map_or(0, |metadata| metadata.offset);
+            require_bytes(&directory, header.filesize.saturating_sub(kept))
+                .map_err(|failure| failure.error)?;
+        }
 
         let (mut file, metadata) = if let Some(metadata) = &mut saved {
             let path = entry.part_path(metadata);
@@ -485,6 +494,7 @@ pub fn receive_file(
             transfer: &info,
             offset,
             files_done: None,
+            reused_bytes: None,
         });
         let mut written = offset;
         diagnostics::copy_started(&stream.sock);

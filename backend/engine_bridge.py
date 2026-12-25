@@ -80,9 +80,10 @@ class EngineBridge:
         return events
 
     @staticmethod
-    async def send_decision(process, request_id, accept):
+    async def send_decision(process, request_id, accept, base=None):
         await EngineBridge.send_command(
             process, {"request_id": request_id, "accept": accept}
+            | ({"base": base} if base is not None else {})
         )
 
     @staticmethod

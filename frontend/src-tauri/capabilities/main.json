@@ -35,6 +35,26 @@
     "allow-resume-queued",
     "allow-remove-queued",
     "allow-resume-transfer",
-    "allow-discard-transfer"
+    "allow-discard-transfer",
+    "allow-change-profile",
+    "allow-save-group",
+    "allow-delete-group",
+    "allow-connect-by-ip",
+    "allow-cancel-connection",
+    "allow-dismiss-connection",
+    "allow-get-history-devices",
+    "allow-get-history-source",
+    "allow-delete-history-entry",
+    "allow-export-history",
+    "allow-get-statistics",
+    "allow-has-tray",
+    "allow-get-folder-versions",
+    "allow-take-shared-paths",
+    "allow-clear-queue",
+    "allow-prioritize-queued",
+    "allow-move-queued",
+    "allow-cancel-operation",
+    "allow-retry-operation",
+    "allow-remove-operation"
   ]
 }

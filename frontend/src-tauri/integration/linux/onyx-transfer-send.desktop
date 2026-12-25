@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Service
+MimeType=all/allfiles;inode/directory;
+Actions=sendWithOnyx
+X-KDE-ServiceTypes=KonqPopupMenu/Plugin
+
+[Desktop Action sendWithOnyx]
+Name=Send with ONYX
+Icon=onyx-transfer-desktop
+TryExec=/usr/bin/onyx-transfer-desktop
+Exec=/usr/bin/onyx-transfer-desktop --send %F

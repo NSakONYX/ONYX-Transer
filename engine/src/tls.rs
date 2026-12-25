@@ -39,6 +39,8 @@ pub const RECEIPT_ALPN: &[u8] = b"onyx-receipts/1";
 pub const FOLDER_ALPN: &[u8] = b"onyx-folders/1";
 // ONB7 sessions with several files, receipts, and all portable names in ONB5.
 pub const FILES_ALPN: &[u8] = b"onyx-files/1";
+// ONB8 sessions, which reuse the files of an earlier version of a folder.
+pub const UPDATE_ALPN: &[u8] = b"onyx-folder-update/1";
 /// How long a paused sender waits until its last data has arrived.
 const PAUSE_DEADLINE: Duration = Duration::from_secs(30);
 
@@ -268,8 +270,9 @@ impl ServerSecurity {
             )
             .map_err(tls_error)?;
         // The first one that the sender offers as well is selected.
-        config.alpn_protocols =
-            vec![FOLDER_ALPN.to_vec(), FILES_ALPN.to_vec(), RECEIPT_ALPN.to_vec()];
+        config.alpn_protocols = [UPDATE_ALPN, FOLDER_ALPN, FILES_ALPN, RECEIPT_ALPN]
+            .map(<[u8]>::to_vec)
+            .to_vec();
 
         Ok(Self {
             config: Arc::new(config),

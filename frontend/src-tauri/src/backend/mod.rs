@@ -22,6 +22,7 @@ use self::{
 };
 
 use crate::notifications::Notifications;
+use crate::tray::{self, Tray};
 
 pub const STATE_EVENT: &str = "backend-state";
 
@@ -100,6 +101,7 @@ impl Backend {
         };
         let _ = app.emit_to("main", STATE_EVENT, &view);
         app.state::<Notifications>().update(app, &view);
+        app.state::<Tray>().update(&view);
     }
 
     pub async fn start(self: &Arc<Self>, app: AppHandle) -> Result<(), ApiError> {
@@ -207,6 +209,8 @@ async fn confirm_exit(app: &AppHandle, message: &'static str) -> bool {
             "Keep open".into(),
         ));
     if let Some(window) = app.get_webview_window("main") {
+        // The question must not stay behind a hidden window.
+        tray::show_window(app);
         dialog = dialog.parent(&window);
     }
     dialog.show(move |confirmed| {

@@ -68,6 +68,22 @@ pub struct FolderState {
     /// Recognizes the published folder if its receipt was not saved in time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<FileId>,
+    /// Only for a Smart Folder Update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update: Option<UpdateState>,
+}
+
+/// What the receiver has found in an earlier version of the folder. The identical files
+/// come first in the order of transmission.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateState {
+    /// Whether the user has chosen an earlier version.
+    pub based: bool,
+    pub identical_files: u32,
+    pub identical_bytes: u64,
+    pub new_files: u32,
+    pub changed_files: u32,
 }
 
 fn is_false(value: &bool) -> bool {

@@ -10,6 +10,14 @@ The WebSocket client reconnects with bounded backoff. React applies versioned sn
 
 During normal exit, the backend asks the engine to stop accepting work. If the receiver has a connection or a transfer is in progress, the desktop prompts before interrupting it. Closing the ownership pipe also stops Python if Tauri disappears. The engine already exits when it loses its Python owner's pipe. Tauri waits for cleanup and terminates its own child if the timeout expires.
 
+The tray icon exists while the app runs. The host updates its menu from the same snapshots as the interface. With `minimize_to_tray` it hides the window when the window is minimized. This changes nothing in the backend, so the receiver, the queue and active transfers continue. **Quit** in the menu ends the app like the close button of the window, with the same confirmation during a transfer and the same orderly stop of the backend and the engine. If the desktop offers no tray, for example without an AppIndicator library, the app starts without an icon and never hides its window.
+
+### Files from a file manager
+
+The file manager integrations start `onyx-transfer-desktop --send PATH...`. Everything after `--send` is a path, also if it begins with a hyphen. No shell is involved, and a control character or a quote in a name has no meaning. If the app already runs, `tauri-plugin-single-instance` hands the arguments to the first instance through the window system on Windows, the session bus on Linux and a socket file on macOS. No network port is opened. The host keeps the paths until the interface takes them with `take_shared_paths` and inspects them like a dropped selection. Only the user can send them.
+
+The integrations are `src-tauri/integration/windows/hooks.nsh`, which writes and removes two verbs under `HKCU\Software\Classes`, and `src-tauri/integration/linux/onyx-transfer-send.desktop`, a service menu that the DEB and RPM packages install.
+
 If startup fails in development, check the selected interpreter, its dependencies, and the profile path. End the other backend normally or select a different profile if the lock is held. Use **Restart backend** after a failed startup or an unexpected exit. A receiver failure can also indicate a missing engine executable or a conflict on TCP 7878. The standalone backend remains available with `python -m backend.main` on loopback port 8000.
 
 Development builds can use an absolute `ONYX_BACKEND_EXECUTABLE` for testing the managed backend. The installed desktop locates the packaged backend relative to Tauri's resource directory. The backend resolves the engine beside its own executable.
@@ -27,6 +35,24 @@ The resume store treats a folder as one transfer with the usual limits, locks, r
 Deleting the data of a large folder can take longer than the API waits. `resume-discard` therefore only marks it, and the backend runs the engine's `resume-clean` command in the background after a discard, at startup and every 15 minutes.
 
 `POST /api/transfers/send` accepts `files` and `folders`. It creates one task for the files and one for every folder. Tasks above the session limit wait in the [queue](#transfer-queue). Transfers, requests, partial transfers and history records of a folder carry `file_count`, and those with progress `files_done`. Both are `null` for a file.
+
+## Smart Folder Update
+
+An `ONB8` session transfers only the files that an earlier version of a folder lacks. The engine negotiates it through the application protocol `onyx-folder-update/1`. If the receiver selects another protocol, the sender stops before it sends anything. A receiver of this version still accepts all earlier formats, which have not changed, and an ordinary folder still uses `ONB6`.
+
+The session begins like `ONB6` with the digest of the manifest, the manifest, all checks and one approval. The approval carries the base, a local folder that the receiving user has chosen. The rest of the protocol is:
+
+1. The receiver tells whether there is a base. Without one, the session continues as an ordinary folder.
+2. The sender reads every file and transmits its SHA-256 digest in the order of the manifest. A zero byte every few seconds shows that it is still reading.
+3. The receiver looks in the base for files with the same relative path and size, computes their digests while it copies them into its private `.onyx-*.part` directory, and keeps the copies that match. It answers with a bitmap of these files.
+4. Both sides order the files with the copied ones first. The transfer then continues like `ONB6` behind them, so saved positions, pausing and receipts work as before.
+5. The receiver reads the whole folder again and compares it with the digests before the folder appears under a free name.
+
+The receiver opens base files read-only, does not follow links and never writes to the base. It makes real copies and no hard links, so later changes to one folder cannot affect the other. The check of the free space covers the whole folder. A resumed session computes the digests of the source again and checks all copies against them. It needs neither the base nor another choice.
+
+The sender learns which offered files the receiver already has, and nothing else. It cannot name a path, list folders or ask about a digest without the approval and a base. The receiver's paths never leave its computer. `GET /api/requests/{id}/versions` lists received folders with the same name from the same device on the loopback API only, and the decision takes the chosen `base`, which must be an existing folder outside the profile.
+
+Both engines report the steps as `phase` with `analysing`, `copying` or `verifying` and their own progress. Speed is measured only while contents cross the network. `folder_compared` provides the `update_summary`. The number of new and changed files is known only to the receiver.
 
 ## File sets and names
 
@@ -46,9 +72,21 @@ A paused transfer has the status `paused` in the live state and in the history. 
 
 ## Transfer queue
 
-`TransferQueue` in the backend holds the outgoing tasks that have no session yet. The state messages list them in `queue` with their `state`, `position` and the reason for `waiting`, which is `session` or `device`. The queue wakes when a process ends, the settings change or discovery reports a device. It starts tasks in order and skips those whose device is not available. `DELETE /api/queue/{id}` removes a task, and `POST /api/queue/{id}/resume` releases a paused one.
+`TransferQueue` in the backend holds the outgoing tasks that have no session yet. The state messages list them in `queue` with their `state`, `position`, `priority` and the reason for `waiting`: `session` (no free session), `earlier` (tasks before it take the free sessions first), `device` (not available), `busy` or `connection` (both are tried again later). The queue wakes when a process ends, the settings change or discovery reports a device. It starts tasks in order and skips those whose device is not available. `DELETE /api/queue/{id}` removes a task, `DELETE /api/queue` removes all that wait, and `POST /api/queue/{id}/resume` releases a paused one.
+
+Tasks start by priority and by their order within a priority. `PUT /api/queue/{id}/priority` changes the priority and `POST /api/queue/{id}/move` the place (`up`, `down` or `first`). A task that waits for a session counts how many later ones have overtaken it, and four of them raise it by one priority. A priority never stops a running transfer.
 
 The `queue` table in SQLite contains only tasks that have not started. A task is deleted there before its engine process starts, so a crash can never send it twice. It returns to the queue only if the engine reports that the connection could not be opened (`connect`) or was closed before the receiver answered the session header (`busy`). Nothing has been offered to the receiver in either case. All tasks for that device then wait until discovery reports it again, 15 seconds later at the earliest if it was busy. The third failed connection attempt of a task is final. A transfer that the user starts while a session is free reports its failure directly.
+
+### Several devices
+
+`POST /api/transfers/send` accepts up to 32 `recipients` by fingerprint, an optional `priority` and `update`. Each combination of a device and a session becomes an ordinary task, so the session limit, the queue, the shared bandwidth schedule, the approval and the certificate check apply without exceptions. With more than one recipient, the tasks share an `operation_id`.
+
+An operation only records which tasks belong together, with the status of each part. It is saved in the `operations` table and listed in `operations` in the state messages. `POST /api/operations/{id}/cancel` cancels all parts that have not finished, and `POST /api/operations/{id}/retry` with a `peer_id` sends the failed parts for one device again. Saved data is resumed if it exists, and files that were already confirmed are left out. The backend keeps the latest 24 operations.
+
+Every session scans and reads the source itself. A shared scan would save some time, but each engine compares the source with its own manifest before and after reading, and this protection against changes stays independent for every recipient.
+
+### Trust and restarts
 
 Removing trust stays refused while transfers are being sent. Otherwise it also removes the queued tasks of the device and records them as failed. A queued task never bypasses the approval of the receiver or the certificate check.
 
@@ -59,6 +97,33 @@ Removing trust stays refused while transfers are being sent. Otherwise it also r
 The engine applies the limit in the transport below TLS, so it covers all protocol versions and the encryption overhead. Each outgoing session is a process of its own. The sessions therefore share a schedule, a small locked file in the resume directory that holds the time when the next bytes may pass. A session reserves a slice of 50 milliseconds, sleeps until it begins and transfers the bytes that the limit allows for it. Slices are taken in turn, which gives parallel transfers equal shares. Unused time is not saved up. Without a limit the engine never opens the file.
 
 The sleep happens before a read or write starts its timeout, and cancelling or pausing ends it at once. A receiver that reads slowly slows the sender down through TCP. The minimum of 1 MiB/s keeps four parallel transfers well within the timeouts.
+
+## Device profiles and groups
+
+The tables `device_profiles` and `device_groups` hold what the user has chosen for a paired device. The key is always the certificate fingerprint. `PUT /api/peers/{fingerprint}/profile` changes single fields, and `POST /api/groups`, `PUT /api/groups/{id}` and `DELETE /api/groups/{id}` manage groups. The state messages carry both as `device_profiles` and `device_groups`. None of this is sent to other devices. Removing trust deletes the profile and the memberships, so a device that is paired again starts without its former permissions. At startup the backend also removes entries of devices that an older version has unpaired.
+
+The profile stores the last address from an announcement or a direct connection, and the last activity with a precision of five minutes. Both are only hints. A wrong address leads to a connection that fails the certificate check.
+
+## Connect by IP
+
+`POST /api/connection` takes a private, link-local or loopback IPv4 address and returns an ID at once. The state messages report the result in `connection`. `POST /api/connection/cancel` stops the attempt. Only one runs at a time.
+
+The backend opens a TLS 1.3 connection to the receiver at the address and computes the fingerprint of its certificate. The handshake proves that the device holds the private key. The connection carries no other data and is closed. If the fingerprint is one of a paired device, the result is `paired`, and the address is used like a discovered one. Every transfer then performs mutual TLS with the saved certificate as always. Otherwise the device can only be paired through the usual [pairing protocol](pairing.md) with its code, its attempt limits and its timeouts. If the address belonged to a paired device, or the user wanted to reach a certain one, a different fingerprint gives `mismatch`. If the receiver is turned off, the backend asks the pairing listener for its public identity instead.
+
+While automatic discovery is on, the backend also asks paired devices that no announcement reaches for their status at the last known address, with the UDP request of older versions. An answer is as unverified as an announcement.
+
+## Automatic approval
+
+The rules of a device are applied in the backend before a request is shown. The request has the status `preparing` until then. If the profile has a folder, the engine first repeats the request with that directory. With `auto_accept`, the backend answers the request in place of the user unless one of these conditions fails:
+
+- The device is still paired, and the pairing was confirmed by both sides.
+- The receiver is turned on and is not stopping.
+- The transfer is neither resumed nor a Smart Folder Update.
+- No file name is taken.
+- Its size and that of all running transfers that were accepted automatically from the device stay within `auto_accept_limit`.
+- The disk can hold it together with everything that accepted transfers will still write there, and keeps 256 MiB free.
+
+Decisions are made one after another under the backend lock, so simultaneous requests cannot share the same allowance. A failed condition turns the request into an ordinary one, and `notice` explains why. The engine validates an automatically accepted transfer exactly like any other: the admission limits, names, paths, manifest, free space, digests and the rule never to replace a file are not part of the approval. `auto_accepted` in the state messages lists the latest 16 decisions, and the history marks them.
 
 ## Receive location
 
@@ -98,7 +163,13 @@ The Python backend runs a dedicated pairing listener on TCP 7881 when incoming p
 
 ## History API and live state
 
-The authenticated `GET /api/history` endpoint retains the `items`, `total`, `limit` and `offset` response and the 50-record default. It accepts `limit` from 1 to 200, a nonnegative `offset`, `search` up to 128 characters, `direction=send|receive`, `status=active|completed|failed|interrupted|cancelled|paused` and `order=desc|asc`. SQLite reads the total and the page in one transaction. The index on `(started_at DESC, id DESC)` preserves a deterministic order for equal timestamps in either direction.
+The authenticated `GET /api/history` endpoint retains the `items`, `total`, `limit` and `offset` response and the 50-record default. It accepts `limit` from 1 to 200, a nonnegative `offset`, `search` up to 128 characters, `direction=send|receive`, `status=active|completed|failed|interrupted|cancelled|paused`, `peer`, `mode=file|folder|update`, the local days `first` and `last`, `sort=date|size|name|device|duration` and `order=desc|asc`. Filtering, sorting and paging happen in SQLite. SQLite reads the total and the page in one transaction. The index on `(started_at DESC, id DESC)` preserves a deterministic order for equal timestamps in either direction.
+
+A resumed transfer replaces the record of its earlier attempt and adds the network bytes, the active time and the number of that attempt to its own. One transfer therefore stays one record, and data that crossed the network twice is counted twice in `network_bytes` but once in `total_bytes`.
+
+`GET /api/history/{id}/source` tells whether a sent file or folder still exists. A file counts as unchanged if its size and modification time are the same. For a folder the answer stays open, because only a new scan could tell. `DELETE /api/history/{id}` deletes a finished record and never touches files. `POST /api/history/export` writes the matching records to a CSV or JSON file that the user has chosen in the save dialog. The file replaces an existing one only when it is complete. The fields are a fixed list without fingerprints and resume keys.
+
+`GET /api/statistics` aggregates the finished records of `today`, `week`, `month`, `all` or a `custom` range in SQLite. It returns totals, a series by hour, day or month and one row per device. The interface asks again only when `history_revision` changes, never on progress. The [usage guide](usage.md#statistics) defines the numbers. Values that older versions did not record are `null`, and `unmeasured` counts such records.
 
 `PUT /api/settings` persists the configuration and returns the saved `settings`. The receiver applies them on its own. `POST /api/server/restart` starts a receiver that has stopped or failed. It returns 202 when the new process is accepted and 409 if the receiver is already running. The next state updates report when the receiver is listening.
 

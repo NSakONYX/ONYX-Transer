@@ -26,7 +26,8 @@ const DECISION_POLL: Duration = Duration::from_millis(10);
 const DECISION_TIME: Duration = Duration::from_secs(60);
 
 enum Answer {
-    Decision(bool),
+    /// Whether to accept, and the earlier version that an update is based on.
+    Decision(bool, Option<PathBuf>),
     /// Save this one transfer in another directory.
     Relocate(PathBuf),
 }
@@ -44,6 +45,14 @@ fn pending() -> &'static Mutex<PendingRequests> {
 struct ApprovalCommand {
     request_id: u64,
     accept: bool,
+    #[serde(default)]
+    base: Option<PathBuf>,
+}
+
+/// What the user has chosen for an accepted transfer.
+pub struct Approval {
+    pub directory: PathBuf,
+    pub base: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -106,7 +115,7 @@ pub fn start_reader(stop_sender: Sender<StopRequest>, managed: bool) -> io::Resu
                         answer(request_id, Answer::Relocate(receive_directory));
                     }
                     Ok(Command::Approval(command)) => {
-                        answer(command.request_id, Answer::Decision(command.accept));
+                        answer(command.request_id, Answer::Decision(command.accept, command.base));
                     }
                     Err(_) => {}
                 }
@@ -138,6 +147,7 @@ pub enum Contents<'a> {
         file_count: u32,
         /// The name that a resumed folder already has.
         saved_name: Option<&'a str>,
+        update: bool,
     },
 }
 
@@ -172,9 +182,10 @@ impl Offer<'_> {
         }
         names.retain(|name| directory.join(name).symlink_metadata().is_ok());
         let folder = match (&self.contents, &folder_name) {
-            (Contents::Folder { file_count, .. }, Some(saved_name)) => Some(FolderOffer {
+            (Contents::Folder { file_count, update, .. }, Some(saved_name)) => Some(FolderOffer {
                 file_count: *file_count,
                 saved_name,
+                update: *update,
             }),
             _ => None,
         };
@@ -194,13 +205,13 @@ impl Offer<'_> {
     }
 }
 
-/// Wait until the user accepts the offer. Returns the directory that they chose
-/// for it, which is the offered one unless they changed it.
+/// Wait until the user accepts the offer. The directory in the answer is the offered
+/// one unless they changed it.
 pub fn request(
     session: &Session,
     stream: &mut ServerTls,
     offer: &Offer<'_>,
-) -> io::Result<PathBuf> {
+) -> io::Result<Approval> {
     session.check()?;
     let request_id = NEXT_REQUEST_ID.fetch_add(
         1,
@@ -215,6 +226,7 @@ pub fn request(
         .insert(request_id, sender);
 
     let mut directory = offer.receive_directory.to_owned();
+    let mut base = None;
     offer.announce(request_id, session.id, &directory);
 
     let read_timeout = stream.sock.replace_read_timeout(DECISION_POLL);
@@ -223,7 +235,10 @@ pub fn request(
         while Instant::now() < deadline {
             session.check()?;
             match receiver.try_recv() {
-                Ok(Answer::Decision(accepted)) => return Ok(Some(accepted)),
+                Ok(Answer::Decision(accepted, chosen)) => {
+                    base = chosen;
+                    return Ok(Some(accepted));
+                }
                 // The saved part of a resumed transfer stays where it is.
                 Ok(Answer::Relocate(chosen)) if !offer.resuming => {
                     directory = chosen;
@@ -284,5 +299,5 @@ pub fn request(
         ));
     }
 
-    Ok(directory)
+    Ok(Approval { directory, base })
 }

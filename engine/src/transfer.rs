@@ -3,6 +3,7 @@ use std::io::{self, Read, Write};
 use crate::approval::{self, Contents, Offer};
 use crate::diagnostics::{Stage, timed};
 use crate::file_limits::{validate_filename, validate_filesize};
+use crate::folder_staging::require_bytes;
 use crate::session::{Session, is_pause};
 use crate::tls::ServerTls;
 use std::ops::Range;
@@ -70,9 +71,10 @@ pub fn receive_file(
             receive_directory: directory,
             resuming: false,
             contents: Contents::File,
-        })?;
+        })?.directory;
         approved = true;
         session.check()?;
+        require_bytes(&directory, header.filesize).map_err(|failure| failure.error)?;
 
         let path = directory.join(&header.filename);
         fs::create_dir_all(&directory)?;
@@ -90,7 +92,12 @@ pub fn receive_file(
             .suffix(".part")
             .tempfile_in(&directory)?;
 
-        emit(Event::TransferStarted { transfer: &info, offset: 0, files_done: None });
+        emit(Event::TransferStarted {
+            transfer: &info,
+            offset: 0,
+            files_done: None,
+            reused_bytes: None,
+        });
         send_status(stream, TransferStatus::Ready)?;
 
         let calculated_hash = copy_with_progress(stream, &mut file, &info, || session.check())?;

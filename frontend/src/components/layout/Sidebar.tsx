@@ -1,9 +1,10 @@
-import { ArrowLeftRight, Hexagon, History, Monitor, Settings } from "lucide-react";
+import { ArrowLeftRight, ChartColumn, Hexagon, History, Monitor, Settings } from "lucide-react";
 
 const pages = [
   { id: "transfer", label: "Transfer", icon: ArrowLeftRight },
   { id: "devices", label: "Devices", icon: Monitor },
   { id: "history", label: "History", icon: History },
+  { id: "statistics", label: "Statistics", icon: ChartColumn },
   { id: "settings", label: "Settings", icon: Settings },
 ] as const;
 

@@ -31,12 +31,17 @@ Version 0.9.0 is a **public beta** for testing on real computers and networks. I
 
 ## Features
 
-- Discover devices on the LAN and pair them with a one-time eight-digit code.
-- Send files and whole folders through the native pickers or drag and drop. The receiver sees every file and its size, and approves a set of files or a folder once.
-- Run multiple outgoing sessions and queue further transfers. Pause, resume or cancel them, and resume eligible partial transfers after an interruption.
+- Discover devices on the LAN or reach them with [Connect by IP](docs/usage.md#connect-by-ip), and pair them with a one-time eight-digit code.
+- Send files and whole folders to one or [several devices](docs/usage.md#send-to-several-devices) through the native pickers, drag and drop or **Send with ONYX** in Windows Explorer and Dolphin. The receiver sees every file and its size, and approves a set of files or a folder once.
+- Update a folder that was sent before with [Smart Folder Update](docs/usage.md#smart-folder-update). Only new and changed files cross the network, and the earlier version stays untouched.
+- Run multiple outgoing sessions and queue further transfers with priorities. Pause, resume or cancel them, and resume eligible partial transfers after an interruption.
+- Keep favorites, local names and groups of devices. Choose a folder for each device, or let a trusted device send up to a size limit without a question with [Auto-Accept](docs/usage.md#accept-transfers-automatically), which is off by default.
 - Choose another folder for a single incoming transfer, and show received files in the file manager.
-- Search and filter local history by direction and status. Inspect timestamps, errors, and SHA-256 checksums where available.
+- Search, filter, sort and export the local history, send a file again, and see [statistics](docs/usage.md#statistics) that never leave the computer.
+- Keep receiving while the window is minimized to the system tray.
 - Configure the device name, receive folder, outgoing session limit, optional bandwidth limits, and ONYX, Dark, or Light theme.
+
+These features describe the current source. The published 0.9.0 installers can lack some of them.
 
 ## Installation
 
@@ -116,6 +121,7 @@ Tauri supervises the backend process. FastAPI coordinates transfers and manages 
 ## Security
 
 - **Peer identity and TLS.** Interactive pairing verifies a one-time code and both device certificates with OPAQUE. Manual pairing uses exchanged public identities and independently verified SHA-256 fingerprints. The transfer engine uses mutual TLS with the saved certificates. [LAN pairing protocol](docs/pairing.md).
+- **Local approval.** Every transfer needs the consent of the receiving user. The only exception is an Auto-Accept rule that this user has set for one paired device. It is bound to the certificate of the device, limited in size and removed together with the trust. [Conditions](docs/architecture.md#automatic-approval).
 - **Transfer integrity.** SHA-256 checksums verify received file contents. A folder appears in the receive directory only after all of its files have been verified. Resume also checks the retained data before continuing a partial transfer.
 - **Discovery and local API.** UDP discovery announcements report addresses and require separate identity verification. The desktop backend listens on loopback, and Tauri supplies a per-session token for local REST and WebSocket requests.
 

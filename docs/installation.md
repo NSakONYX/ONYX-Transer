@@ -20,7 +20,7 @@ sha256sum --ignore-missing -c SHA256SUMS.txt
 
 ## Install on Windows
 
-The installer targets Windows 10 and Windows 11 x64. Run `ONYX.Transfer_0.9.0_x64-setup.exe` to install for the current Windows user and add **ONYX Transfer** to the Start menu. Remove it through **Settings → Apps → Installed apps**.
+The installer targets Windows 10 and Windows 11 x64. Run `ONYX.Transfer_0.9.0_x64-setup.exe` to install for the current Windows user and add **ONYX Transfer** to the Start menu. Installers built from the current source also add **Send with ONYX** to the context menu of files and folders, for the same user and without administrator rights. Remove it through **Settings → Apps → Installed apps**.
 
 The application includes its Python runtime, backend and transfer engine. It requires Microsoft Edge WebView2 Runtime. If WebView2 is missing, the installer runs the embedded Microsoft bootstrapper, which needs internet access to download the runtime. The installer is unsigned, so Windows may display a SmartScreen prompt.
 
@@ -61,6 +61,8 @@ On Fedora, install the RPM with DNF.
 sudo dnf install ./ONYX.Transfer-0.9.0-1.x86_64.rpm
 onyx-transfer-desktop
 ```
+
+DEB and RPM packages built from the current source also install a Dolphin service menu for **Send with ONYX** and recommend the Ayatana AppIndicator library, `libayatana-appindicator3-1` or `libayatana-appindicator-gtk3`, which the tray icon needs. Without it the app runs without a tray icon. GNOME shows tray icons only with an extension. The AppImage does not add entries to file managers.
 
 The installed packages also add **ONYX Transfer** to the desktop application menu. Identity, settings, history and partial transfers use the existing `~/.onyx-transfer` profile by default. The default receive directory is `~/ONYX-Received`. Set `ONYX_DATA_DIR` to an absolute path outside the installation or extracted AppImage to use a different backend profile. For an isolated desktop test, also set `HOME` and the XDG data, config and cache directories to temporary paths to isolate the WebView and the default receive directory.
 

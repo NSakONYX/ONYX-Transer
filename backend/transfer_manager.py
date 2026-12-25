@@ -1,15 +1,22 @@
+import time
 from collections import deque
 from datetime import UTC, datetime
+from pathlib import Path
 
 RECENT_TRANSFER_LIMIT = 64
+# Buffers fill at once, so the first moments show a speed that the network never had.
+PEAK_DELAY = 1
 
 
 class TransferManager:
     def __init__(self):
         self.transfers = {}
         self.completed = deque()
+        # The start time and first byte of running transfers.
+        self.meters = {}
 
-    def handle_event(self, job_id, event, peer_id=None):
+    def handle_event(self, job_id, event, peer_id=None, context=None):
+        """Apply an engine event. The context holds what only the backend knows."""
         event_type = event.get("event")
 
         if event_type not in (
@@ -21,6 +28,8 @@ class TransferManager:
             "transfer_interrupted",
             "transfer_cancelled",
             "transfer_paused",
+            "transfer_phase",
+            "folder_compared",
         ):
             return None
 
@@ -59,7 +68,21 @@ class TransferManager:
                 "error": None,
                 "started_at": datetime.now(UTC).isoformat(),
                 "finished_at": None,
-            }
+                "operation_id": None,
+                "source": None,
+                "source_modified": None,
+                "offered_name": info["filename"] if "file_count" in info else None,
+                "mode": None,
+                "update_summary": None,
+                # File contents without protocol data.
+                "network_bytes": None,
+                "reused_bytes": None,
+                "active_seconds": None,
+                "peak_bps": None,
+                "auto_accepted": False,
+                # What a Smart Folder Update does while no data crosses the network.
+                "phase": None,
+            } | (context or {})
 
         transfer = self.transfers[transfer_id]
         if transfer["status"] != "active":
@@ -75,8 +98,24 @@ class TransferManager:
                 transfer["transferred_bytes"] = offset
                 size = transfer["total_bytes"]
                 transfer["percentage"] = offset * 100.0 / size if size else 100.0
+                transfer["phase"] = None
+                transfer["network_bytes"] = 0
+                transfer["reused_bytes"] = event.get("reused_bytes")
+                self.meters[transfer_id] = (time.monotonic(), offset)
+
+            case "transfer_phase":
+                transfer["awaiting_receiver"] = False
+                transfer["phase"] = {
+                    "name": event["phase"],
+                    "done_bytes": event["done_bytes"],
+                    "total_bytes": event["total_bytes"],
+                }
+
+            case "folder_compared":
+                transfer["update_summary"] = event["summary"]
 
             case "transfer_progress":
+                self._measure(transfer, event)
                 transfer["percentage"] = event["percentage"]
 
                 transfer["transferred_bytes"] = event["transferred_bytes"]
@@ -93,6 +132,11 @@ class TransferManager:
                 transfer["filename"] = info["filename"]
 
                 transfer["transferred_bytes"] = transfer["total_bytes"]
+                if started := self.meters.get(transfer_id):
+                    transfer["network_bytes"] = transfer["total_bytes"] - started[1]
+                else:
+                    # Only a lost confirmation was missing.
+                    transfer["network_bytes"] = transfer["network_bytes"] or 0
 
                 transfer["eta_seconds"] = 0.0
                 transfer["sha256"] = event["sha256"]
@@ -114,7 +158,21 @@ class TransferManager:
                 transfer["eta_seconds"] = None
                 transfer["finished_at"] = datetime.now(UTC).isoformat()
 
+        if transfer["status"] != "active":
+            transfer["phase"] = None
+            self.meters.pop(transfer_id, None)
         return transfer.copy()
+
+    def _measure(self, transfer, event):
+        started = self.meters.get(transfer["id"])
+        if started is None:
+            return
+        elapsed = time.monotonic() - started[0]
+        transfer["network_bytes"] = max(event["transferred_bytes"] - started[1], 0)
+        transfer["active_seconds"] = elapsed
+        # The last update reports the average of the whole transfer.
+        if event["transferred_bytes"] < transfer["total_bytes"] and elapsed >= PEAK_DELAY:
+            transfer["peak_bps"] = max(transfer["peak_bps"] or 0.0, event["speed_bps"])
 
     def _continue_paused(self, info):
         """A paused transfer continues as a new one with the same key."""
@@ -132,6 +190,7 @@ class TransferManager:
             "session_id": None,
             "peer_id": peer_id,
             "awaiting_receiver": False,
+            "phase": None,
         })
 
     def end_pause(self, transfer_id, status, error):
@@ -149,6 +208,7 @@ class TransferManager:
         ]
         for transfer_id in unstarted:
             del self.transfers[transfer_id]
+            self.meters.pop(transfer_id, None)
         return unstarted
 
     def finish_job(self, job_id, message):
@@ -158,6 +218,8 @@ class TransferManager:
             if transfer["job_id"] == job_id and transfer["status"] == "active":
                 transfer["status"] = "interrupted"
                 transfer["awaiting_receiver"] = False
+                transfer["phase"] = None
+                self.meters.pop(transfer["id"], None)
                 transfer["error"] = message
 
                 transfer["finished_at"] = datetime.now(UTC).isoformat()
@@ -190,3 +252,11 @@ class TransferManager:
 
     def get_transfers(self):
         return [transfer.copy() for transfer in self.transfers.values()]
+
+
+def source_details(path):
+    """Return the path of a file or folder to send, and when it was last modified."""
+    try:
+        return {"source": path, "source_modified": Path(path).stat().st_mtime}
+    except OSError:
+        return {"source": path}

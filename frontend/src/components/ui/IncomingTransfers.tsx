@@ -3,11 +3,15 @@ import type { PropsWithChildren } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { X } from "lucide-react";
 import { useBackend } from "../../context/BackendProvider";
+import { useAction } from "../../hooks/useAction";
+import { useDeviceNames } from "../../hooks/useDevices";
 import { requestElementId } from "../../hooks/useNotificationFocus";
 import { backendApi, describeError } from "../../services/backend";
-import { formatBytes, formatFiles } from "../../services/format";
+import { formatBytes, formatDate, formatFiles } from "../../services/format";
 import { takenNote } from "../../services/transfers";
-import type { IncomingRequest, RequestResult } from "../../types/backend";
+import type { AutoAccepted, IncomingRequest, RequestResult } from "../../types/backend";
+import { BaseChoice } from "./BaseChoice";
+import type { Base } from "./BaseChoice";
 import { SessionControls } from "./SessionControls";
 
 type Decision = { state: "choosing" | "sending" | "submitted" | "closed" | "failed"; error?: string };
@@ -46,13 +50,47 @@ function ApprovalDialog({ children }: PropsWithChildren) {
   );
 }
 
+/** Tells about a transfer that a rule of the user has accepted. */
+function AcceptedNotice({ item, name, online, onDismiss }: {
+  item: AutoAccepted;
+  name: string;
+  online: boolean;
+  onDismiss: () => void;
+}) {
+  const { pending, error, run } = useAction();
+  const { view } = useBackend();
+  const enabled = view.snapshot?.device_profiles.some((profile) => profile.fingerprint === item.peer_id && profile.auto_accept);
+  return (
+    <li className="live-row">
+      <div className="file-details" role="status">
+        <strong title={item.filename}>{item.filename}</strong>
+        <span title={item.receive_directory}>Accepted automatically from {name} · {formatBytes(item.total_bytes)} · {
+          formatDate(item.accepted_at)} · {item.receive_directory}</span>
+        {error && <span className="error-text" role="alert">{error}</span>}
+      </div>
+      {enabled && <button type="button" className="text-button" disabled={!online || pending !== null}
+        aria-label={`Turn off Auto-Accept for ${name}`}
+        onClick={() => void run("off", () => backendApi.changeProfile(item.peer_id, { auto_accept: false }))}>
+        Turn off Auto-Accept
+      </button>}
+      <button type="button" className="icon-button" aria-label={`Dismiss notice for ${item.filename}`} onClick={onDismiss}>
+        <X size={15} aria-hidden="true" />
+      </button>
+    </li>
+  );
+}
+
 export function IncomingTransfers() {
-  const { view, peers } = useBackend();
+  const { view } = useBackend();
+  const names = useDeviceNames();
   const requests = view.snapshot?.pending_requests ?? emptyRequests;
+  // The rules of a device are applied to a new request before the user sees it.
+  const shown = requests.filter((request) => request.status !== "preparing");
   const results = view.snapshot?.request_results ?? [];
   const sessions = new Map(view.snapshot?.sessions.map((session) => [session.id, session]));
   const [decisions, setDecisions] = useState<Record<string, Decision>>({});
   const [dismissed, setDismissed] = useState<string[]>([]);
+  const [bases, setBases] = useState<Record<string, Base>>({});
   const locked = useRef(new Set<string>());
 
   useEffect(() => {
@@ -71,7 +109,7 @@ export function IncomingTransfers() {
     locked.current.add(id);
     setDecisions((current) => ({ ...current, [id]: { state: "sending" } }));
     try {
-      await backendApi.decide(id, accept);
+      await backendApi.decide(id, accept, accept ? bases[id] ?? null : null);
       setDecisions((current) => ({ ...current, [id]: { state: "submitted" } }));
     } catch (error) {
       const closed = typeof error === "object" && error !== null && "code" in error
@@ -106,15 +144,21 @@ export function IncomingTransfers() {
   }
 
   const visibleResults = results.filter((result) => !dismissed.includes(result.id)).reverse();
-  if (!requests.length && !visibleResults.length) return null;
+  const accepted = view.snapshot?.auto_accepted ?? [];
+  const visibleAccepted = accepted.filter((item) => !dismissed.includes(item.id)).reverse();
+  if (!shown.length && !visibleResults.length && !visibleAccepted.length) return null;
+
+  function dismiss(ids: string[]) {
+    const known = new Set([...results, ...accepted].map((item) => item.id));
+    setDismissed((previous) => [...previous.filter((id) => known.has(id)), ...ids]);
+  }
 
   return (
     <>
-      {requests.length > 0 && <ApprovalDialog>
+      {shown.length > 0 && <ApprovalDialog>
         <ul className="live-list">
-          {requests.map((request) => {
+          {shown.map((request) => {
             const decision = decisions[request.id];
-            const sender = peers?.data?.find((peer) => peer.fingerprint === request.peer_id);
             const submitted = request.status === "responded" || decision?.state === "submitted";
             const identity = request.peer_id.slice(0, 12);
             const session = request.session_id ? sessions.get(request.session_id) : undefined;
@@ -127,8 +171,10 @@ export function IncomingTransfers() {
                 <div className="file-details">
                   <strong title={request.filename}>{title}</strong>
                   {request.resuming && <span>Resume requested</span>}
-                  <span title={request.peer_id}>{sender?.name ?? identity} · Verified TLS identity · {
-                    request.file_count !== null && `Folder with ${formatFiles(request.file_count)} · `}{formatBytes(request.total_bytes)}</span>
+                  {request.update && <span>Smart Folder Update</span>}
+                  <span title={request.peer_id}>{names.get(request.peer_id) ?? identity} · Verified TLS identity</span>
+                  <span>{request.file_count !== null && `Folder with ${formatFiles(request.file_count)} · `}{formatBytes(request.total_bytes)}</span>
+                  {request.notice && <span className="request-notice">{request.notice}</span>}
                   {request.files && <ul className="offered-files" aria-label="Files in this transfer" tabIndex={0}>
                     {request.files.map((file) => (
                       <li key={file.name}>
@@ -148,6 +194,8 @@ export function IncomingTransfers() {
                   {request.saved_name && request.saved_name !== request.filename && (
                     <span title={request.saved_name}>The name is taken. The folder will be saved as {request.saved_name}</span>
                   )}
+                  {request.update && !submitted && <BaseChoice request={request} value={bases[request.id]} disabled={Boolean(unavailable)}
+                    onChange={(base) => setBases((current) => ({ ...current, [request.id]: base }))} />}
                   {decision?.error && <span className="error-text" role="alert">{decision.error}</span>}
                 </div>
                 <div className="button-group">
@@ -156,7 +204,7 @@ export function IncomingTransfers() {
                       disabled={unavailable}
                       onClick={() => void decide(request.id, false)}>{request.files ? "Decline all" : "Decline"}</button>
                     <button className="button primary-button" type="button" aria-label={`Accept ${title}`}
-                      disabled={unavailable || taken !== null}
+                      disabled={unavailable || taken !== null || (request.update && bases[request.id] === undefined)}
                       onClick={(event) => {
                           // The next request can move under the pointer during a double click.
                           if (event.detail < 2) void decide(request.id, true);
@@ -169,11 +217,17 @@ export function IncomingTransfers() {
           })}
         </ul>
       </ApprovalDialog>}
-      {visibleResults.length > 0 && <section className="incoming-notices" aria-labelledby="incoming-heading">
+      {visibleResults.length + visibleAccepted.length > 0 && <section className="incoming-notices" aria-labelledby="incoming-heading">
         <div className="section-heading">
           <h2 id="incoming-heading">Incoming transfers</h2>
+          {visibleResults.length + visibleAccepted.length > 1 && <button type="button" className="text-button"
+            onClick={() => dismiss([...visibleResults, ...visibleAccepted].map((item) => item.id))}>Dismiss all</button>}
         </div>
         <ul className="live-list">
+          {visibleAccepted.map((item) => (
+            <AcceptedNotice key={item.id} item={item} name={names.get(item.peer_id) ?? item.peer_id.slice(0, 12)}
+              online={view.status === "connected"} onDismiss={() => dismiss([item.id])} />
+          ))}
           {visibleResults.map((result) => (
             <li className="live-row" key={result.id}>
               <div className="file-details" role="status">
@@ -181,7 +235,7 @@ export function IncomingTransfers() {
                 <span>Incoming request {outcomes[result.decision]}.</span>
               </div>
               <button type="button" className="icon-button" aria-label={`Dismiss notice for ${result.filename}`}
-                onClick={() => setDismissed((previous) => [...previous.filter((id) => results.some((item) => item.id === id)), result.id])}>
+                onClick={() => dismiss([result.id])}>
                 <X size={15} aria-hidden="true" />
               </button>
             </li>

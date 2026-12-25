@@ -70,10 +70,7 @@ async def lifespan(app: FastAPI):
                 print(f"Local development API token: {API_TOKEN}", file=sys.stderr)
 
             try:
-                await manager.pairing.configure()
-                manager.receiver.start()
-                await manager.queue.start()
-                manager.discovery.start(manager.discovery_configuration)
+                await manager.start()
                 yield
             finally:
                 maintenance.cancel()

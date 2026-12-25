@@ -123,6 +123,46 @@ impl<'a> TransferProgress<'a> {
     }
 }
 
+/// Progress of a step that is not a transfer, so it has no speed.
+pub struct PhaseProgress<'a> {
+    info: &'a TransferInfo,
+    phase: &'static str,
+    done: u64,
+    total: u64,
+    last_update: Instant,
+}
+
+impl<'a> PhaseProgress<'a> {
+    pub fn new(info: &'a TransferInfo, phase: &'static str, total: u64) -> Self {
+        let progress = Self {
+            info,
+            phase,
+            done: 0,
+            total,
+            last_update: Instant::now(),
+        };
+        progress.display();
+        progress
+    }
+
+    pub fn advance(&mut self, bytes: u64) {
+        self.done += bytes;
+        if self.last_update.elapsed() >= UPDATE_INTERVAL {
+            self.display();
+            self.last_update = Instant::now();
+        }
+    }
+
+    fn display(&self) {
+        emit(Event::TransferPhase {
+            transfer: self.info,
+            phase: self.phase,
+            done_bytes: self.done,
+            total_bytes: self.total,
+        });
+    }
+}
+
 fn speed(bytes: u64, time: Duration) -> f64 {
     if time.is_zero() {
         return 0.0;

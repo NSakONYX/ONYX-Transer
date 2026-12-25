@@ -1,16 +1,23 @@
 import { memo } from "react";
-import { ChevronDown, File, FilePlus, Folder, FolderPlus, RefreshCw, Send, Upload, X } from "lucide-react";
-import { ReceiverStatus } from "../components/ui/ReceiverStatus";
-import { TransferFeed } from "../components/ui/TransferFeed";
+import { File, FilePlus, Folder, FolderPlus, Monitor, RefreshCw, Send, Upload, X } from "lucide-react";
+import { EmptyState } from "../components/ui/EmptyState";
 import { PartialTransfers } from "../components/ui/PartialTransfers";
+import { priorityLabels } from "../components/ui/QueuedTransferRow";
+import { ReceiverStatus } from "../components/ui/ReceiverStatus";
+import { RecipientPicker } from "../components/ui/RecipientPicker";
+import { Select } from "../components/ui/Select";
+import { TransferFeed } from "../components/ui/TransferFeed";
 import { useBackend } from "../context/BackendProvider";
+import { useDevices } from "../hooks/useDevices";
+import type { SendOptions, useFileSelection } from "../hooks/useFileSelection";
+import { olderNote, recipientNote } from "../services/devices";
 import { formatBytes, formatFiles } from "../services/format";
-import { findDestination, localCandidates, sendBlocker } from "../services/transfers";
-import type { Destination, SelectedFolder } from "../types/backend";
-import type { useFileSelection } from "../hooks/useFileSelection";
+import type { SpeedLog } from "../services/speed";
+import { sendBlocker } from "../services/transfers";
+import type { Priority, SelectedFile, SelectedFolder } from "../types/backend";
 
 type Selection = ReturnType<typeof useFileSelection>;
-type FileQueueProps = Pick<Selection, "files" | "activity" | "dragging" | "error" | "pick" | "remove" | "clear">;
+type FileQueueProps = Pick<Selection, "files" | "activity" | "error" | "pick" | "remove" | "clear"> & { dragging: boolean };
 
 function skippedItems({ skipped, skipped_paths: paths }: SelectedFolder) {
   const rest = skipped - Math.min(skipped, 3);
@@ -18,12 +25,18 @@ function skippedItems({ skipped, skipped_paths: paths }: SelectedFolder) {
     + paths.slice(0, 3).join(", ") + (rest ? ` and ${rest} more` : "");
 }
 
+function measure(files: SelectedFile[]) {
+  return {
+    bytes: files.reduce((bytes, file) => bytes + (file.bytes ?? 0), 0),
+    count: files.reduce((sum, file) => sum + (file.folder ? file.folder.files : 1), 0),
+  };
+}
+
 // Progress snapshots can arrive while the user is managing a large selection.
 const FileQueue = memo(function FileQueue({ files, activity, dragging, error, pick, remove, clear }: FileQueueProps) {
-  const total = files.reduce((bytes, file) => bytes + (file.bytes ?? 0), 0);
+  const { bytes, count } = measure(files);
   const unknownSize = files.some((file) => file.bytes === null);
   const folders = files.some((file) => file.folder);
-  const count = files.reduce((sum, file) => sum + (file.folder ? file.folder.files : 1), 0);
   return (
     <section className="page-section" aria-labelledby="files-heading">
       <div className="section-heading">
@@ -32,7 +45,7 @@ const FileQueue = memo(function FileQueue({ files, activity, dragging, error, pi
           <button type="button" className="text-button" onClick={clear} disabled={activity !== null}>Clear all</button>
         )}
       </div>
-      <div className="file-picker" data-dragging={dragging}>
+      <div className="file-picker" data-dragging={dragging} data-compact={files.length > 0}>
         <span className="picker-icon"><Upload size={23} aria-hidden="true" /></span>
         <strong role="status">{activity === "select" ? "Reading the selection…" : "Drop files and folders here"}</strong>
         <div className="button-group">
@@ -69,7 +82,7 @@ const FileQueue = memo(function FileQueue({ files, activity, dragging, error, pi
               </li>
             ))}
           </ul>
-          <p className="field-note">{folders && `${files.length} ${files.length === 1 ? "item" : "items"} · `}{formatFiles(count)} · {formatBytes(total)}
+          <p className="field-note">{folders && `${files.length} ${files.length === 1 ? "item" : "items"} · `}{formatFiles(count)} · {formatBytes(bytes)}
             {unknownSize && " measured"}</p>
         </>
       )}
@@ -77,23 +90,38 @@ const FileQueue = memo(function FileQueue({ files, activity, dragging, error, pi
   );
 });
 
-export function TransferPage({ selection, target, onTarget }: {
+export function TransferPage({
+  selection, dragging, speeds, recipients, onRecipients, options, onOptions, onSent, onDevices,
+}: {
   selection: Selection;
-  target: Destination | null;
-  onTarget: (target: Destination | null) => void;
+  dragging: boolean;
+  speeds: SpeedLog;
+  recipients: string[];
+  onRecipients: (recipients: string[]) => void;
+  options: SendOptions;
+  onOptions: (options: SendOptions) => void;
+  onSent: () => void;
+  onDevices: () => void;
 }) {
-  const { files, activity, dragging, error, notice, pick, send, remove, clear } = selection;
+  const { files, activity, error, notice, pick, send, remove, clear } = selection;
   const { view, peers, busy, act } = useBackend();
-  const fingerprint = target?.fingerprint ?? "";
-  const devices = view.snapshot?.devices ?? [];
-  const trusted = peers?.data ?? [];
-  const destination = findDestination(fingerprint, devices, trusted, target?.address);
-  const addresses = destination ? localCandidates(fingerprint, devices) : [];
+  const { devices, loaded } = useDevices();
   const online = view.status === "connected";
   const discovering = busy === "discover" || view.snapshot?.jobs.some(
     (job) => job.kind === "discover" && (job.status === "starting" || job.status === "running"),
   );
-  const blocker = sendBlocker(view.status, files, destination);
+  const chosen = devices.filter((device) => recipients.includes(device.fingerprint));
+  const folders = files.filter((file) => file.folder).length;
+  const update = options.update && folders > 0;
+  const blocker = sendBlocker(view.status, files, chosen.length);
+  const { bytes, count } = measure(files);
+  const names = chosen.length > 2 ? `${chosen.length} devices` : chosen.map((device) => device.name).join(" and ");
+  const summary = blocker ?? [
+    `${formatFiles(count)} · ${formatBytes(bytes)} to ${names}`,
+    chosen.length > 1 && !update && `${formatBytes(bytes * chosen.length)} in total`,
+  ].filter(Boolean).join(" · ");
+  const waiting = blocker ? null : recipientNote(chosen);
+  const older = update ? olderNote(chosen) : null;
 
   return (
     <>
@@ -105,58 +133,60 @@ export function TransferPage({ selection, target, onTarget }: {
       <FileQueue files={files} activity={activity} dragging={dragging}
         error={error} pick={pick} remove={remove} clear={clear} />
 
-      <section className="page-section destination" aria-labelledby="destination-heading">
+      <section className="page-section" aria-labelledby="destination-heading">
         <div className="section-heading">
-          <h2 id="destination-heading"><label htmlFor="transfer-destination">Destination</label></h2>
-          <button className="button" type="button" disabled={!online || busy !== null || discovering}
-            onClick={() => void act("discover")}>
-            <RefreshCw size={15} aria-hidden="true" /> {discovering ? "Discovering…" : "Refresh devices"}
-          </button>
-        </div>
-        <div className="destination-controls">
-          <div className="select-field">
-            <select id="transfer-destination" aria-describedby="destination-help"
-              value={trusted.some((peer) => peer.fingerprint === fingerprint) ? fingerprint : ""}
-              disabled={!online || activity === "send"} onChange={(event) =>
-                onTarget(event.target.value ? { fingerprint: event.target.value } : null)}>
-              <option value="">Select a destination</option>
-              {trusted.map((peer) => {
-                const device = findDestination(peer.fingerprint, devices, trusted);
-                return <option key={peer.fingerprint} value={peer.fingerprint} disabled={!device}>
-                  {peer.name} · {peer.fingerprint.slice(0, 12)} · {device
-                    ? device.address : devices.some((report) => report.peer_id === peer.fingerprint)
-                      ? "Receiver unavailable" : "Offline"}
-                </option>;
-              })}
-            </select>
-            <ChevronDown aria-hidden="true" size={16} />
+          <h2 id="destination-heading">Send to{chosen.length > 1 && <span className="count">{chosen.length}</span>}</h2>
+          <div className="button-group">
+            {chosen.length > 0 && <button type="button" className="text-button" disabled={activity === "send"}
+              onClick={() => onRecipients([])}>Clear</button>}
+            <button className="button" type="button" disabled={!online || busy !== null || discovering}
+              onClick={() => void act("discover")}>
+              <RefreshCw size={15} aria-hidden="true" /> {discovering ? "Discovering…" : "Refresh devices"}
+            </button>
           </div>
+        </div>
+        {devices.length ? <RecipientPicker selected={recipients} disabled={!online || activity === "send"} onChange={onRecipients} />
+          : loaded ? (
+            <div className="empty-state">
+              <Monitor aria-hidden="true" size={18} />
+              <span>No paired devices</span>
+              <button type="button" className="button" onClick={onDevices}>Add a device</button>
+            </div>
+          ) : <EmptyState icon={Monitor} label={peers?.error ?? (online ? "Loading paired devices…" : "Connect to view paired devices.")} />}
+
+        {folders > 0 && (
+          <label className="option-row">
+            <input type="checkbox" className="settings-checkbox" checked={options.update} disabled={activity === "send"}
+              onChange={(event) => onOptions({ ...options, update: event.target.checked })} />
+            <span><strong>Smart Folder Update</strong>
+              <span className="field-note">Transfers only what changed since an earlier version. The receiver chooses that
+                version, which stays as it is, and gets a complete new folder.{files.length > folders && " Files are sent as usual."}</span></span>
+          </label>
+        )}
+
+        <div className="send-bar">
+          <label className="inline-field">
+            Priority
+            <Select value={options.priority ?? ""} disabled={activity === "send"}
+              onChange={(event) => onOptions({ ...options, priority: (event.target.value || null) as Priority | null })}>
+              <option value="">Default of the device</option>
+              {Object.entries(priorityLabels).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+            </Select>
+          </label>
+          <p id="destination-help" className="field-note" role="status">{notice || summary}</p>
           <button className="button primary-button" type="button" aria-describedby="destination-help"
             disabled={Boolean(blocker) || activity !== null}
-            onClick={() => void send(view.status, destination)}>
+            onClick={() => void send(view.status, chosen.map((device) => device.fingerprint), options, onSent)}>
             <Send size={15} aria-hidden="true" />
-            {activity === "send" ? "Submitting…" : files.some((file) => file.folder) ? "Send" : "Send files"}
+            {activity === "send" ? "Submitting…" : chosen.length > 1 ? `Send to ${chosen.length} devices` : "Send"}
           </button>
         </div>
-        {destination && (addresses.length > 1 ? (
-          <div className="settings-row destination-address">
-            <label htmlFor="transfer-address">Discovered address</label>
-            <div className="select-field">
-              <select id="transfer-address" value={destination.address} disabled={activity === "send"}
-                onChange={(event) => onTarget({ fingerprint, address: event.target.value })}>
-                {addresses.map((device) => <option key={device.address}>{device.address}</option>)}
-              </select>
-              <ChevronDown aria-hidden="true" size={16} />
-            </div>
-          </div>
-        ) : <p className="field-note">Discovered address {destination.address}</p>)}
-        <p id="destination-help" className="field-note" role="status">
-          {peers?.error ?? (online && !peers ? "Loading paired devices…" : (notice || blocker))}
-        </p>
+        {older && <p className="field-note warning-note" role="status">{older}</p>}
+        {waiting && <p className="field-note" role="status">{waiting}</p>}
       </section>
 
-      <PartialTransfers view={view} peers={trusted} />
-      <TransferFeed view={view} peers={trusted} />
+      <PartialTransfers view={view} />
+      <TransferFeed view={view} speeds={speeds} />
     </>
   );
 }

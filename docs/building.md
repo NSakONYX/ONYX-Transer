@@ -42,7 +42,8 @@ Install Node.js 22.12 or newer, npm and a current stable Rust GNU toolchain with
 ```sh
 sudo apt update
 sudo apt install build-essential pkg-config curl ca-certificates file \
-  libgtk-3-dev libwebkit2gtk-4.1-dev libssl-dev libdbus-1-dev patchelf
+  libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libssl-dev \
+  libdbus-1-dev patchelf
 rustup target add x86_64-unknown-linux-gnu
 ```
 
@@ -50,7 +51,8 @@ For development on Fedora, install the equivalent native dependencies using Fedo
 
 ```sh
 sudo dnf install gcc gcc-c++ make pkgconf-pkg-config curl ca-certificates file \
-  gtk3-devel webkit2gtk4.1-devel openssl-devel dbus-devel patchelf
+  gtk3-devel webkit2gtk4.1-devel libayatana-appindicator-gtk3-devel openssl-devel \
+  dbus-devel patchelf
 ```
 
 From the repository root, choose the bundle format.

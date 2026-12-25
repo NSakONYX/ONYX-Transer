@@ -5,11 +5,15 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use super::model::{
-    CancelReceipt, History, HistoryQuery, Peer, PublicIdentity, ReceivedLocation, SendReceipt,
-    SendRequest, Settings, SettingsResult, Snapshot,
+    CancelReceipt, DeviceGroup, DeviceProfile, ExportFormat, FolderVersion, GroupRequest, History,
+    HistoryDevice, HistoryFilter, HistoryPage, HistorySource, Peer, Priority, ProfileChanges,
+    PublicIdentity, QueueDirection, ReceivedLocation, SendReceipt, SendRequest, Settings,
+    SettingsResult, Snapshot, Statistics, StatisticsQuery,
 };
 
 pub const MAX_RESPONSE: usize = 4 * 1024 * 1024;
+/// Writing a long history to a slow disk takes longer than other requests.
+const EXPORT_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ApiError {
@@ -174,7 +178,7 @@ impl BackendApi {
 
     async fn delete(&self, path: &str) -> Result<(), ApiError> {
         let result: Acknowledgement = self.request(Method::DELETE, path, None).await?;
-        if result.status == "removed" {
+        if matches!(result.status.as_str(), "removed" | "deleted" | "dismissed") {
             Ok(())
         } else {
             Err(ApiError::INVALID_RESPONSE)
@@ -218,6 +222,69 @@ impl BackendApi {
         self.delete(&format!("/api/peers/{fingerprint}")).await
     }
 
+    pub async fn change_profile(
+        &self,
+        fingerprint: &str,
+        changes: ProfileChanges,
+    ) -> Result<DeviceProfile, ApiError> {
+        if !valid_fingerprint(fingerprint) {
+            return Err(ApiError::new(
+                "invalid_request",
+                "Invalid device fingerprint.",
+            ));
+        }
+        self.request(
+            Method::PUT,
+            &format!("/api/peers/{fingerprint}/profile"),
+            Some(Value::Object(changes)),
+        )
+        .await
+    }
+
+    pub async fn save_group(&self, group: GroupRequest) -> Result<DeviceGroup, ApiError> {
+        let body = Some(json!({ "name": group.name, "members": group.members }));
+        match group.id {
+            Some(id) => {
+                validate_id(&id)?;
+                self.request(Method::PUT, &format!("/api/groups/{id}"), body).await
+            }
+            None => self.request(Method::POST, "/api/groups", body).await,
+        }
+    }
+
+    pub async fn delete_group(&self, id: &str) -> Result<(), ApiError> {
+        validate_id(id)?;
+        self.delete(&format!("/api/groups/{id}")).await
+    }
+
+    /// Look for a device at an address. The state reports the result under the returned ID.
+    pub async fn connect(
+        &self,
+        address: &str,
+        expected: Option<String>,
+    ) -> Result<String, ApiError> {
+        #[derive(Deserialize)]
+        struct Started {
+            id: String,
+        }
+
+        self.request::<Started>(
+            Method::POST,
+            "/api/connection",
+            Some(json!({ "address": address, "expected": expected })),
+        )
+        .await
+        .map(|started| started.id)
+    }
+
+    pub async fn cancel_connection(&self) -> Result<(), ApiError> {
+        self.post("/api/connection/cancel", None, "cancelled").await
+    }
+
+    pub async fn dismiss_connection(&self) -> Result<(), ApiError> {
+        self.delete("/api/connection").await
+    }
+
     pub async fn peers(&self) -> Result<Vec<Peer>, ApiError> {
         self.request(Method::GET, "/api/peers", None).await
     }
@@ -257,8 +324,58 @@ impl BackendApi {
         Ok(response.code)
     }
 
-    pub async fn history(&self, query: HistoryQuery) -> Result<History, ApiError> {
-        self.send_request(self.route(Method::GET, "/api/history").query(&query))
+    pub async fn history(
+        &self,
+        filter: HistoryFilter,
+        page: HistoryPage,
+    ) -> Result<History, ApiError> {
+        self.send_request(
+            self.route(Method::GET, "/api/history")
+                .query(&filter)
+                .query(&page),
+        )
+        .await
+    }
+
+    pub async fn history_devices(&self) -> Result<Vec<HistoryDevice>, ApiError> {
+        self.request(Method::GET, "/api/history/devices", None).await
+    }
+
+    /// Write the entries that match the filter to a new or chosen file.
+    pub async fn export_history(
+        &self,
+        filter: HistoryFilter,
+        path: &str,
+        format: ExportFormat,
+    ) -> Result<u64, ApiError> {
+        #[derive(Deserialize)]
+        struct Exported {
+            exported: u64,
+        }
+
+        let request = self
+            .route(Method::POST, "/api/history/export")
+            .query(&filter)
+            .json(&json!({ "path": path, "format": format }))
+            .timeout(EXPORT_TIMEOUT);
+        self.send_request::<Exported>(request)
+            .await
+            .map(|result| result.exported)
+    }
+
+    pub async fn history_source(&self, id: &str) -> Result<HistorySource, ApiError> {
+        validate_transfer_id(id)?;
+        self.request(Method::GET, &format!("/api/history/{id}/source"), None)
+            .await
+    }
+
+    pub async fn delete_history_entry(&self, id: &str) -> Result<(), ApiError> {
+        validate_transfer_id(id)?;
+        self.delete(&format!("/api/history/{id}")).await
+    }
+
+    pub async fn statistics(&self, query: StatisticsQuery) -> Result<Statistics, ApiError> {
+        self.send_request(self.route(Method::GET, "/api/statistics").query(&query))
             .await
     }
 
@@ -296,7 +413,13 @@ impl BackendApi {
         self.post("/api/devices/discover", None, "accepted").await
     }
 
-    pub async fn decide(&self, id: &str, accept: bool) -> Result<(), ApiError> {
+    /// The base is the local folder that a Smart Folder Update compares with.
+    pub async fn decide(
+        &self,
+        id: &str,
+        accept: bool,
+        base: Option<String>,
+    ) -> Result<(), ApiError> {
         if !valid_scoped_id(id) {
             return Err(ApiError::new(
                 "invalid_request",
@@ -305,10 +428,21 @@ impl BackendApi {
         }
         self.post(
             &format!("/api/requests/{id}/decision"),
-            Some(json!({ "accept": accept })),
+            Some(json!({ "accept": accept, "base": base })),
             "submitted",
         )
         .await
+    }
+
+    pub async fn folder_versions(&self, id: &str) -> Result<Vec<FolderVersion>, ApiError> {
+        if !valid_scoped_id(id) {
+            return Err(ApiError::new(
+                "invalid_request",
+                "Invalid incoming request ID.",
+            ));
+        }
+        self.request(Method::GET, &format!("/api/requests/{id}/versions"), None)
+            .await
     }
 
     pub async fn change_location(&self, id: &str, directory: &str) -> Result<(), ApiError> {
@@ -327,9 +461,7 @@ impl BackendApi {
     }
 
     pub async fn received_location(&self, id: &str) -> Result<ReceivedLocation, ApiError> {
-        if !valid_scoped_id(id) {
-            return Err(ApiError::new("invalid_request", "Invalid transfer ID."));
-        }
+        validate_transfer_id(id)?;
         self.request(Method::GET, &format!("/api/transfers/{id}/location"), None)
             .await
     }
@@ -350,13 +482,71 @@ impl BackendApi {
     }
 
     pub async fn resume_queued(&self, id: &str) -> Result<(), ApiError> {
-        validate_queue_id(id)?;
+        validate_id(id)?;
         self.post(&format!("/api/queue/{id}/resume"), None, "accepted").await
     }
 
     pub async fn remove_queued(&self, id: &str) -> Result<(), ApiError> {
-        validate_queue_id(id)?;
+        validate_id(id)?;
         self.delete(&format!("/api/queue/{id}")).await
+    }
+
+    /// Remove every transfer that has not started. Returns how many there were.
+    pub async fn clear_queue(&self) -> Result<u64, ApiError> {
+        #[derive(Deserialize)]
+        struct Cleared {
+            removed: u64,
+        }
+
+        self.request::<Cleared>(Method::DELETE, "/api/queue", None)
+            .await
+            .map(|result| result.removed)
+    }
+
+    pub async fn prioritize_queued(&self, id: &str, priority: Priority) -> Result<(), ApiError> {
+        validate_id(id)?;
+        let result: Acknowledgement = self
+            .request(
+                Method::PUT,
+                &format!("/api/queue/{id}/priority"),
+                Some(json!({ "priority": priority })),
+            )
+            .await?;
+        if result.status == "changed" {
+            Ok(())
+        } else {
+            Err(ApiError::INVALID_RESPONSE)
+        }
+    }
+
+    pub async fn move_queued(&self, id: &str, direction: QueueDirection) -> Result<(), ApiError> {
+        validate_id(id)?;
+        self.post(
+            &format!("/api/queue/{id}/move"),
+            Some(json!({ "direction": direction })),
+            "moved",
+        )
+        .await
+    }
+
+    pub async fn cancel_operation(&self, id: &str) -> Result<(), ApiError> {
+        validate_id(id)?;
+        self.post(&format!("/api/operations/{id}/cancel"), None, "submitted").await
+    }
+
+    pub async fn retry_operation(&self, id: &str, peer_id: &str) -> Result<(), ApiError> {
+        validate_id(id)?;
+        self.post(
+            &format!("/api/operations/{id}/retry"),
+            Some(json!({ "peer_id": peer_id })),
+            "accepted",
+        )
+        .await
+    }
+
+    pub async fn remove_operation(&self, id: &str) -> Result<(), ApiError> {
+        validate_id(id)?;
+        self.delete(&format!("/api/operations/{id}")).await
     }
 
     pub async fn resume_transfer(&self, id: &str) -> Result<SendReceipt, ApiError> {
@@ -407,11 +597,20 @@ fn validate_pairing_id(id: &str) -> Result<(), ApiError> {
     }
 }
 
-fn validate_queue_id(id: &str) -> Result<(), ApiError> {
+/// Check the ID of a queued transfer, an operation or a group.
+fn validate_id(id: &str) -> Result<(), ApiError> {
     if valid_hex_id(id, 32) {
         Ok(())
     } else {
-        Err(ApiError::new("invalid_request", "Invalid queue ID."))
+        Err(ApiError::new("invalid_request", "Invalid ID."))
+    }
+}
+
+fn validate_transfer_id(id: &str) -> Result<(), ApiError> {
+    if valid_scoped_id(id) {
+        Ok(())
+    } else {
+        Err(ApiError::new("invalid_request", "Invalid transfer ID."))
     }
 }
 
@@ -519,10 +718,10 @@ mod tests {
                 assert_eq!(
                     serde_json::from_slice::<Value>(&body).unwrap(),
                     json!({
-                        "address": "127.0.0.1:7878",
-                        "peer_id": "b".repeat(64),
+                        "recipients": ["b".repeat(64)],
                         "files": ["C:\\files\\Zażółć.txt"],
                         "folders": ["C:\\files\\Folder"],
+                        "update": true,
                     })
                 );
                 let response = json!({ "status": "accepted", "job_id": id }).to_string();
@@ -534,10 +733,11 @@ mod tests {
         });
         let api = BackendApi::new(http_client().unwrap(), port, "test-token".into());
         let data = || SendRequest {
-            address: "127.0.0.1:7878".into(),
-            peer_id: "b".repeat(64),
+            recipients: vec!["b".repeat(64)],
             files: vec!["C:\\files\\Zażółć.txt".into()],
             folders: vec!["C:\\files\\Folder".into()],
+            priority: None,
+            update: true,
         };
         assert_eq!(api.send(data()).await.unwrap().job_id, "a".repeat(32));
         assert_eq!(

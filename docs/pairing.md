@@ -1,6 +1,6 @@
 # LAN pairing protocol
 
-Interactive pairing uses TCP 7881 on private, link-local and loopback IPv4 networks. A discovered address is a routing hint and its advertised fingerprint is an expected pin. A UDP advertisement cannot create trust. The token-protected desktop API stays on loopback. TCP 7878 continues to carry the mutual TLS file-transfer protocol. On a firewall that filters incoming LAN connections, allow TCP 7881 for the backend on trusted local networks when using incoming pairing.
+Interactive pairing uses TCP 7881 on private, link-local and loopback IPv4 networks. A discovered address is a routing hint and its advertised fingerprint is an expected pin. A UDP advertisement cannot create trust. The same applies to an address that the user enters with [Connect by IP](architecture.md#connect-by-ip). It replaces the announcement as the hint, and the fingerprint that answers there becomes the expected pin. The token-protected desktop API stays on loopback. TCP 7878 continues to carry the mutual TLS file-transfer protocol. On a firewall that filters incoming LAN connections, allow TCP 7881 for the backend on trusted local networks when using incoming pairing.
 
 ## Identity and key exchange
 

@@ -1,4 +1,7 @@
-import type { BackendStatus, Device, IncomingRequest, Peer, QueuedTransfer, SelectedFile, Snapshot, Transfer } from "../types/backend";
+import type {
+  BackendStatus, Device, IncomingRequest, Job, Operation, OperationPart, QueuedTransfer, SelectedFile, Snapshot,
+  Transfer, TransferSession, UpdateSummary,
+} from "../types/backend";
 
 export const MAX_SESSION_FILES = 256;
 export const MAX_FOLDERS = 16;
@@ -46,12 +49,6 @@ export function groupDiscovered(devices: Device[]) {
   return groups;
 }
 
-export function findDestination(fingerprint: string, devices: Device[], peers: Peer[], address?: string) {
-  if (!peers.some((peer) => peer.fingerprint === fingerprint)) return undefined;
-  const candidates = localCandidates(fingerprint, devices);
-  return candidates.find((candidate) => candidate.address === address) ?? candidates[0];
-}
-
 export function authenticatedPeers(snapshot: Pick<Snapshot, "jobs" | "transfers" | "pending_requests"> | null) {
   const identities = new Set(snapshot?.pending_requests.map((request) => request.peer_id));
   const jobs = new Map(snapshot?.jobs.filter((job) => job.kind === "send").map((job) => [job.id, job.peer_id]));
@@ -65,7 +62,7 @@ export function authenticatedPeers(snapshot: Pick<Snapshot, "jobs" | "transfers"
 }
 
 /** Files are sent in one session and every folder in its own. */
-export function sendBlocker(status: BackendStatus, files: SelectedFile[], device: Device | undefined) {
+export function sendBlocker(status: BackendStatus, files: SelectedFile[], recipients: number) {
   const folders = files.filter((file) => file.folder).length;
   const loose = files.length - folders;
   if (status !== "connected") return "Connect to the backend to send files.";
@@ -79,7 +76,8 @@ export function sendBlocker(status: BackendStatus, files: SelectedFile[], device
     if (names.has(name)) return `Two files are named “${name}”. Send them separately.`;
     names.add(name);
   }
-  if (!device) return "Choose a paired device with a discovered local address.";
+  if (!recipients) return "Choose at least one device.";
+  if (recipients > 32) return "Send to up to 32 devices at once.";
   return null;
 }
 
@@ -104,11 +102,17 @@ export function shownInFeed(snapshot: Pick<Snapshot, "transfers" | "queue"> | nu
   return new Set([...paused, ...queued].map((item) => item.resume_key));
 }
 
-export function queueNote({ state, position, waiting }: QueuedTransfer) {
+const waitingReasons: Record<NonNullable<QueuedTransfer["waiting"]>, string> = {
+  device: "The device is not available",
+  busy: "The device is busy",
+  connection: "Trying to connect again soon",
+  session: "Waiting for a free session",
+  earlier: "Waiting for earlier transfers",
+};
+
+export function queueNote({ state, position, waiting }: Pick<QueuedTransfer, "state" | "position" | "waiting">) {
   if (state === "paused") return "Not sent yet";
-  const reason = waiting === "device" ? "Waiting for the device"
-    : waiting === "session" ? "Waiting for a free session" : "Starting soon";
-  return `Position ${position} · ${reason}`;
+  return `Position ${position} · ${waiting ? waitingReasons[waiting] : "Starting soon"}`;
 }
 
 /** Reads a limit in MiB/s. An empty field stands for unlimited. */
@@ -121,10 +125,18 @@ export function parseLimit(value: string) {
   return limit;
 }
 
-export function transferStatus(transfer: Transfer) {
+const phases: Record<NonNullable<Transfer["phase"]>["name"], string> = {
+  analysing: "Comparing files",
+  copying: "Copying identical files locally",
+  verifying: "Verifying",
+};
+
+export function transferStatus(transfer: Pick<Transfer, "status" | "awaiting_receiver" | "phase" | "file_count"
+  | "percentage" | "direction" | "error">) {
   switch (transfer.status) {
     case "active":
       if (transfer.awaiting_receiver) return "Waiting for receiver";
+      if (transfer.phase) return phases[transfer.phase.name];
       // The receiver reads a whole folder again before it appears.
       return transfer.file_count !== null && transfer.percentage >= 100 ? "Verifying" : "Transferring";
     case "completed": return "Completed";
@@ -134,4 +146,131 @@ export function transferStatus(transfer: Transfer) {
     case "paused": return transfer.direction === "receive" ? "Paused by sender" : "Paused";
     case "failed": return transfer.error === "Transfer rejected by receiver" ? "Rejected by receiver" : "Failed";
   }
+}
+
+/** The network carries data only outside the local steps of a folder transfer. */
+export function isMoving(transfer: Parameters<typeof transferStatus>[0]) {
+  return transferStatus(transfer) === "Transferring";
+}
+
+/** The progress of the current step. A step of unknown length has no value. */
+export function stepProgress({ phase, percentage, awaiting_receiver }: Pick<Transfer, "phase" | "percentage" | "awaiting_receiver">) {
+  if (awaiting_receiver) return null;
+  if (!phase) return percentage;
+  return phase.total_bytes > 0 ? Math.min(100, phase.done_bytes * 100 / phase.total_bytes) : null;
+}
+
+/** How much of the folder did not have to cross the network, in percent. */
+export function savedShare(summary: UpdateSummary) {
+  const total = summary.identical_bytes + summary.needed_bytes;
+  return total ? summary.identical_bytes * 100 / total : 0;
+}
+
+export const jobOf = (transferId: string) => transferId.split(":", 1)[0] ?? transferId;
+
+const unfinished: OperationPart["status"][] = ["queued", "paused", "active"];
+
+export interface RecipientProgress {
+  peer_id: string;
+  parts: { part: OperationPart; transfers: Transfer[]; queued: QueuedTransfer | undefined }[];
+  /** One status for all parts, with the unfinished ones first. */
+  status: OperationPart["status"];
+  progress: number;
+}
+
+const statusOrder: OperationPart["status"][] = [
+  "active", "paused", "queued", "failed", "interrupted", "cancelled", "completed",
+];
+
+/** The transfers of an operation by recipient. */
+export function recipientProgress(operation: Operation, { transfers, queue }: Pick<Snapshot, "transfers" | "queue">): RecipientProgress[] {
+  return operation.recipients.map((peer_id) => {
+    const parts = operation.parts.filter((part) => part.peer_id === peer_id).map((part) => ({
+      part,
+      transfers: transfers.filter((transfer) => jobOf(transfer.id) === part.id),
+      queued: queue.find((item) => item.id === part.id),
+    }));
+    const progress = parts.reduce((sum, { part, transfers: own }) => {
+      if (part.status === "completed") return sum + 100;
+      const total = own.reduce((bytes, transfer) => bytes + transfer.total_bytes, 0);
+      const done = own.reduce((bytes, transfer) => bytes + transfer.transferred_bytes, 0);
+      return sum + (total ? done * 100 / total : 0);
+    }, 0);
+    return {
+      peer_id,
+      parts,
+      status: statusOrder.find((status) => parts.some(({ part }) => part.status === status)) ?? "cancelled",
+      progress: parts.length ? progress / parts.length : 0,
+    };
+  });
+}
+
+export const isUnfinished = (operation: Operation) =>
+  operation.parts.some((part) => unfinished.includes(part.status));
+
+export function operationNote(recipients: RecipientProgress[]) {
+  const labels: [string, OperationPart["status"][]][] = [
+    ["completed", ["completed"]], ["active", ["active"]], ["waiting", ["queued"]], ["paused", ["paused"]],
+    ["not completed", ["failed", "interrupted", "cancelled"]],
+  ];
+  return labels.map(([label, statuses]) => [recipients.filter(({ status }) => statuses.includes(status)).length, label] as const)
+    .filter(([count]) => count).map(([count, label]) => `${count} ${label}`).join(" · ");
+}
+
+export interface Feed {
+  /** Outgoing sessions that have no connection yet. */
+  connecting: Job[];
+  /** Sessions between two files. */
+  idle: TransferSession[];
+  running: Operation[];
+  active: Transfer[];
+  waiting: QueuedTransfer[];
+  paused: (Transfer | QueuedTransfer)[];
+  /** How many unsent files belong to the card of a paused file, by its saved data. */
+  unsent: Map<string | null, number>;
+  finished: Operation[];
+  recent: Transfer[];
+  failures: Job[];
+}
+
+/** Arrange everything that is going on. Transfers to several devices appear in their operation. */
+export function arrangeFeed({ transfers, jobs, sessions, queue, operations, pending_requests }: Pick<Snapshot,
+  "transfers" | "jobs" | "sessions" | "queue" | "operations" | "pending_requests">): Feed {
+  const grouped = new Set(operations.map((operation) => operation.id));
+  const alone = (item: { operation_id: string | null }) => !item.operation_id || !grouped.has(item.operation_id);
+  const single = transfers.filter(alone);
+  const active = single.filter((transfer) => transfer.status === "active");
+
+  const resuming = new Set(queue.filter((item) => item.kind === "resume").map((item) => item.resume_key));
+  const pausedFiles = single.filter((transfer) => transfer.status === "paused" && !resuming.has(transfer.resume_key));
+  const pausedKeys = new Set(pausedFiles.map((transfer) => transfer.resume_key));
+  // The unsent files of a paused session belong to the card of its paused file.
+  const unsent = new Map(queue.filter((item) => item.state === "paused" && pausedKeys.has(item.resume_key))
+    .map((item) => [item.resume_key, item.file_count ?? 1]));
+
+  const groupedJobs = new Set(jobs.filter((job) => !alone(job)).map((job) => job.id));
+  const sends = jobs.filter((job) => job.kind === "send" && !groupedJobs.has(job.id));
+  const withTransfers = new Set(transfers.map((transfer) => jobOf(transfer.id)));
+  const withSessions = new Set(sessions.map((session) => session.job_id));
+  const withFiles = new Set([
+    ...transfers.filter((transfer) => transfer.status === "active").map((transfer) => transfer.session_id),
+    ...pending_requests.map((request) => request.session_id),
+  ]);
+  const shownError = (job: Job) => transfers.some((transfer) => jobOf(transfer.id) === job.id && transfer.error === job.error);
+  return {
+    connecting: sends.filter((job) => (job.status === "starting" || job.status === "running")
+      && !withTransfers.has(job.id) && !withSessions.has(job.id)),
+    idle: sessions.filter((session) => !withFiles.has(session.id) && !groupedJobs.has(session.job_id)),
+    running: operations.filter(isUnfinished),
+    active,
+    // The real order includes the transfers of an operation.
+    waiting: queue.filter((item) => item.state === "queued"),
+    paused: [...queue.filter((item) => item.state === "paused" && alone(item) && !unsent.has(item.resume_key)), ...pausedFiles],
+    unsent,
+    finished: operations.filter((operation) => !isUnfinished(operation)).reverse(),
+    recent: single.filter((transfer) => transfer.status !== "active" && transfer.status !== "paused").slice(-12).reverse(),
+    // The receiver reports its own status outside the transfer list.
+    failures: jobs.filter((job) => job.kind !== "server" && !groupedJobs.has(job.id) && job.status === "failed"
+      && job.error && !shownError(job)).slice(-6).reverse(),
+  };
 }

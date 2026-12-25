@@ -67,6 +67,22 @@ pub struct FolderOffer<'a> {
     pub file_count: u32,
     /// Differs from the offered name if that one is already taken.
     pub saved_name: &'a str,
+    /// An earlier version on this device can be used.
+    pub update: bool,
+}
+
+/// How a folder differs from the version that the receiver already has.
+#[derive(Clone, Copy, Serialize)]
+pub struct FolderComparison {
+    /// Whether the receiver has chosen an earlier version at all.
+    pub based: bool,
+    pub identical_files: u32,
+    pub identical_bytes: u64,
+    pub needed_files: u32,
+    pub needed_bytes: u64,
+    /// The sender does not learn these numbers.
+    pub new_files: Option<u32>,
+    pub changed_files: Option<u32>,
 }
 
 /// One of several files in an incoming request.
@@ -148,6 +164,23 @@ pub enum Event<'a> {
         offset: u64,
         #[serde(skip_serializing_if = "Option::is_none")]
         files_done: Option<u32>,
+        /// The part of the offset that comes from an earlier version of a folder.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reused_bytes: Option<u64>,
+    },
+
+    /// A long step in which no file data crosses the network. The total is zero if
+    /// this device does not know it.
+    TransferPhase {
+        transfer: &'a TransferInfo,
+        phase: &'a str,
+        done_bytes: u64,
+        total_bytes: u64,
+    },
+
+    FolderCompared {
+        transfer: &'a TransferInfo,
+        summary: FolderComparison,
     },
 
     TransferProgress {

@@ -10,6 +10,9 @@
 //!    again, publishes it and answers `Complete`.
 //!
 //! `Working` tells the sender that a long step of the receiver goes on.
+//!
+//! A Smart Folder Update is an ONB8 session. It adds a comparison with an earlier version
+//! between the second and the third step, which `folder_update` describes.
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -24,12 +27,13 @@ use crate::folder::{self, MAX_MANIFEST_SIZE, Manifest, scan};
 use crate::folder_staging::{
     Failure, Staging, available_name, native, recover_publication, require_space,
 };
-use crate::progress::TransferProgress;
+use crate::folder_update::{ordered, read_reused, receive_hashes, report, send_hashes};
+use crate::progress::{PhaseProgress, TransferProgress};
 use crate::protocol::{
     ResumeHeader, TransferStatus, expect_status, folder_confirmed, receive_position,
     receive_resume_header, refusal, send_position, send_resume_header, send_status,
 };
-use crate::resume_store::{Entry, FolderState, Metadata, Store, hex, wire_id};
+use crate::resume_store::{Entry, FolderState, Metadata, Store, UpdateState, hex, wire_id};
 use crate::resume_transfer::{
     cleanup_published_part, completed, digest, hash_prefix, new_entry, sender_completed,
     transfer_info,
@@ -40,7 +44,7 @@ use crate::transfer::{BUFFER_SIZE, copy_file, emit_failure, is_interruption};
 
 /// The sender may have to wait for its disk or for a file from the cloud.
 const DATA_TIMEOUT: Duration = Duration::from_secs(120);
-const HEARTBEAT: Duration = Duration::from_secs(5);
+pub const HEARTBEAT: Duration = Duration::from_secs(5);
 /// How often the sender looks for a refusal while it transmits data.
 const REFUSAL_POLL: Duration = Duration::from_millis(500);
 /// How long the receiver keeps reading, so that the sender sees a refusal.
@@ -51,6 +55,7 @@ pub fn send_new(
     session: &Session,
     store: &Store,
     path: &Path,
+    update: bool,
 ) -> io::Result<()> {
     let peer = std::env::var("ONYX_EXPECTED_PEER").map_err(io::Error::other)?;
     let (location, manifest) = read_source(path, session)?;
@@ -64,7 +69,7 @@ pub fn send_new(
         location,
         Some(stream.sock.peer_addr()?.to_string()),
     );
-    metadata.folder = Some(new_state(&manifest));
+    metadata.folder = Some(new_state(&manifest, update));
     send(stream, session, &entry, metadata, Some(manifest))
 }
 
@@ -86,6 +91,10 @@ fn send(
     mut manifest: Option<Manifest>,
 ) -> io::Result<()> {
     let resume = manifest.is_none();
+    let update = metadata
+        .folder
+        .as_ref()
+        .is_some_and(|folder| folder.update.is_some());
     let peer = stream.sock.peer_addr()?.to_string();
     let info = transfer_info(session.id, &metadata, Direction::Send, &peer);
     let _recording = Recording::start(&info);
@@ -127,13 +136,37 @@ fn send(
             return Err(refusal(TransferStatus::Complete as u8));
         }
 
+        let mut files: Vec<_> = manifest.files().collect();
+        let mut found = UpdateState::default();
+        let mut announced = None;
+        if update {
+            let mut based = [0];
+            stream.read_exact(&mut based)?;
+            found.based = based[0] == 1;
+            if found.based {
+                let hashes = send_hashes(stream, session, &metadata.location, &files, &info)?;
+                PhaseProgress::new(&info, "copying", 0);
+                if confirmed(stream)? {
+                    return Err(refusal(TransferStatus::Complete as u8));
+                }
+                let reused = read_reused(stream, files.len())?;
+                files = ordered(&files, &reused);
+                announced = Some(ordered(&hashes, &reused));
+                let identical = reused.iter().filter(|reused| **reused).count();
+                found.identical_files = identical as u32;
+                found.identical_bytes = files[..identical].iter().map(|file| file.size).sum();
+            } else if confirmed(stream)? {
+                return Err(refusal(TransferStatus::Complete as u8));
+            }
+            report(&info, &found, false);
+        }
+
         let position = receive_position(stream)?;
-        let files: Vec<_> = manifest.files().collect();
         let done = position.files_done as usize;
         let next = files.get(done);
         if done > files.len()
             || position.offset > next.map_or(0, |file| file.size)
-            || (!resume && (done, position.offset) != (0, 0))
+            || (!resume && (position.files_done, position.offset) != (found.identical_files, 0))
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -163,18 +196,22 @@ fn send(
         send_status(stream, TransferStatus::Ready)?;
 
         let offset = files[..done].iter().map(|file| file.size).sum::<u64>() + position.offset;
+        let reused = done.min(found.identical_files as usize);
         emit(Event::TransferStarted {
             transfer: &info,
             offset,
             files_done: Some(position.files_done),
+            reused_bytes: update.then(|| files[..reused].iter().map(|file| file.size).sum()),
         });
         let mut progress = TransferProgress::of_folder(&info, offset, position.files_done);
         diagnostics::copy_started(&stream.sock);
         // Small files share their records.
         let mut writer = BufWriter::with_capacity(BUFFER_SIZE, Watched::new(stream));
-        let copied = files[done..]
+        let copied = files
             .iter()
-            .try_for_each(|file| {
+            .enumerate()
+            .skip(done)
+            .try_for_each(|(index, file)| {
                 let (mut source, mut hasher, offset) = match partial.take() {
                     Some(partial) => partial,
                     None => (open_source(&metadata.location, file)?, Sha256::new(), 0),
@@ -197,7 +234,15 @@ fn send(
                 if source.read(&mut [0_u8; 1])? != 0 || !is_unchanged(&source, file) {
                     return Err(changed(file));
                 }
-                writer.write_all(&digest(&hasher))?;
+                let sha256 = digest(&hasher);
+                // The receiver has compared its files with the announced digests.
+                if announced
+                    .as_ref()
+                    .is_some_and(|hashes| hashes[index] != sha256)
+                {
+                    return Err(changed(file));
+                }
+                writer.write_all(&sha256)?;
                 progress.file_done();
                 Ok(())
             })
@@ -217,6 +262,7 @@ fn send(
         }
         stream.write_all(&metadata.sha256)?;
         stream.flush()?;
+        PhaseProgress::new(&info, "verifying", 0);
         if !folder_confirmed(stream)? {
             return Err(refusal(TransferStatus::Ready as u8));
         }
@@ -252,13 +298,13 @@ fn send(
 }
 
 /// The receiver sends nothing while it receives data, unless it has to stop.
-struct Watched<'a> {
+pub struct Watched<'a> {
     stream: &'a mut ClientTls,
     checked: Instant,
 }
 
 impl<'a> Watched<'a> {
-    fn new(stream: &'a mut ClientTls) -> Self {
+    pub fn new(stream: &'a mut ClientTls) -> Self {
         Self {
             stream,
             checked: Instant::now(),
@@ -300,9 +346,10 @@ impl Write for Watched<'_> {
     }
 }
 
-fn new_state(manifest: &Manifest) -> FolderState {
+fn new_state(manifest: &Manifest, update: bool) -> FolderState {
     FolderState {
         files: manifest.files().count() as u32,
+        update: update.then(UpdateState::default),
         ..FolderState::default()
     }
 }
@@ -341,7 +388,7 @@ fn read_same_source(metadata: &Metadata, session: &Session) -> io::Result<Manife
 }
 
 /// Open a source file if it is still the one in the manifest.
-fn open_source(root: &Path, file: &folder::File<'_>) -> io::Result<File> {
+pub fn open_source(root: &Path, file: &folder::File<'_>) -> io::Result<File> {
     let path = native(root, file.path);
     let cannot_open = |error: io::Error| {
         io::Error::new(
@@ -367,7 +414,7 @@ fn open_source(root: &Path, file: &folder::File<'_>) -> io::Result<File> {
     Ok(source)
 }
 
-fn is_unchanged(source: &File, file: &folder::File<'_>) -> bool {
+pub fn is_unchanged(source: &File, file: &folder::File<'_>) -> bool {
     source.metadata().is_ok_and(|metadata| {
         metadata.is_file()
             && metadata.len() == file.size
@@ -375,7 +422,7 @@ fn is_unchanged(source: &File, file: &folder::File<'_>) -> bool {
     })
 }
 
-fn changed(file: &folder::File<'_>) -> io::Error {
+pub fn changed(file: &folder::File<'_>) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
         format!("“{}” changed while the folder was being sent", file.path),
@@ -414,6 +461,7 @@ pub fn receive_folder(
     peer_id: &str,
     store: &Store,
     session: &Session,
+    update: bool,
 ) -> io::Result<()> {
     let offer = receive_resume_header(stream)?;
     let key = format!("r-{peer_id}-{}", hex(&offer.id));
@@ -422,7 +470,7 @@ pub fn receive_folder(
     })?;
     let peer = stream.sock.peer_addr()?.to_string();
     // Drop the entry before replying with a terminal status so an immediate retry can lock it.
-    let saved = match find_saved(&entry, &offer, peer_id, session) {
+    let saved = match find_saved(&entry, &offer, peer_id, session, update) {
         Ok(Saved::Published(metadata)) => {
             drop(entry);
             let info = transfer_info(session.id, &metadata, Direction::Receive, &peer);
@@ -461,7 +509,7 @@ pub fn receive_folder(
                 directory.to_owned(),
                 None,
             );
-            metadata.folder = Some(new_state(&manifest));
+            metadata.folder = Some(new_state(&manifest, update));
             metadata
         }
     };
@@ -473,7 +521,7 @@ pub fn receive_folder(
     let result = (|| -> Result<(), Failure> {
         let _recording = Recording::start(&info);
         require_space(&metadata.location, &manifest, metadata.offset)?;
-        let chosen = approval::request(
+        let approval = approval::request(
             session,
             stream,
             &Offer {
@@ -485,25 +533,43 @@ pub fn receive_folder(
                 contents: Contents::Folder {
                     file_count: info.file_count.unwrap_or(0),
                     saved_name: resuming.then_some(&metadata.filename),
+                    update,
                 },
             },
         )?;
         approved = true;
         session.check()?;
-        if chosen != metadata.location {
-            require_space(&chosen, &manifest, 0)?;
-            metadata.filename = available_name(&chosen, manifest.root())?;
-            metadata.location = chosen;
+        if approval.directory != metadata.location {
+            require_space(&approval.directory, &manifest, 0)?;
+            metadata.filename = available_name(&approval.directory, manifest.root())?;
+            metadata.location = approval.directory;
         }
         let info = &TransferInfo {
             filename: metadata.filename.clone(),
             ..info.clone()
         };
 
+        let mut announced = None;
+        if update {
+            // The copies of a resumed transfer are already there. Only their digests
+            // are needed again.
+            let based = match (&metadata.folder, resuming) {
+                (Some(state), true) => state.update.as_ref().is_some_and(|update| update.based),
+                _ => approval.base.is_some(),
+            };
+            send_status(stream, TransferStatus::Ready)?;
+            stream.write_all(&[u8::from(based)])?;
+            stream.flush()?;
+            if based {
+                stream.sock.replace_read_timeout(DATA_TIMEOUT);
+                announced = Some(receive_hashes(stream, session, &manifest, info)?);
+            }
+        }
+
         let mut heartbeat = Heartbeat::new(stream, session);
         let mut beat = || heartbeat.beat();
         let mut staging = if resuming {
-            Staging::open(&entry, &manifest, &mut metadata, &mut beat)?
+            Staging::open(&entry, &manifest, &mut metadata, announced, &mut beat)?
         } else {
             fs::create_dir_all(&metadata.location)?;
             metadata.location = metadata.location.canonicalize()?;
@@ -521,11 +587,22 @@ pub fn receive_folder(
                 failure
             })?;
             stored = true;
-            Staging::create(&entry, &manifest, &mut metadata, &mut beat)?
+            let mut staging = Staging::create(&entry, &manifest, &mut metadata, &mut beat)?;
+            if let (Some(base), Some(announced)) = (&approval.base, &announced) {
+                let mut phase = PhaseProgress::new(info, "copying", info.total_bytes);
+                staging.reuse(base, announced, &mut phase, &mut beat)?;
+            }
+            staging
         };
+        if let Some(found) = staging.update() {
+            report(info, found, true);
+        }
 
         let position = staging.position();
         send_status(stream, TransferStatus::Ready)?;
+        if let Some(reused) = staging.reused_files() {
+            stream.write_all(&reused)?;
+        }
         send_position(stream, &position)?;
         expect_status(stream, TransferStatus::Ready).map_err(|error| {
             let mismatch = error.kind() == io::ErrorKind::InvalidData;
@@ -540,6 +617,7 @@ pub fn receive_folder(
             transfer: info,
             offset,
             files_done: Some(position.files_done),
+            reused_bytes: staging.reused_bytes(),
         });
         let mut progress = TransferProgress::of_folder(info, offset, position.files_done);
         stream.sock.replace_read_timeout(DATA_TIMEOUT);
@@ -556,6 +634,7 @@ pub fn receive_folder(
         }
         let mut heartbeat = Heartbeat::new(stream, session);
         let mut beat = || heartbeat.beat();
+        PhaseProgress::new(info, "verifying", 0);
         staging.verify(&mut beat)?;
         staging.publish(session, &mut beat, &mut published)
     })();
@@ -576,8 +655,9 @@ pub fn receive_folder(
         }) => {
             let error = recognize_pause(stream, error);
             let cancelled = session.finish();
-            // The sender cannot resume a transfer that it never started.
-            let unused = !started && !is_interruption(&error);
+            // The sender cannot resume a transfer that it never started. Copies from an
+            // earlier version take much space, so they do not wait for their expiry.
+            let unused = !started && (update || !is_interruption(&error));
             if stored
                 && !published
                 && (cancelled || discard || unused)
@@ -616,10 +696,14 @@ fn find_saved(
     offer: &ResumeHeader,
     peer_id: &str,
     session: &Session,
+    update: bool,
 ) -> Result<Saved, Failure> {
     let matches_offer = |metadata: &Metadata| {
         offer.resume
-            && metadata.folder.is_some()
+            && metadata
+                .folder
+                .as_ref()
+                .is_some_and(|folder| folder.update.is_some() == update)
             && metadata.sha256 == offer.sha256
             && metadata.peer_id == peer_id
     };

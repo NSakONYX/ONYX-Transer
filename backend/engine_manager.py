@@ -8,11 +8,15 @@ from pathlib import Path
 from uuid import uuid4
 
 from .config import DATA_DIRECTORY, validate_address
+from .device_profiles import DeviceProfiles
+from .direct_connection import DirectConnection
 from .discovery import Discovery
 from .engine_bridge import EngineBridge
+from .incoming import Incoming
+from .operations import RETRYABLE, UNFINISHED, Operations
 from .pairing import Pairing
 from .receiver import Receiver
-from .transfer_manager import TransferManager
+from .transfer_manager import TransferManager, source_details
 from .transfer_queue import TransferQueue
 
 logger = logging.getLogger(__name__)
@@ -45,6 +49,10 @@ class EngineManager:
         self.pairing = Pairing(self)
         self.receiver = Receiver(self)
         self.queue = TransferQueue(self)
+        self.profiles = DeviceProfiles(self)
+        self.direct = DirectConnection(self)
+        self.operations = Operations(self)
+        self.incoming = Incoming(self)
         self.trust_revision = 0
         self.history_revision = 0
 
@@ -57,6 +65,17 @@ class EngineManager:
         self.server_stop_lock = asyncio.Lock()
         self.server_stop_responses = {}
         self.closing = False
+
+    async def start(self):
+        """Load what the last run has left, and start the background services."""
+        await self.profiles.load()
+        await self.operations.load()
+        await self.pairing.configure()
+        self.receiver.start()
+        await self.queue.start()
+        await self.operations.review()
+        self.discovery.start(self.discovery_configuration)
+        self.direct.start_monitor()
 
     async def start_job(self, kind, arguments, peer_id=None):
         async with self.lock:
@@ -98,6 +117,9 @@ class EngineManager:
                 address=arguments[1],
                 peer_id=peer_id,
                 filename=task["filename"] if len(arguments) == 3 else None,
+                operation_id=task["operation_id"],
+                priority=task["priority"],
+                mode=task["mode"],
             )
             if task["resume_key"] is not None:
                 self.jobs[job_id]["resume_key"] = task["resume_key"]
@@ -114,7 +136,7 @@ class EngineManager:
         active = sum(self.jobs[job_id]["kind"] == "send" for job_id in self.processes)
         return self.settings["max_outgoing_sessions"] - active
 
-    def record_unstarted(self, task, error):
+    async def record_unstarted(self, task, error):
         """Show why a queued transfer could not even start."""
         now = datetime.now(UTC).isoformat()
         self.jobs[task["id"]] = {
@@ -131,8 +153,14 @@ class EngineManager:
             "address": task["address"],
             "peer_id": task["peer_id"],
             "filename": task["filename"],
+            "operation_id": task["operation_id"],
+            "priority": task["priority"],
+            "mode": task["mode"],
         }
         self.prune_jobs()
+        await self.operations.record(
+            task["id"], task["operation_id"], status="failed", error=error
+        )
         self.notify()
 
     def bandwidth_limit(self, setting):
@@ -238,11 +266,17 @@ class EngineManager:
             for key, session in list(self.sessions.items()):
                 if session["job_id"] == job_id:
                     del self.sessions[key]
+                    self.incoming.finished(key)
 
             self.processes.pop(job_id, None)
-            if job["kind"] == "send" and self.queue.finished(job):
-                # Nothing was sent. The task is in the queue again.
-                del self.jobs[job_id]
+            if job["kind"] == "send":
+                task = self.queue.running.get(job_id)
+                waiting = self.queue.finished(job)
+                if waiting:
+                    # Nothing was sent. The task is in the queue again.
+                    del self.jobs[job_id]
+                if task is not None and task["operation_id"] is not None:
+                    await self.record_part(task, job, waiting)
             self.prune_jobs()
 
             if job["kind"] == "server":
@@ -259,6 +293,42 @@ class EngineManager:
                     await self.refresh_resume_entries()
             finally:
                 self.tasks.pop(job_id, None)
+
+    async def record_part(self, task, job, waiting):
+        """Note the result of a transfer that belongs to an operation."""
+        status, error = {
+            "completed": ("completed", None),
+            "cancelled": ("cancelled", None),
+            "paused": ("paused", None),
+            "stopped": ("cancelled" if job.get("cancel_requested") else "interrupted", None),
+        }.get(job["status"], ("failed", job["error"]))
+        keys = [
+            transfer["resume_key"] for transfer in self.transfer_manager.get_transfers()
+            if transfer["job_id"] == job["id"] and transfer["resume_key"]
+            and transfer["status"] in ("paused", "interrupted")
+        ]
+        await self.operations.record(
+            task["id"], task["operation_id"],
+            status="queued" if waiting else status, error=None if waiting else error,
+            sent=sorted(task["sent"]), resume_keys=keys,
+        )
+
+    async def transfer_context(self, job, event):
+        """Return what a new transfer entry gets from its task or session."""
+        info = event.get("transfer")
+        if info is None or f"{job['id']}:{info['id']}" in self.transfer_manager.transfers:
+            return None
+        if job["kind"] == "send":
+            task = self.queue.running.get(job["id"])
+            if task is None:
+                return None
+            paths = [path for path in task["paths"] if Path(path).name == info["filename"]]
+            return {
+                "operation_id": task["operation_id"],
+                "mode": task["mode"],
+            } | (await asyncio.to_thread(source_details, paths[0]) if paths else {})
+        session = self.sessions.get(f"{job['id']}:{info.get('session_id')}")
+        return session["context"].copy() if session else None
 
     async def handle_event(self, job_id, event):
         event_type = event.get("event")
@@ -304,6 +374,7 @@ class EngineManager:
                     # Only the sender can resume a transfer, so only it can pause one.
                     "can_pause": False,
                     "awaiting_receiver": False,
+                    "context": {},
                 }
 
             case "session_awaiting_receiver":
@@ -335,6 +406,7 @@ class EngineManager:
                 engine_id = event["session_id"]
                 session_key = f"{job_id}:{engine_id}"
                 session = self.sessions.pop(session_key, None)
+                self.incoming.finished(session_key)
                 if session is not None and event["cancelled"]:
                     self.cancelled_sessions.append(session_key)
                     if job["kind"] == "send":
@@ -360,14 +432,16 @@ class EngineManager:
                     await self.withdraw_unstarted(session_key)
                     if job["kind"] == "send":
                         job["paused"] = True
-                        self.queue.session_paused(job_id, session.get("paused_transfer"))
+                        rest = self.queue.session_paused(job_id, session.get("paused_transfer"))
+                        if rest is not None:
+                            self.operations.add_part(rest)
 
             case "incoming_request":
                 request_key = f"{job_id}:{event['request_id']}"
                 # The engine repeats a request after its location has changed.
                 previous = self.pending_requests.get(request_key)
 
-                self.pending_requests[request_key] = {
+                request = {
                     "id": request_key,
                     "job_id": job_id,
                     "request_id": event["request_id"],
@@ -375,15 +449,28 @@ class EngineManager:
                     "peer_id": event["peer_id"],
                     "filename": event["filename"],
                     "total_bytes": event["total_bytes"],
-                    "status": previous["status"] if previous else "pending",
                     "resuming": event["resuming"],
                     "receive_directory": event["receive_directory"],
                     "files": event.get("files"),
                     "taken_names": event["taken_names"],
                     "file_count": None,
                     "saved_name": None,
+                    # A Smart Folder Update lets the user choose an earlier version.
+                    "update": False,
                     **event.get("folder", {}),
+                    "notice": None,
+                    "relocated": False,
                 }
+                self.pending_requests[request_key] = request
+                request["status"] = self.incoming.arrived(request, previous)
+                session = self.sessions.get(request["session_id"])
+                if session is not None:
+                    session["context"] = {
+                        "offered_name": (
+                            event["filename"] if request["file_count"] is not None else None
+                        ),
+                        "mode": "update" if request["update"] else None,
+                    }
 
             case "request_closed":
                 request_key = f"{job_id}:{event['request_id']}"
@@ -402,7 +489,10 @@ class EngineManager:
                 else:
                     job["last_error"] = event["message"]
 
-        transfer = self.transfer_manager.handle_event(job_id, event, job.get("peer_id"))
+        context = await self.transfer_context(job, event)
+        transfer = self.transfer_manager.handle_event(
+            job_id, event, job.get("peer_id"), context
+        )
         if transfer is not None:
             if transfer["peer_id"] and transfer["peer_name"] is None:
                 await self.record_peer_name(transfer)
@@ -491,9 +581,58 @@ class EngineManager:
                 logger.exception("Failed to update transfer history")
 
     async def get_history(self, limit=50, offset=0, **filters):
+        aliases = self.profiles.with_alias(filters.get("search", ""))
         return await asyncio.to_thread(
-            self.database.get_history, limit, offset, **filters
+            self.database.get_history, limit, offset, aliases=aliases, **filters
         )
+
+    def read_history(self, **filters):
+        aliases = self.profiles.with_alias(filters.get("search", ""))
+        return self.database.read_history(aliases=aliases, **filters)
+
+    async def history_source(self, transfer_id):
+        """Return whether a sent file or folder can be sent again."""
+        entry = await asyncio.to_thread(self.database.get_transfer, transfer_id)
+        if entry is None or entry["direction"] != "send":
+            raise LookupError("This transfer is no longer in the history")
+
+        def check():
+            is_folder = entry["file_count"] is not None
+            result = {
+                "path": entry["source"], "is_folder": is_folder,
+                "available": False, "changed": None,
+            }
+            if entry["source"] is None:
+                return result
+            path = Path(entry["source"])
+            try:
+                status = path.stat()
+            except OSError:
+                return result
+            if is_folder:
+                # Only a new scan could tell what has changed inside.
+                return result | {"available": path.is_dir()}
+            changed = status.st_size != entry["total_bytes"]
+            if not changed and entry["source_modified"] is not None:
+                changed = abs(status.st_mtime - entry["source_modified"]) > 0.001
+            return result | {"available": path.is_file(), "changed": changed}
+
+        return await asyncio.to_thread(check) | {
+            "peer_id": entry["peer_id"], "total_bytes": entry["total_bytes"],
+            "mode": entry["mode"],
+        }
+
+    async def delete_history_entry(self, transfer_id):
+        """Delete an entry of the history, but never the file that it describes."""
+        entry = await asyncio.to_thread(self.database.get_transfer, transfer_id)
+        if entry is None:
+            raise LookupError("This transfer is no longer in the history")
+        if entry["resume_key"] in self.resume_entries:
+            raise RuntimeError("Discard the saved data of this transfer first.")
+        if not await asyncio.to_thread(self.database.delete_transfer, transfer_id):
+            raise RuntimeError("This transfer has not finished yet.")
+        self.history_revision += 1
+        self.notify()
 
     async def update_settings(self, settings):
         async with self.lock:
@@ -614,17 +753,79 @@ class EngineManager:
         receiver_available = job is not None and job["ready"]
         return self.settings["device_name"], receiver_available, self.pairing.available
 
-    async def send_files(self, address, files, folders, peer_id):
-        """Send the files in one session and every folder in its own.
+    def new_tasks(self, address, files, folders, peer, *, folder_mode=None, **details):
+        """Send the files in one session and every folder in its own."""
+        new_task = self.queue.new_task
+        tasks = [new_task("files", address, peer, files, **details)] if files else []
+        return tasks + [
+            new_task("folder", address, peer, [folder], mode=folder_mode, **details)
+            for folder in folders
+        ]
 
-        Sessions above the limit wait in the queue.
-        """
+    async def send_files(
+        self, address, files, folders, peer_id, *, priority=None, update=False
+    ):
+        """Send to a device at a certain address. Sessions above the limit wait."""
         async with self.lock:
             peer = await asyncio.to_thread(self.security.get_peer, peer_id)
-            new_task = self.queue.new_task
-            tasks = [new_task("files", address, peer, files)] if files else []
-            tasks += [new_task("folder", address, peer, [folder]) for folder in folders]
+            tasks = self.new_tasks(
+                address, files, folders, peer,
+                priority=priority or self.profiles.get(peer_id)["priority"],
+                folder_mode="update" if update else None,
+            )
             return await self._finish_operation(self.queue.add(tasks))
+
+    def known_address(self, peer_id):
+        """Return where a device is now or was last, or nothing."""
+        devices = [device for device in self.get_devices() if device["peer_id"] == peer_id]
+        devices.sort(key=lambda device: not device["receiver_available"])
+        for address in (
+            *(device["address"] for device in devices), self.profiles.get(peer_id)["address"]
+        ):
+            try:
+                return validate_address(address)
+            except (AttributeError, ValueError):
+                continue
+        return None
+
+    async def send(self, recipients, files, folders, *, priority=None, update=False):
+        """Send one selection to every recipient. They do not depend on each other.
+
+        A device that is away keeps its transfers in the queue. Returns the job IDs and
+        the ID of the operation that groups them if there are several recipients.
+        """
+        async with self.lock:
+            tasks = []
+            for peer_id in recipients:
+                peer = await asyncio.to_thread(self.security.get_peer, peer_id)
+                address = self.known_address(peer_id)
+                if address is None and not self.settings["automatic_discovery"]:
+                    raise ValueError(
+                        f"No address is known for {self.profiles.label(peer_id)}. "
+                        "Use Connect by IP in Devices first."
+                    )
+                tasks += self.new_tasks(
+                    address, files, folders, peer,
+                    priority=priority or self.profiles.get(peer_id)["priority"],
+                    folder_mode="update" if update else None,
+                )
+
+            async def start():
+                if len(recipients) < 2:
+                    return await self.queue.enqueue(tasks), None
+                operation = self.operations.create(tasks, recipients)
+                try:
+                    await self.operations.save(operation)
+                    job_ids = await self.queue.enqueue(tasks)
+                except BaseException:
+                    for part in operation["parts"].values():
+                        part["status"] = "failed"
+                    await self.operations.remove(operation["id"])
+                    raise
+                await self.operations.limit()
+                return job_ids, operation["id"]
+
+            return await self._finish_operation(start())
 
     def clean_partial_folders(self):
         """Delete discarded and expired folders in the background.
@@ -724,59 +925,197 @@ class EngineManager:
 
     async def resume_transfer(self, key):
         async with self.lock:
-            if self.resume_busy(key):
-                raise RuntimeError("The transfer is already being resumed or in the queue")
-            await self.refresh_resume_entries()
-            if self.resume_error:
-                raise OSError(self.resume_error)
-            entry = self.resume_entries.get(key)
-            if entry is None or entry["address"] is None:
-                raise LookupError("No outgoing partial transfer is available")
-            source = Path(entry["location"])
-            is_folder = entry.get("folder") is not None
-            if not entry.get("awaiting_receipt") and not await asyncio.to_thread(
-                source.is_dir if is_folder else source.is_file
-            ):
-                kind = "folder" if is_folder else "file"
-                raise ValueError(f"Source {kind} is missing or unavailable")
-            peer_id = entry["peer_id"]
-            address = validate_address(entry["address"])
-            for device in self.get_devices():
-                if device["peer_id"] != peer_id or not device["receiver_available"]:
-                    continue
-                try:
-                    address = validate_address(device["address"])
-                except ValueError:
-                    continue
-                break
-            peer = await asyncio.to_thread(self.security.get_peer, peer_id)
-            task = self.queue.new_task(
-                "resume", address, peer, [entry["location"]],
-                resume_key=key,
-                filename=entry["filename"],
-                file_count=(entry.get("folder") or {}).get("files"),
-            )
+            return await self._resume_transfer(key)
 
-            async def resume():
+    async def _resume_transfer(self, key):
+        if self.resume_busy(key):
+            raise RuntimeError("The transfer is already being resumed or in the queue")
+        await self.refresh_resume_entries()
+        if self.resume_error:
+            raise OSError(self.resume_error)
+        entry = self.resume_entries.get(key)
+        if entry is None or entry["address"] is None:
+            raise LookupError("No outgoing partial transfer is available")
+        source = Path(entry["location"])
+        is_folder = entry.get("folder") is not None
+        if not entry.get("awaiting_receipt") and not await asyncio.to_thread(
+            source.is_dir if is_folder else source.is_file
+        ):
+            kind = "folder" if is_folder else "file"
+            raise ValueError(f"Source {kind} is missing or unavailable")
+        peer_id = entry["peer_id"]
+        address = validate_address(entry["address"])
+        for device in self.get_devices():
+            if device["peer_id"] != peer_id or not device["receiver_available"]:
+                continue
+            try:
+                address = validate_address(device["address"])
+            except ValueError:
+                continue
+            break
+        peer = await asyncio.to_thread(self.security.get_peer, peer_id)
+        previous = await asyncio.to_thread(self.database.last_attempt, key) or {}
+        operation_id = previous.get("operation_id")
+        if operation_id not in self.operations.operations:
+            operation_id = None
+        task = self.queue.new_task(
+            "resume", address, peer, [entry["location"]],
+            resume_key=key,
+            filename=entry["filename"],
+            file_count=(entry.get("folder") or {}).get("files"),
+            mode=previous.get("mode"),
+            operation_id=operation_id,
+            priority=self.profiles.get(peer_id)["priority"],
+        )
+
+        async def resume():
+            operation = self.operations.operations.get(operation_id)
+            parts = dict(operation["parts"]) if operation else None
+            self.operations.add_part(task, self.operations.holding(operation_id, key))
+            try:
                 job_id, = await self.queue.add([task])
-                if rest := self.queue.rest_of(key):
-                    await self.queue.release(rest)
-                return job_id
+            except BaseException:
+                if operation:
+                    operation["parts"] = parts
+                raise
+            if rest := self.queue.rest_of(key):
+                await self.queue.release(rest)
+                await self.mark_parts(rest, "queued")
+            return job_id
 
-            return await self._finish_operation(resume())
+        return await self._finish_operation(resume())
+
+    async def mark_parts(self, tasks, status):
+        for task in tasks:
+            await self.operations.record(task["id"], task["operation_id"], status=status)
 
     async def resume_queued(self, task_id):
         async with self.lock:
             task = self.queue.find(task_id)
             if self.closing or task["state"] != "paused":
                 raise RuntimeError("The transfer is already in the queue")
-            await self._finish_operation(self.queue.release([task]))
+
+            async def release():
+                await self.queue.release([task])
+                await self.mark_parts([task], "queued")
+
+            await self._finish_operation(release())
+
+    async def _remove_queued(self, tasks):
+        await self.queue.remove(tasks)
+        await self.mark_parts(tasks, "cancelled")
 
     async def remove_queued(self, task_id):
         async with self.lock:
             if self.closing:
                 raise RuntimeError("Engine manager is shutting down")
-            await self._finish_operation(self.queue.remove([self.queue.find(task_id)]))
+            await self._finish_operation(self._remove_queued([self.queue.find(task_id)]))
+
+    async def clear_queue(self):
+        """Cancel everything that waits to start. Paused transfers stay."""
+        async with self.lock:
+            if self.closing:
+                raise RuntimeError("Engine manager is shutting down")
+            waiting = [task for task in self.queue.tasks if task["state"] == "queued"]
+            await self._finish_operation(self._remove_queued(waiting))
+            return len(waiting)
+
+    async def prioritize_queued(self, task_id, priority):
+        async with self.lock:
+            await self._finish_operation(self.queue.prioritize(task_id, priority))
+
+    async def move_queued(self, task_id, direction):
+        async with self.lock:
+            await self._finish_operation(self.queue.move(task_id, direction))
+
+    async def cancel_operation(self, operation_id):
+        """Cancel every unfinished transfer of an operation."""
+        async with self.lock:
+            parts = self.operations.find(operation_id)["parts"]
+            unfinished = {
+                task_id: part for task_id, part in parts.items() if part["status"] in UNFINISHED
+            }
+            queued = [task for task in self.queue.tasks if task["id"] in unfinished]
+            if queued:
+                await self._finish_operation(self._remove_queued(queued))
+            running = [task_id for task_id in unfinished if task_id in self.processes]
+            keys = [
+                key for part in unfinished.values() if part["status"] == "paused"
+                for key in part["resume_keys"]
+            ]
+            sessions = {
+                job_id: [
+                    key for key, session in self.sessions.items() if session["job_id"] == job_id
+                ]
+                for job_id in running
+            }
+            for job_id in running:
+                self.jobs[job_id]["cancel_requested"] = True
+        for job_id, session_keys in sessions.items():
+            if not session_keys:
+                # The engine is still connecting.
+                await self.stop_job(job_id)
+            for key in session_keys:
+                try:
+                    await self.cancel_session(key)
+                except (ValueError, RuntimeError):
+                    # It has just finished.
+                    continue
+        for key in keys:
+            try:
+                await self.discard_transfer(key)
+            except LookupError:
+                await self.operations.cancelled(key)
+
+    async def retry_operation(self, operation_id, peer_id):
+        """Send again to one device what it has not received.
+
+        Saved data is resumed, which also settles a transfer whose confirmation was lost.
+        """
+        async with self.lock:
+            if self.closing:
+                raise RuntimeError("Engine manager is shutting down")
+            operation = self.operations.find(operation_id)
+            parts = {
+                task_id: part for task_id, part in operation["parts"].items()
+                if part["peer_id"] == peer_id and part["status"] in RETRYABLE
+            }
+            if not parts:
+                raise RuntimeError("There is nothing to send to this device again.")
+            await self.refresh_resume_entries()
+            peer = await asyncio.to_thread(self.security.get_peer, peer_id)
+            for task_id, part in parts.items():
+                keys = [key for key in part["resume_keys"] if key in self.resume_entries]
+                resumed = [self.resume_entries[key]["filename"] for key in keys]
+                paths = self.operations.unsent(part, resumed)
+                for path in paths:
+                    if not await asyncio.to_thread(Path(path).exists):
+                        raise ValueError(f"{Path(path).name} is no longer available")
+                folders = [
+                    path for path in paths if await asyncio.to_thread(Path(path).is_dir)
+                ]
+                tasks = self.new_tasks(
+                    self.known_address(peer_id),
+                    [path for path in paths if path not in folders], folders, peer,
+                    priority=self.profiles.get(peer_id)["priority"],
+                    operation_id=operation_id, folder_mode=part["mode"],
+                )
+
+                async def start(tasks=tasks, keys=keys, task_id=task_id):
+                    for key in keys:
+                        await self._resume_transfer(key)
+                    for task in tasks:
+                        self.operations.add_part(task)
+                    operation["parts"].pop(task_id, None)
+                    await self.operations.save(operation)
+                    if tasks:
+                        await self.queue.enqueue(tasks)
+
+                await self._finish_operation(start())
+
+    async def remove_operation(self, operation_id):
+        async with self.lock:
+            await self._finish_operation(self.operations.remove(operation_id))
 
     async def discard_transfer(self, key):
         async with self.lock:
@@ -798,7 +1137,8 @@ class EngineManager:
                     for transfer_id in paused:
                         await self.end_pause(transfer_id, "cancelled")
                     if rest := self.queue.rest_of(key):
-                        await self.queue.remove(rest)
+                        await self._remove_queued(rest)
+                    await self.operations.cancelled(key)
                 finally:
                     await self.refresh_resume_entries()
                     self.clean_partial_folders()
@@ -890,6 +1230,11 @@ class EngineManager:
                 result = await asyncio.to_thread(operation, *args)
                 if revoke:
                     await self.drop_queued(fingerprint.lower())
+                    # Its permissions, alias and groups must not outlive the trust.
+                    self.direct.verified.pop(fingerprint.lower(), None)
+                    await self.profiles.forget(fingerprint.lower())
+                else:
+                    await self.profiles.paired(result["fingerprint"], result["name"])
                 self.trust_revision += 1
                 self.notify()
                 return result
@@ -909,12 +1254,40 @@ class EngineManager:
             logger.exception("Failed to update the transfer queue")
             return
         for task in dropped:
-            self.record_unstarted(task, "Trust in this device was removed before the transfer.")
+            await self.record_unstarted(
+                task, "Trust in this device was removed before the transfer."
+            )
+
+    async def change_profile(self, fingerprint, changes):
+        async with self.lock:
+            peer = await asyncio.to_thread(self.security.get_peer, fingerprint)
+            if fingerprint not in self.profiles.names:
+                raise ValueError("Device is not paired")
+            if changes.get("auto_accept") and peer.get("pairing_unconfirmed"):
+                raise RuntimeError("Confirm the pairing of this device first.")
+            return await self._finish_operation(self.profiles.update(fingerprint, changes))
+
+    async def save_group(self, name, members, group_id=None):
+        async with self.lock:
+            return await self._finish_operation(
+                self.profiles.save_group(name, members, group_id)
+            )
+
+    async def delete_group(self, group_id):
+        async with self.lock:
+            await self._finish_operation(self.profiles.delete_group(group_id))
 
     def get_devices(self):
         return self.discovery.devices()
 
     def devices_changed(self):
+        addresses = {}
+        for device in self.get_devices():
+            addresses.setdefault(device["peer_id"], []).append(device["address"])
+        for fingerprint, found in addresses.items():
+            # A device with several addresses keeps the one that is already known.
+            known = self.profiles.get(fingerprint)["address"]
+            self.profiles.seen(fingerprint, known if known in found else found[0])
         self.queue.wake()
         self.notify()
 
@@ -930,11 +1303,15 @@ class EngineManager:
             "sessions": [
                 {
                     key: value for key, value in session.items()
-                    if key not in ("cancelled_transfer", "paused_transfer")
+                    if key not in ("cancelled_transfer", "paused_transfer", "context")
                 }
                 for session in self.sessions.values()
             ],
             "queue": self.queue.snapshot(),
+            "operations": self.operations.snapshot(),
+            "connection": self.direct.snapshot(),
+            "auto_accepted": deepcopy(list(self.incoming.accepted)),
+            **self.profiles.snapshot(),
             "resume_entries": [
                 {
                     "id": item["key"], "filename": item["filename"], "peer_id": item["peer_id"],
@@ -999,12 +1376,15 @@ class EngineManager:
 
         await asyncio.gather(
             self.discovery.close(),
+            self.direct.close(),
             self.pairing.close(),
+            self.incoming.close(),
             self.receiver.close(),
             *finishing,
             *(self.stop_job(job_id) for job_id in job_ids),
         )
         await self.queue.close()
+        await self.profiles.close()
         if self.cleaning is not None:
             await asyncio.gather(self.cleaning, return_exceptions=True)
 
@@ -1099,14 +1479,23 @@ class EngineManager:
     async def get_received(self, transfer_id):
         return await asyncio.to_thread(self.database.get_received, transfer_id)
 
-    async def approve_request(self, request_key, accept):
+    async def folder_versions(self, request_key):
+        request, _ = self._open_request(request_key)
+        return await self.incoming.folder_versions(request) if request["update"] else []
+
+    async def approve_request(self, request_key, accept, base=None):
+        """Answer a request. A Smart Folder Update can use a local folder as its base."""
         async with self.lock:
             request, process = self._open_request(request_key)
+            if base is not None and not request["update"]:
+                raise RuntimeError("Only a Smart Folder Update can use an earlier version")
 
             request["status"] = "responded"
 
             try:
-                await self.bridge.send_decision(process, request["request_id"], accept)
+                await self.bridge.send_decision(process, request["request_id"], accept, base)
+                if accept:
+                    self.incoming.reserve(request)
 
             except (OSError, RuntimeError):
                 request["status"] = "pending"

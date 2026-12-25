@@ -17,6 +17,7 @@ mod file_limits;
 mod folder;
 mod folder_staging;
 mod folder_transfer;
+mod folder_update;
 mod session;
 mod resume_store;
 mod resume_transfer;
@@ -86,7 +87,11 @@ fn run() -> io::Result<()> {
             )
         }
 
-        "client-folder" if args.len() == 4 => client::send_folder(&args[2], &args[3]),
+        "client-folder" if args.len() == 4 => client::send_folder(&args[2], &args[3], false),
+
+        "client-folder-update" if args.len() == 4 => {
+            client::send_folder(&args[2], &args[3], true)
+        }
 
         "resume" if args.len() == 4 => client::resume(&args[2], &args[3]),
 
