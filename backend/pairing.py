@@ -128,6 +128,29 @@ class Pairing:
             session.cancelled.set()
         await asyncio.gather(*self.tasks, return_exceptions=True)
 
+    async def invitation(self):
+        """Return what the QR code of this device contains.
+
+        It holds the public identity and the local addresses, and nothing that is secret. A
+        device that scans it still needs the consent and the one-time code.
+        """
+        if not self.available:
+            raise RuntimeError(
+                self.listener_error or "Pairing requests are turned off in the settings."
+            )
+        name = self.manager.settings["device_name"]
+        identity = await asyncio.to_thread(self.manager.security.identity)
+        event = next(
+            event for event in await self.manager.bridge.run(
+                ["invitation"],
+                {"ONYX_DEVICE_NAME": name, "ONYX_IDENTITY_ID": identity["fingerprint"]},
+                HANDSHAKE_SECONDS, "Could not read the network addresses.",
+            ) if event["event"] == "invitation"
+        )
+        if event["code"] is None:
+            raise RuntimeError("Connect this computer to a local network first.")
+        return {"code": event["code"], "name": name, "addresses": event["addresses"]}
+
     def new_session(self, role):
         return Session(
             role,

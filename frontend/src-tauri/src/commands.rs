@@ -7,7 +7,7 @@ use crate::backend::{
     api::ApiError,
     model::{
         CancelReceipt, DeviceGroup, DeviceProfile, FolderVersion, GroupRequest, History,
-        HistoryDevice, HistoryFilter, HistoryPage, HistorySource, Peer, Preset, PresetRequest,
+        HistoryDevice, HistoryFilter, HistoryPage, HistorySource, PairingInvitation, Peer, Preset, PresetRequest,
         Priority, ProfileChanges, QueueDirection, RequestDirection, RequestedFiles, Rules,
         SendReceipt, SendRequest, Settings, SettingsResult, Statistics,
         StatisticsQuery, View,
@@ -54,6 +54,14 @@ pub async fn pairing_action(
 #[tauri::command]
 pub async fn get_pairing_code(backend: State<'_, Arc<Backend>>, id: String) -> Result<String, ApiError> {
     backend.api()?.pairing_code(&id).await
+}
+
+/// What the QR code of this device contains.
+#[tauri::command]
+pub async fn get_pairing_invitation(
+    backend: State<'_, Arc<Backend>>,
+) -> Result<PairingInvitation, ApiError> {
+    backend.api()?.pairing_invitation().await
 }
 
 #[tauri::command]

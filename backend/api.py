@@ -145,6 +145,18 @@ async def start_pairing(data: PairingStart, request: Request):
     return {"status": "accepted"}
 
 
+@router.get("/pairing/invitation")
+async def pairing_invitation(request: Request):
+    try:
+        return await request.app.state.manager.pairing.invitation()
+    except RuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except (OSError, ValueError, TimeoutError) as error:
+        raise HTTPException(
+            status_code=503, detail="Could not create the pairing code."
+        ) from error
+
+
 @router.post("/pairing/{session_id}/action", status_code=202)
 async def pairing_action(session_id: str, request: Request):
     # Validation errors for code entry must never echo the request body.

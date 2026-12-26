@@ -2,8 +2,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
   BackendView, CancelReceipt, DeviceGroup, DeviceProfile, FileRequest, FolderVersion, GroupRequest, History, HistoryDevice,
-  HistoryFilter, HistoryPage, HistorySource, IdentityPreview, NotificationPermission, PairingAction, Peer, Preset,
-  PresetRequest, Priority, ProfileChanges, RequestedFiles, Rules, SelectedFile, SendReceipt, SendRequest, Settings,
+  HistoryFilter, HistoryPage, HistorySource, IdentityPreview, NotificationPermission, PairingAction, PairingInvitation, Peer,
+  Preset, PresetRequest, Priority, ProfileChanges, RequestedFiles, Rules, SelectedFile, SendReceipt, SendRequest, Settings,
   SettingsResult, Statistics, StatisticsQuery,
 } from "../types/backend";
 
@@ -39,6 +39,7 @@ export const backendApi = {
   startLanPairing: (fingerprint: string, address: string) => invoke<void>("start_lan_pairing", { fingerprint, address }),
   pairingAction: (id: string, action: PairingAction, code?: string) => invoke<void>("pairing_action", { id, action, code }),
   pairingCode: (id: string) => invoke<string>("get_pairing_code", { id }),
+  pairingInvitation: () => invoke<PairingInvitation>("get_pairing_invitation"),
   identity: () => invoke<Peer>("get_identity"),
   exportIdentity: () => invoke<boolean>("export_identity"),
   importIdentity: () => invoke<IdentityPreview | null>("import_identity"),

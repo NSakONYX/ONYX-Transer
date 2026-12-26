@@ -21,6 +21,7 @@ pub mod folder_transfer;
 pub mod folder_update;
 pub mod host;
 pub mod integrity;
+pub mod invitation;
 pub mod link;
 pub mod local_test;
 pub mod pairing;

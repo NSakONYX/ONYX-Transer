@@ -6,6 +6,7 @@ fn main() {
         "start_lan_pairing",
         "pairing_action",
         "get_pairing_code",
+        "get_pairing_invitation",
         "get_identity",
         "export_identity",
         "import_identity",

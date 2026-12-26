@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use super::model::{
     CancelReceipt, DeviceGroup, DeviceProfile, ExportFormat, FolderVersion, GroupRequest, History,
-    HistoryDevice, HistoryFilter, HistoryPage, HistorySource, Peer, Priority, ProfileChanges,
+    HistoryDevice, HistoryFilter, HistoryPage, HistorySource, PairingInvitation, Peer, Priority, ProfileChanges,
     PublicIdentity, QueueDirection, ReceivedLocation, SendReceipt, SendRequest, Settings,
     ReportFormat, RequestDirection, RequestedFiles, SettingsResult, Snapshot, Statistics,
     StatisticsQuery, PresetRequest, Preset,
@@ -307,6 +307,10 @@ impl BackendApi {
             "submitted",
         )
         .await
+    }
+
+    pub async fn pairing_invitation(&self) -> Result<PairingInvitation, ApiError> {
+        self.request(Method::GET, "/api/pairing/invitation", None).await
     }
 
     pub async fn pairing_code(&self, id: &str) -> Result<String, ApiError> {

@@ -59,7 +59,14 @@ class EngineBridge:
             yield event
 
     async def storage(self, arguments, directory, timeout=8):
-        process = await self.start(arguments, {"ONYX_RESUME_DIRECTORY": str(directory)})
+        return await self.run(
+            arguments, {"ONYX_RESUME_DIRECTORY": str(directory)}, timeout,
+            "Unable to access partial transfers",
+        )
+
+    async def run(self, arguments, environment, timeout, failure):
+        """Return the events of a command that ends by itself."""
+        process = await self.start(arguments, environment)
         try:
             async with asyncio.timeout(timeout):
                 events = [event async for event in self.read_events(process)]
@@ -74,7 +81,7 @@ class EngineBridge:
         if code:
             message = next(
                 (event["message"] for event in events if event["event"] == "error"),
-                "Unable to access partial transfers",
+                failure,
             )
             raise RuntimeError(message)
         return events

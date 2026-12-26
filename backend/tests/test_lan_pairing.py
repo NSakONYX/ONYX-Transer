@@ -291,6 +291,39 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.receiver.database.get_settings()["incoming_pairing"])
         self.assert_unpaired()
 
+    async def test_invitation_names_the_device_and_holds_no_secret(self):
+        def code(addresses):
+            return f"ONYX-PAIR|1|{self.receiver_id}|Receiver|{','.join(addresses)}"
+
+        [event] = await self.receiver.bridge.run(
+            ["invitation"],
+            {"ONYX_DEVICE_NAME": "Receiver", "ONYX_IDENTITY_ID": self.receiver_id}, 5, "",
+        )
+        # The computer that runs this test does not have to be in a network.
+        found = event["addresses"]
+        self.assertEqual(event["code"], code(found) if found else None)
+
+        address = "192.168.1.20"
+        events = [{"event": "invitation", "addresses": [address], "code": code([address])}]
+        with patch.object(self.receiver.bridge, "run", return_value=events):
+            self.assertEqual(
+                await self.receiver.pairing.invitation(),
+                {"code": code([address]), "name": "Receiver", "addresses": [address]},
+            )
+        # Showing the code does not start or accept anything.
+        self.assertEqual(self.receiver.pairing.snapshot()["sessions"], [])
+        self.assert_unpaired()
+
+        events[0] |= {"code": None, "addresses": []}
+        with (
+            patch.object(self.receiver.bridge, "run", return_value=events),
+            self.assertRaisesRegex(RuntimeError, "local network"),
+        ):
+            await self.receiver.pairing.invitation()
+        await self.receiver.update_settings({"incoming_pairing": False})
+        with self.assertRaisesRegex(RuntimeError, "turned off"):
+            await self.receiver.pairing.invitation()
+
     async def test_discovery_fingerprint_cannot_substitute_an_identity(self):
         wrong_fingerprint = "a" * 64
         self.discover(wrong_fingerprint)

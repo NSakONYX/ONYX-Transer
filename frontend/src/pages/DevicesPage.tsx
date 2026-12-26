@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Activity, Download, FileInput, Link2, Monitor, Network, Pencil, Plus, Radio, RefreshCw, Send, Star, Upload, Users } from "lucide-react";
+import { Activity, Download, FileInput, Link2, Monitor, Network, Pencil, Plus, QrCode, Radio, RefreshCw, Send, Star, Upload, Users } from "lucide-react";
 import { AvailabilityBadge } from "../components/ui/AvailabilityBadge";
 import { ConnectDialog } from "../components/ui/ConnectDialog";
 import { DeviceDialog } from "../components/ui/DeviceDialog";
@@ -9,6 +9,7 @@ import { EmptyState } from "../components/ui/EmptyState";
 import { Fingerprint } from "../components/ui/Fingerprint";
 import { GroupDialog } from "../components/ui/GroupDialog";
 import { LinkView } from "../components/ui/LinkView";
+import { PairingQrDialog } from "../components/ui/PairingQrDialog";
 import { ReceiverStatus } from "../components/ui/ReceiverStatus";
 import { RequestFilesDialog } from "../components/ui/RequestFilesDialog";
 import { useBackend } from "../context/BackendProvider";
@@ -22,6 +23,7 @@ import { groupDiscovered, localAddress } from "../services/transfers";
 import type { DeviceGroup, Peer } from "../types/backend";
 
 type OpenDialog =
+  | { kind: "qr" }
   | { kind: "connect"; initial?: string; expected?: string }
   | { kind: "group"; group: DeviceGroup | null }
   | { kind: "request"; device: PairedDevice }
@@ -163,6 +165,9 @@ export function DevicesPage({ dropTarget, profile, onProfile, link, onLink, onCh
             onClick={() => void act("discover")}>
             <RefreshCw size={15} aria-hidden="true" /> {discovering ? "Discovering…" : "Refresh devices"}
           </button>
+          <button className="button" type="button" disabled={!online} onClick={() => show({ kind: "qr" })}>
+            <QrCode size={15} aria-hidden="true" /> Pair with QR code
+          </button>
           <button className="button" type="button" disabled={!online} onClick={() => show({ kind: "connect" })}>
             <Network size={15} aria-hidden="true" /> Connect by IP
           </button>
@@ -284,6 +289,7 @@ export function DevicesPage({ dropTarget, profile, onProfile, link, onLink, onCh
         onLink={() => { onProfile(null); onLink(opened.fingerprint); }} onRequest={() => show({ kind: "request", device: opened })}
         onCheck={() => show({ kind: "connect", initial: opened.profile.address?.replace(/:7878$/, ""), expected: opened.fingerprint })}
         onRemove={() => show({ kind: "remove", identity: { name: opened.name, fingerprint: opened.fingerprint } })} />}
+      {dialog?.kind === "qr" && <PairingQrDialog onClose={() => setDialog(null)} />}
       {dialog?.kind === "connect" && <ConnectDialog initial={dialog.initial} expected={dialog.expected}
         onUse={(fingerprint) => onChoose([fingerprint])} onClose={() => setDialog(null)} />}
       {dialog?.kind === "request" && <RequestFilesDialog device={dialog.device} onClose={() => setDialog(null)}

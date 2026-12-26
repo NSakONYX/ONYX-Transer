@@ -544,6 +544,11 @@ td .empty-state { min-width: 320px; }
 .connection-result[data-status="mismatch"] { border-color: var(--error); }
 .connection-result[data-status="mismatch"] > strong { color: var(--error); }
 
+.qr-code { justify-self: center; width: min(280px, 100%); height: auto; background: #fff; border-radius: var(--radius); }
+.qr-code path { fill: #000; }
+.qr-owner { display: grid; gap: 2px; justify-items: center; font-size: 13px; text-align: center; overflow-wrap: anywhere; }
+.qr-owner span { color: var(--muted); }
+
 /* Statistics */
 .statistics-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 16px; }
 .statistics-filters .text-field { width: auto; height: 34px; }

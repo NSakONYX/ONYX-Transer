@@ -134,6 +134,12 @@ pub enum Event<'a> {
         pairing_available: Option<bool>,
     },
 
+    /// What the QR code for pairing contains.
+    Invitation {
+        code: Option<String>,
+        addresses: &'a [std::net::Ipv4Addr],
+    },
+
     DiscoveryCompleted {
         device_count: usize,
     },

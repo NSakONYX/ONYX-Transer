@@ -15,6 +15,7 @@
     "allow-start-lan-pairing",
     "allow-pairing-action",
     "allow-get-pairing-code",
+    "allow-get-pairing-invitation",
     "allow-get-identity",
     "allow-export-identity",
     "allow-import-identity",

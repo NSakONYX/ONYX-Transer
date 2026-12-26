@@ -56,6 +56,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::start_lan_pairing,
             commands::pairing_action,
             commands::get_pairing_code,
+            commands::get_pairing_invitation,
             identity::get_identity,
             identity::export_identity,
             identity::import_identity,

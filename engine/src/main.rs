@@ -8,8 +8,8 @@ use onyx_engine::events::{Event, emit};
 use onyx_engine::tls::Peer;
 use onyx_engine::transfer::describe;
 use onyx_engine::{
-    approval, client, discovery, file_requests, folder, host, integrity, link, local_test, pairing,
-    resume_store, server,
+    approval, client, discovery, file_requests, folder, host, integrity, invitation, link,
+    local_test, pairing, resume_store, server,
 };
 
 fn main() -> ExitCode {
@@ -141,6 +141,8 @@ fn run() -> io::Result<()> {
             // The process ends with its owner.
             discovery::advertise(&presence, &|| true)
         }
+
+        "invitation" if args.len() == 2 => invitation::print(),
 
         "discover" => {
             let devices = discovery::discover_devices()?;

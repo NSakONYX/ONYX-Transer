@@ -119,6 +119,9 @@ export type PairingOutcome = "success" | "rejected" | "cancelled" | "expired" | 
 
 type PairingPeer = { id: string; name: string; fingerprint: string };
 
+/** What the QR code of this computer contains. */
+export interface PairingInvitation { code: string; name: string; addresses: string[] }
+
 export type PairingSession = PairingPeer & {
   role: "initiator" | "receiver";
   phase: PairingPhase;

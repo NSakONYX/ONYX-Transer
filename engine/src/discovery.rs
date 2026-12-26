@@ -50,7 +50,7 @@ impl DiscoveredDevice {
     }
 }
 
-fn get_device_name() -> String {
+pub(crate) fn get_device_name() -> String {
     let name: String = configuration::current()
         .device_name
         .chars()
@@ -116,21 +116,21 @@ pub fn start_discovery_responder(
         })
 }
 
-fn valid_peer_id(peer_id: &str) -> bool {
+pub(crate) fn valid_peer_id(peer_id: &str) -> bool {
     peer_id.len() == 64
         && peer_id
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
-fn local_identity() -> io::Result<String> {
+pub(crate) fn local_identity() -> io::Result<String> {
     host::fingerprint()
         .ok()
         .filter(|id| valid_peer_id(id))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid device identity"))
 }
 
-fn ipv4_interfaces() -> io::Result<Vec<(Option<u32>, if_addrs::Ifv4Addr)>> {
+pub(crate) fn ipv4_interfaces() -> io::Result<Vec<(Option<u32>, if_addrs::Ifv4Addr)>> {
     Ok(get_if_addrs()?
         .into_iter()
         .filter(|interface| interface.is_oper_up())

@@ -264,6 +264,14 @@ pub struct PairingState {
     pub listener_error: Option<String>,
 }
 
+/// What another device needs to find this one. None of it is secret.
+#[derive(Deserialize, Serialize)]
+pub struct PairingInvitation {
+    pub code: String,
+    pub name: String,
+    pub addresses: Vec<String>,
+}
+
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
 pub struct PairingSession {
     pub id: String,
