@@ -4,12 +4,11 @@ import { formatMilliseconds, linkHealth } from "../../../frontend/src/services/l
 import { organizeChoices } from "../../../frontend/src/services/organize.ts";
 import { useCore } from "../hooks/useCore.tsx";
 import { core, type Device, type Profile } from "../services/core.ts";
-import { availability, isMoving } from "../services/transfers.ts";
+import { availability, isMoving, saveTargetName } from "../services/transfers.ts";
 import { RequestFilesSheet } from "./PeerRequests.tsx";
 import { SelectRow, Switch } from "./Controls.tsx";
 import { Badge } from "./DeviceRow.tsx";
 import { Fingerprint } from "./Fingerprint.tsx";
-import { saveTargetName } from "./RequestSheet.tsx";
 import { Sheet } from "./Sheet.tsx";
 
 const MIB = 1024 ** 2;
@@ -48,7 +47,7 @@ export function DeviceSheet({ device, profile, onClose, onSend, onLink }: Device
         <button className="button" type="button" onClick={() => setRemoving(false)}>Keep</button>
         <button className="button danger" type="button" onClick={() => void act(core.removeDevice(fingerprint)).then((removed) => removed && onClose())}>Remove</button>
       </>}>
-        <p>The device can no longer send files to this phone, and you can no longer send files to it. Its name, save location and Auto-Accept are forgotten. To undo this, pair it again.</p>
+        <p>The device can no longer send files to this phone, and you can no longer send files to it. Its name, save location, Auto-Accept and places in groups are forgotten, and paused transfers with it end. To undo this, pair it again.</p>
         <p className="note">Remove this phone on the other device too.</p>
       </Sheet>
     );

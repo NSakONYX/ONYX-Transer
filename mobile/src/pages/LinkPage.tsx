@@ -5,7 +5,8 @@ import {
 } from "lucide-react";
 import { formatBytes, formatDate, formatSpeed } from "../../../frontend/src/services/format.ts";
 import {
-  addSpeed, explainProblem, formatBits, formatMilliseconds, latencyNote, likelyLimit, limitNotes, linkHealth, linkLimits, linkStages,
+  addSpeed, explainProblem, formatBits, formatMilliseconds, latencyNote, likelyLimit, limitNotes, linkHealth, linkLimits, linkSigns,
+  linkStages,
   localStages, noSpeeds, platformNames, protocolName, stabilityLabel, type LinkHealth, type LiveSpeeds,
 } from "../../../frontend/src/services/link.ts";
 import type { LinkCheck, LocalTest, Measurement } from "../../../frontend/src/types/backend.ts";
@@ -181,8 +182,10 @@ export function LinkPage({ device, onClose }: { device: Device; onClose: () => v
   const measured = local && !local.active ? local.report : null;
   const estimates = current ? []
     : limitNotes(likelyLimit("upload", speed, measured, limits), likelyLimit("download", speed, measured, limits));
+  const signs = current ? [] : linkSigns(latency, speed, measured);
   const active = state.transfers.some((transfer) => isMoving(transfer) && transfer.status !== "queued");
-  const blocked = active ? "A transfer is active. Run the test when it has finished." : elsewhere ? "Another check is running." : null;
+  const blocked = active ? "A transfer is active. Run the test when it has finished." : elsewhere ? "Another check is running."
+    : local?.active ? "The test of this phone is still running." : null;
   const RemoteIcon = remote?.platform === "android" || remote?.platform === "ios" ? Smartphone : remote ? Laptop : Monitor;
   const HealthIcon = healthIcons[health];
   const seen = availability(device, searching).label;
@@ -282,6 +285,7 @@ export function LinkPage({ device, onClose }: { device: Device; onClose: () => v
         </dl>
         {estimates.length > 0 && <p className="link-estimate"><strong>Estimate</strong> {estimates.join(" ")}
           {!measured && " Test this phone as well to compare its storage."} Nothing is known about the storage of the other device.</p>}
+        {signs.length > 0 && <p className="link-estimate"><strong>Noticed</strong> {signs.join(" ")}</p>}
       </section>
 
       {(current?.test || speed) && <section>

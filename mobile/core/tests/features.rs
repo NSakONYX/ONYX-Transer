@@ -1,10 +1,12 @@
 //! Choosing files, leaving some out, asking for them, sorting them and checking them later.
 mod common;
 
-use std::fs;
+use std::{fs, thread};
 
 use common::{Phone, contents};
 use onyx_engine::folder::exclusions::Rules;
+use onyx_engine::link;
+use onyx_engine::tls::Peer;
 use onyx_mobile_core::app::{RequestStatus, Side};
 use onyx_mobile_core::organize::Organize;
 use onyx_mobile_core::platform::NoticeKind;
@@ -22,7 +24,27 @@ fn both_users_decide_what_is_transferred() {
     ask_for_files(&phone);
     use_a_preset(&phone);
     check_the_connection(&phone);
+    refuse_other_codes(&phone);
     phone.assert_no_private_files();
+}
+
+/// A QR code starts nothing unless it belongs to another device.
+fn refuse_other_codes(phone: &Phone) {
+    let scan = |text: &str| phone.core.pair_with_invitation(text).unwrap_err();
+    let stranger = "ab".repeat(32);
+    assert!(scan("https://example.com").contains("not a pairing code"));
+    assert!(scan(&format!("ONYX-PAIR|9|{stranger}|Desktop|10.0.0.1")).contains("newer version"));
+    assert!(scan(&format!("ONYX-PAIR|1|{stranger}|Desktop|8.8.8.8")).contains("damaged"));
+    let own = format!("ONYX-PAIR|1|{}|Phone|10.0.0.1", phone.core.snapshot().device.fingerprint);
+    assert!(scan(&own).contains("this phone"));
+    assert!(phone.core.snapshot().pairing.sessions.is_empty());
+
+    let mut settings = phone.core.snapshot().settings;
+    settings.incoming_pairing = false;
+    phone.core.update_settings(settings.clone()).unwrap();
+    assert!(phone.core.snapshot().device.invitation.is_none());
+    settings.incoming_pairing = true;
+    phone.core.update_settings(settings).unwrap();
 }
 
 /// The report of the last comparison.
@@ -62,9 +84,9 @@ fn choose_some_files(phone: &Phone) {
     assert_eq!(folders, ["Documents", "Photos", "Documents", "Documents"]);
     assert_eq!(request.taken, ["1.jpg"]);
     for wrong in [vec![], vec![4]] {
-        assert!(phone.core.answer(request.id, true, Some(wrong)).is_err());
+        assert!(phone.core.answer(request.id, true, Some(wrong), None).is_err());
     }
-    phone.core.answer(request.id, true, Some(vec![3, 1, 1])).unwrap();
+    phone.core.answer(request.id, true, Some(vec![3, 1, 1]), None).unwrap();
     phone.wait("end", |snapshot| snapshot.transfers.is_empty());
 
     let mut history = phone.core.history();
@@ -310,7 +332,20 @@ fn check_the_connection(phone: &Phone) {
         assert_eq!(serde_json::from_str::<Value>(&text).is_ok(), json);
     }
     assert!(phone.core.check_link("unknown", false).is_err());
+
+    // The request of another device ends with the trust in it.
+    let address = format!("127.0.0.1:{}", phone.ports.transfer);
+    let record = fs::read(phone.data.join("peers").join(format!("{}.json", phone.id))).unwrap();
+    let record: Value = serde_json::from_slice(&record).unwrap();
+    let peer = Peer {
+        id: phone.id.clone(),
+        ca_pem: record["ca_pem"].as_str().unwrap().as_bytes().to_vec(),
+    };
+    let asking = thread::spawn(move || link::check(&address, &peer, true).unwrap());
+    phone.wait("request for a test", |snapshot| !snapshot.link.requests.is_empty());
     phone.core.remove_device(&phone.id).unwrap();
+    assert_eq!(asking.join().unwrap().problem.unwrap().code, "declined");
     let snapshot = phone.core.snapshot();
+    assert!(snapshot.link.requests.is_empty());
     assert!(snapshot.link.results.is_empty() && snapshot.file_requests.is_empty());
 }

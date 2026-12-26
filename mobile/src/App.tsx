@@ -117,8 +117,8 @@ function Shell({ page, onPage, target }: ShellProps) {
 
   useEffect(() => { window.scrollTo(0, 0); }, [page]);
 
-  const sendTo = (fingerprint: string) => {
-    setRecipients([fingerprint]);
+  const sendTo = (fingerprints: string[]) => {
+    setRecipients(fingerprints);
     setAnswering(undefined);
     onPage("transfer");
   };

@@ -1,6 +1,6 @@
 //! Selecting files and sending them.
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -25,6 +25,8 @@ use crate::transfer::{
     unique_name,
 };
 
+/// The same limit as on a computer.
+const MAX_RECIPIENTS: usize = 32;
 const REJECTED: &str = "Transfer rejected by receiver";
 
 thread_local! {
@@ -131,6 +133,9 @@ impl Core {
     /// every folder is another one. An update sends only what an earlier copy of a folder lacks.
     /// Returns the identifiers of the transfers.
     pub fn send(&self, recipients: &[String], update: bool) -> Result<Vec<String>, String> {
+        let mut known = HashSet::new();
+        let recipients: Vec<_> =
+            recipients.iter().filter(|recipient| known.insert(*recipient)).cloned().collect();
         let mut ids = Vec::new();
         let mut selected_ids = Vec::new();
         {
@@ -140,6 +145,9 @@ impl Core {
             }
             if recipients.is_empty() {
                 return Err("Choose a device first.".to_owned());
+            }
+            if recipients.len() > MAX_RECIPIENTS {
+                return Err(format!("Choose at most {MAX_RECIPIENTS} devices."));
             }
             if recipients.iter().any(|recipient| !state.is_paired(recipient)) {
                 return Err("Pair this device first.".to_owned());
@@ -180,7 +188,7 @@ impl Core {
             }
             let files = (!files.is_empty()).then_some((None, files));
             let parts: Vec<_> = files.into_iter().chain(folders).collect();
-            for recipient in recipients {
+            for recipient in &recipients {
                 let name = state.peer_name(recipient);
                 for (selected, files) in &parts {
                     let id = Inner::new_id().map_err(|error| error.to_string())?;
@@ -193,6 +201,9 @@ impl Core {
                     state.transfers.insert(0, transfer);
                     ids.push(id);
                 }
+            }
+            if recipients.len() > 1 {
+                self.0.remember_operation(&mut state, &recipients, &ids);
             }
             self.0.save_transfers(&state);
             self.0.touch(&mut state);
@@ -366,12 +377,13 @@ impl Transfer {
 }
 
 impl TransferFile {
-    fn start_over(&mut self) {
+    pub(super) fn start_over(&mut self) {
         self.status = FileStatus::Pending;
         self.transferred = 0;
         self.resume_key = None;
         if let Some(folder) = &mut self.folder {
             folder.files_done = 0;
+            (folder.unchanged, folder.reused_bytes) = (None, None);
         }
     }
 }
@@ -765,6 +777,7 @@ impl Inner {
         self.forget_listing(id);
         let _ = fs::remove_dir_all(self.outbox.join(id));
         self.release(files.into_iter().filter_map(|file| file.source).collect());
+        self.release_unused();
     }
 
     /// Give up the access to documents that nothing uses any more.
@@ -776,7 +789,11 @@ impl Inner {
                 let mut sources = transfers.flat_map(|transfer| &transfer.files);
                 state.selection.iter().any(|file| file.uri == uri)
                     || state.is_in_preset(&uri)
-                    || sources.any(|file| file.source.as_ref() == Some(&uri))
+                    || state.is_offered(&uri)
+                    || sources.any(|file| {
+                        file.source.as_ref() == Some(&uri)
+                            || file.folder.as_ref().is_some_and(|it| it.base.as_ref() == Some(&uri))
+                    })
                     || state.saves_to(&uri)
             };
             if !used {

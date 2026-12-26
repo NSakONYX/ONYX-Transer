@@ -14,6 +14,7 @@ use zeroize::Zeroizing;
 use crate::events::Event;
 use crate::folder::exclusions::Matcher;
 use crate::folder::{self, Manifest};
+use crate::folder_update::Found;
 use crate::tls::{
     FILES_ALPN, FOLDER_ALPN, LINK_ALPN, RECEIPT_ALPN, REQUEST_ALPN, SELECTION_ALPN, UPDATE_ALPN,
 };
@@ -25,8 +26,23 @@ type ReadFolder = Box<
         + Sync,
 >;
 type OpenFolderFile = Box<dyn Fn(&Path, &folder::File<'_>) -> io::Result<File> + Send + Sync>;
+/// Opens the file at the path of an offered one, for reading it once from its beginning.
+/// Without a file of the offered size, it tells what is there instead.
+pub type OpenEarlier = Box<dyn Fn(&folder::File<'_>) -> Result<File, Found>>;
+type OpenBase = Box<
+    dyn Fn(&Path, &Manifest, &mut dyn FnMut() -> io::Result<()>) -> io::Result<Earlier>
+        + Send
+        + Sync,
+>;
 type FolderVerified = Box<dyn Fn(&Path, &Manifest, &[[u8; 32]]) -> io::Result<()> + Send + Sync>;
 type Report = Box<dyn Fn(&Event<'_>) + Send + Sync>;
+
+/// An earlier version of a folder, which an update is based on.
+pub enum Earlier {
+    Directory(PathBuf),
+    /// A folder that only its provider can read.
+    Files(OpenEarlier),
+}
 
 /// A program that contains the engine.
 pub struct Host {
@@ -51,6 +67,9 @@ pub struct Host {
     pub read_folder: ReadFolder,
     /// Opens one file of such a folder, under the same conditions as a single source.
     pub open_folder_file: OpenFolderFile,
+    /// Finds the folder at the location that `Decision::base` has named. It is only read. The
+    /// check runs often, and its error ends the search.
+    pub open_base: OpenBase,
     /// Learns the contents of a received folder and the SHA-256 digests of its files, in
     /// the order of the manifest, before the folder appears in the given directory.
     pub folder_verified: FolderVerified,
@@ -166,6 +185,15 @@ pub fn read_folder(
 /// Nothing if folders are read from the file system.
 pub fn open_folder_file(location: &Path, file: &folder::File<'_>) -> Option<io::Result<File>> {
     embedded().map(|host| (host.open_folder_file)(location, file))
+}
+
+/// Nothing if the location is a path in the file system.
+pub fn open_base(
+    location: &Path,
+    manifest: &Manifest,
+    check: &mut dyn FnMut() -> io::Result<()>,
+) -> Option<io::Result<Earlier>> {
+    embedded().map(|host| (host.open_base)(location, manifest, check))
 }
 
 pub fn folder_verified(

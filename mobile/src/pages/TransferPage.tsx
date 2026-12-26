@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { Bookmark, Check, ChevronRight, FileInput, Files, FilterX, Folder, Images, Inbox, Link2, LoaderCircle, Send, WifiOff, X } from "lucide-react";
+import { Bookmark, Check, ChevronRight, FileInput, Files, FilterX, Folder, Images, Inbox, Link2, LoaderCircle, Send, Users, WifiOff, X } from "lucide-react";
+import { toggleRecipients } from "../../../frontend/src/services/devices.ts";
 import { countRules, ruleSummary, wholeFolder } from "../../../frontend/src/services/exclusions.ts";
 import { formatBytes, formatFiles } from "../../../frontend/src/services/format.ts";
 import type { FileRequest } from "../../../frontend/src/types/backend.ts";
@@ -9,6 +10,7 @@ import { DeviceRow } from "../components/DeviceRow.tsx";
 import { ExclusionsSheet } from "../components/ExclusionsSheet.tsx";
 import { FileList } from "../components/FileList.tsx";
 import { HistoryList } from "../components/HistoryList.tsx";
+import { OperationCard } from "../components/OperationCard.tsx";
 import { PeerRequests, useNames } from "../components/PeerRequests.tsx";
 import { PresetList, SavePresetSheet, UsePresetSheet } from "../components/PresetSheets.tsx";
 import { PickButtons, SkippedSheet } from "../components/SelectionSheets.tsx";
@@ -83,14 +85,20 @@ export function TransferPage({
   const listed = paired.filter((device) => wanted.includes(device.fingerprint));
   const chosen = listed.length || answering ? listed : paired.length === 1 ? paired : [];
   const names = chosen.map(({ name }) => name).join(", ");
-  const known = selection.every((file) => file.bytes !== null);
+  const measured = selection.every((file) => file.bytes !== null);
   const bytes = sum(selection.map((file) => file.bytes ?? 0));
-  const size = known ? formatBytes(bytes) : bytes ? `at least ${formatBytes(bytes)}` : "unknown size";
+  const size = measured ? formatBytes(bytes) : bytes ? `at least ${formatBytes(bytes)}` : "unknown size";
   const folders = selection.filter((item) => item.folder);
   const reading = folders.some(({ folder }) => folder?.reading);
   const broken = folders.some(({ folder }) => folder?.error);
   const skipped = sum(folders.map(({ folder }) => folder?.skipped ?? 0));
   const explainedItem = selection.find((item) => item.id === explained);
+  const groups = state.groups.filter((group) => group.members.length > 0);
+  const known = [...transfers, ...(history ?? [])];
+  const operations = state.operations.map((operation) => ({ operation, parts: known.filter(({ id }) => operation.transfers.includes(id)) }))
+    .filter(({ parts }) => parts.length > 0);
+  // A transfer to several devices has one card for all of them.
+  const single = transfers.filter(({ id }) => !state.operations.some((operation) => operation.transfers.includes(id)));
   const waiting = transfers.filter((transfer) => transfer.status === "queued").length;
   const moving = transfers.filter(isMoving).length - waiting;
 
@@ -188,6 +196,16 @@ export function TransferPage({
               <h2 id="recipients">Send to</h2>
               {!answering && paired.length > 1 && <small>{chosen.length > 1 ? `${chosen.length} devices` : "One or more devices"}</small>}
             </div>
+            {!answering && groups.length > 0 && (
+              <div className="chips group-chips" role="group" aria-label="Groups">
+                {groups.map((group) => (
+                  <button className="chip" type="button" key={group.id} aria-pressed={group.members.every((member) => chosen.some(({ fingerprint }) => fingerprint === member))}
+                    onClick={() => onRecipients(toggleRecipients(chosen.map(({ fingerprint }) => fingerprint), group.members))}>
+                    <Users size={16} aria-hidden="true" /><span className="one-line">{group.name}</span><small>{group.members.length}</small>
+                  </button>
+                ))}
+              </div>
+            )}
             {paired.length > 0 ? (
               <div className="card list" role="group" aria-labelledby="recipients">
                 {(answering ? chosen : paired).map((device) => {
@@ -224,14 +242,15 @@ export function TransferPage({
         </section>
       )}
 
-      {transfers.length > 0 && (
+      {(transfers.length > 0 || operations.length > 0) && (
         <section>
           <div className="section-heading">
             <h2>Transfers</h2>
             <small>{[moving > 0 && `${moving} active`, waiting > 0 && `${waiting} waiting`].filter(Boolean).join(" · ")}</small>
           </div>
           <div className="stack">
-            {transfers.map((transfer) => <TransferCard key={transfer.id} transfer={transfer} />)}
+            {operations.map(({ operation, parts }) => <OperationCard key={operation.id} operation={operation} transfers={parts} />)}
+            {single.map((transfer) => <TransferCard key={transfer.id} transfer={transfer} />)}
           </div>
         </section>
       )}
@@ -261,7 +280,7 @@ export function TransferPage({
           {folders.length > 0 && (
             <div className="card list">
               <Switch label="Only send changes" checked={update} onChange={setUpdate}
-                note="Compares the folder with an earlier copy on the computer, which is chosen there. Unchanged files are not sent again." />
+                note="Compares the folder with an earlier copy on the other device, which is chosen there. Unchanged files are not sent again." />
             </div>
           )}
           <p className="note">{folders.length > 0 && selection.length > 1 ? "Every folder is a transfer of its own, and someone has to accept each of them" : "Someone has to accept this"} on {chosen.length > 1 ? "every device" : names}, unless Auto-Accept is turned on there. The connection is encrypted, and every file is verified.</p>

@@ -250,13 +250,19 @@ impl<'a> Staging<'a> {
         phase: &mut PhaseProgress<'_>,
         beat: &mut dyn FnMut() -> io::Result<()>,
     ) -> Result<(), Failure> {
-        let base = Base::new(base, self.manifest).map_err(|_| {
-            Failure::new(
-                TransferStatus::Rejected,
-                io::ErrorKind::NotFound,
-                "The folder chosen as the earlier version is not available",
-            )
-        })?;
+        let base = match Base::new(base, self.manifest, beat) {
+            Ok(base) => base,
+            Err(error) if is_interruption(&error) => return Err(error.into()),
+            Err(_) => {
+                // The session may have ended while the folder was listed.
+                beat()?;
+                return Err(Failure::new(
+                    TransferStatus::Rejected,
+                    io::ErrorKind::NotFound,
+                    "The folder chosen as the earlier version is not available",
+                ));
+            }
+        };
         let found = self.while_saving(|staging, pending| {
             staging
                 .files

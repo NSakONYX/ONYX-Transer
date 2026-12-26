@@ -4,16 +4,13 @@ import { formatBytes, formatFiles } from "../../../frontend/src/services/format.
 import { useCore } from "../hooks/useCore.tsx";
 import { useCountdown } from "../hooks/useCountdown.ts";
 import { core, type IncomingRequest, type SaveTarget } from "../services/core.ts";
-import { describeFiles, sum } from "../services/transfers.ts";
+import { describeFiles, saveTargetName, sum } from "../services/transfers.ts";
 import { FileIcon, FileList } from "./FileList.tsx";
 import { Sheet } from "./Sheet.tsx";
-
-export function saveTargetName(target: SaveTarget) {
-  return target.kind === "downloads" ? "Downloads / ONYX Transfer" : target.label;
-}
+import { VersionChoice } from "./VersionChoice.tsx";
 
 export function describeRequest({ files, folder }: IncomingRequest) {
-  return folder ? `a folder with ${formatFiles(folder.files)}` : formatFiles(files.length);
+  return folder ? `${folder.update ? "a new version of a folder" : "a folder"} with ${formatFiles(folder.files)}` : formatFiles(files.length);
 }
 
 /** The real folder. Files can only differ in its last part, which is their type. */
@@ -68,10 +65,13 @@ export function RequestSheet({ request, onClose }: { request: IncomingRequest; o
   const { act } = useCore();
   const [answered, setAnswered] = useState(false);
   const [chosen, setChosen] = useState(() => new Set(request.files.keys()));
+  // The newest version is suggested. Nothing is read before the user accepts.
+  const [base, setBase] = useState(request.versions.length ? 0 : null);
   const seconds = useCountdown(request.expires_at);
   const inactive = answered || request.answered || !seconds;
   const { folder, target, taken, missing_space: missing, target_error: targetError, notice } = request;
   const items = request.files.map((file) => ({ ...file, folder }));
+  const update = Boolean(folder?.update) && !request.resuming;
   const partial = request.selectable && chosen.size < request.files.length;
   const wanted = request.files.filter((_, index) => chosen.has(index));
   const place = describePlace(target, wanted);
@@ -81,20 +81,21 @@ export function RequestSheet({ request, onClose }: { request: IncomingRequest; o
     // The number is for all files.
     missing && !partial && `This phone needs ${formatBytes(missing)} more free space. The files are checked in the app first and then saved, so they briefly need space twice.`,
     targetError && `The save folder is not available. The files would wait in the app until you save them. ${targetError}`,
-    renamed.length > 0 && `${describeFiles(renamed)} already ${renamed.length > 1 ? "exist" : "exists"}. ${folder ? "The new folder gets" : "New files get"} another name, and nothing is replaced.`,
+    renamed.length > 0 && !update && `${describeFiles(renamed)} already ${renamed.length > 1 ? "exist" : "exists"}. ${folder ? "The new folder gets" : "New files get"} another name, and nothing is replaced.`,
     notice,
   ].filter((warning) => typeof warning === "string");
 
   async function answer(accept: boolean) {
     setAnswered(true);
     core.haptic(accept ? "confirm" : "reject");
-    if (!await act(core.answer(request.id, accept, accept && partial ? [...chosen].sort((a, b) => a - b) : undefined))) setAnswered(false);
+    if (!await act(core.answer(request.id, accept, accept && partial ? [...chosen].sort((a, b) => a - b) : undefined,
+      accept && update && base !== null ? base : undefined))) setAnswered(false);
     // The progress of a long transfer is useful outside of the app too.
     else if (accept) void core.requestNotifications().catch(() => false);
   }
 
   return (
-    <Sheet title={request.resuming ? "Continue receiving?" : folder ? "Receive this folder?" : "Receive files?"} onClose={onClose} actions={<>
+    <Sheet title={request.resuming ? "Continue receiving?" : update ? "Update this folder?" : folder ? "Receive this folder?" : "Receive files?"} onClose={onClose} actions={<>
       <button className="button" type="button" disabled={inactive} onClick={() => void answer(false)}>
         <X size={18} aria-hidden="true" />Decline
       </button>
@@ -107,6 +108,7 @@ export function RequestSheet({ request, onClose }: { request: IncomingRequest; o
         ? <FileChoice files={request.files} chosen={chosen} disabled={inactive} onChange={setChosen} />
         : <FileList files={items} />}
       {partial && chosen.size > 0 && <p className="note">Only the selected files are transferred. {request.peer_name} is told how many you have accepted.</p>}
+      {update && <VersionChoice request={request} value={base} disabled={inactive} onChange={setBase} />}
       {warnings.map((warning) => (
         <p className="warning" key={warning}><TriangleAlert size={18} aria-hidden="true" /><span>{warning}</span></p>
       ))}

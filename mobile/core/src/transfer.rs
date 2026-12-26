@@ -112,6 +112,18 @@ pub struct Folder {
     /// What of them did not have to be sent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reused_bytes: Option<u64>,
+    /// How many files the earlier copy did not have, and how many were different there. Only
+    /// the receiver knows this.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_files: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed_files: Option<u32>,
+    /// The name of a received folder on the other device. The saved one can have a number.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offered: Option<String>,
+    /// The earlier copy, if the access to it ends together with the transfer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
     /// What the user leaves out. Continuing and updating use the same rules.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rules: Option<Rules>,

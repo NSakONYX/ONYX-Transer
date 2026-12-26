@@ -18,6 +18,7 @@ pub struct TestPlatform {
     pub notices: Mutex<Vec<Notice>>,
     pub activity: Mutex<Option<Activity>>,
     pub conditions: Mutex<Conditions>,
+    released: Mutex<Vec<String>>,
 }
 
 fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -56,7 +57,13 @@ impl TestPlatform {
             notices: Mutex::default(),
             activity: Mutex::default(),
             conditions: Mutex::default(),
+            released: Mutex::default(),
         }
+    }
+
+    /// The documents and folders that the core does not need any more.
+    pub fn released(&self) -> Vec<String> {
+        lock(&self.released).clone()
     }
 
     fn root(&self, target: &SaveTarget) -> PathBuf {
@@ -107,7 +114,9 @@ impl Platform for TestPlatform {
         stream(Path::new(path))
     }
 
-    fn release_document(&self, _: &str) {}
+    fn release_document(&self, uri: &str) {
+        lock(&self.released).push(uri.to_owned());
+    }
 
     fn list_folder(&self, tree: &str, directory: Option<&str>) -> io::Result<Vec<Node>> {
         let mut nodes = Vec::new();

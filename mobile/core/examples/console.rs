@@ -22,6 +22,7 @@ enum Command {
     History,
     Connect { address: String },
     Pair { fingerprint: String },
+    PairWithInvitation { text: String },
     PairingAction { id: String, action: String, code: Option<String> },
     PairingCode { id: String },
     Send {
@@ -39,7 +40,7 @@ enum Command {
     Pause { id: String },
     Resume { id: String },
     Cancel { id: String },
-    Answer { id: u64, accept: bool, files: Option<Vec<u32>> },
+    Answer { id: u64, accept: bool, files: Option<Vec<u32>>, base: Option<usize> },
     CheckLink { fingerprint: String, #[serde(default)] test: bool },
     CancelLink,
     AnswerLink { id: String, accept: bool },
@@ -62,6 +63,7 @@ fn run(core: &Core, command: Command) -> Result<Value, String> {
         Command::History => Ok(json!(core.history())),
         Command::Connect { address } => done(core.connect(&address)),
         Command::Pair { fingerprint } => done(core.pair(&fingerprint)),
+        Command::PairWithInvitation { text } => done(core.pair_with_invitation(&text)),
         Command::PairingAction { id, action, code } => {
             done(core.answer_pairing(&id, &action, code.as_deref()))
         }
@@ -108,7 +110,9 @@ fn run(core: &Core, command: Command) -> Result<Value, String> {
             core.cancel(&id);
             Ok(Value::Null)
         }
-        Command::Answer { id, accept, files } => done(core.answer(id, accept, files)),
+        Command::Answer { id, accept, files, base } => {
+            done(core.answer(id, accept, files, base))
+        }
         Command::CheckLink { fingerprint, test } => done(core.check_link(&fingerprint, test)),
         Command::CancelLink => {
             core.cancel_link_check();

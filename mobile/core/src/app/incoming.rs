@@ -15,6 +15,7 @@ use serde::Serialize;
 use time::{Duration, OffsetDateTime};
 
 use super::folders::copy_verified;
+use super::versions::Version;
 use super::{Core, Inner, Meter, State};
 use crate::network::timestamp;
 use crate::organize::Organize;
@@ -39,7 +40,8 @@ pub struct OfferedFile {
 #[derive(Clone, Debug, Serialize)]
 pub struct OfferedFolder {
     pub files: u32,
-    /// The device offers a newer version of a folder. This phone always receives all of it.
+    /// The device offers a newer version of a folder. Identical files can come from an earlier
+    /// one on this phone.
     pub update: bool,
 }
 
@@ -53,6 +55,8 @@ pub struct Request {
     pub files: Vec<OfferedFile>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub folder: Option<OfferedFolder>,
+    /// Folders on this phone that an update can be based on. The best one comes first.
+    pub versions: Vec<Version>,
     pub total_bytes: u64,
     /// The user can accept some of the files.
     pub selectable: bool,
@@ -76,6 +80,9 @@ pub struct Request {
     /// The numbers of the files that the user has chosen, if not all of them.
     #[serde(skip)]
     chosen: Option<Vec<u32>>,
+    /// The folder that the user has picked as the earlier version, until the transfer ends.
+    #[serde(skip)]
+    picked: Option<String>,
     #[serde(skip)]
     accepted: bool,
     #[serde(skip)]
@@ -88,14 +95,15 @@ pub struct Request {
 
 impl Core {
     /// Accept or decline a request. The numbers of the wanted files can be given if these are
-    /// not all of them.
+    /// not all of them, and the position of the version that an update is based on.
     pub fn answer(
         &self,
         request: u64,
         accept: bool,
         files: Option<Vec<u32>>,
+        base: Option<usize>,
     ) -> Result<(), String> {
-        let files = {
+        let (files, base) = {
             let free = available_bytes(&self.0.inbox);
             let mut state = self.0.state();
             let reserved: u64 = state.reserved_bytes(true);
@@ -103,6 +111,10 @@ impl Core {
                 return Ok(());
             };
             let files = if accept { request.choose(files)? } else { None };
+            let base = match base {
+                Some(index) if accept => Some(request.version(index)?.clone()),
+                _ => None,
+            };
             // All accepted transfers together have to fit on the phone.
             let needed = reserved.saturating_add(request.bytes_of(files.as_deref()));
             if accept && !request.resuming && free.is_some_and(|free| free < needed) {
@@ -111,10 +123,12 @@ impl Core {
             request.answered = true;
             request.accepted = accept;
             request.chosen.clone_from(&files);
+            request.picked =
+                base.as_ref().filter(|base| base.is_picked()).map(|base| base.uri.clone());
             self.0.touch(&mut state);
-            files
+            (files, base.map(|base| PathBuf::from(base.uri)))
         };
-        approval::decide(request, Decision { accept, files, ..Decision::default() });
+        approval::decide(request, Decision { accept, base, files, ..Decision::default() });
         Ok(())
     }
 
@@ -204,6 +218,11 @@ impl Inner {
         else {
             return;
         };
+        // The connection can be older than the decision to remove the device.
+        if !self.trust.contains(peer_id) {
+            approval::decide(*request_id, Decision::decline());
+            return;
+        }
         let directory = PathBuf::from(receive_directory);
         if !resuming && directory == self.inbox {
             // Every transfer gets a directory of its own, so names never collide. The
@@ -255,6 +274,13 @@ impl Inner {
             // The user knows this from the first request.
             taken.clear();
         }
+        let update = folder.as_ref().is_some_and(|folder| folder.update);
+        // What was copied from an earlier version of a resumed folder is already there.
+        let versions = if update && !resuming {
+            self.folder_versions(peer_id, filename)
+        } else {
+            Vec::new()
+        };
         let free = available_bytes(&self.inbox);
 
         let mut state = self.state();
@@ -267,6 +293,7 @@ impl Inner {
                 files: folder.file_count,
                 update: folder.update,
             }),
+            versions,
             total_bytes: *total_bytes,
             selectable: *selectable,
             resuming: *resuming,
@@ -278,6 +305,7 @@ impl Inner {
             missing_space: None,
             notice: None,
             chosen: None,
+            picked: None,
             accepted: false,
             automatic: false,
             session: *session_id,
@@ -343,8 +371,15 @@ impl Inner {
         let Some(position) = state.requests.iter().position(|request| request.id == id) else {
             return;
         };
-        let request = state.requests.remove(position);
+        let mut request = state.requests.remove(position);
         self.platform.withdraw(&request.key());
+        if decision != "accepted" {
+            request.picked = None;
+        }
+        // Without a transfer, nothing needs the other folders that the user has picked.
+        let picked = request.versions.iter().filter(|version| version.is_picked());
+        let unused = picked.filter(|version| request.picked.as_ref() != Some(&version.uri));
+        state.released.extend(unused.map(|version| version.uri.clone()));
         if decision == "accepted" {
             self.accepted(&mut state, request);
         } else if !request.resuming {
@@ -360,6 +395,8 @@ impl Inner {
             self.archive(&mut state, transfer);
         }
         self.touch(&mut state);
+        drop(state);
+        self.release_unused();
     }
 
     fn accepted(&self, state: &mut State, request: Request) {
@@ -573,6 +610,8 @@ impl Inner {
             if let Some(folder) = &mut transfer.files[index].folder {
                 folder.unchanged = summary.based.then_some(summary.identical_files);
                 folder.reused_bytes = summary.based.then_some(summary.identical_bytes);
+                folder.new_files = summary.new_files.filter(|_| summary.based);
+                folder.changed_files = summary.changed_files.filter(|_| summary.based);
             }
         });
     }
@@ -703,7 +742,10 @@ impl Inner {
                 }
                 entry.status = FileStatus::Done;
                 entry.uri = Some(saved.uri);
-                entry.name = saved.name;
+                let offered = std::mem::replace(&mut entry.name, saved.name);
+                if let Some(folder) = &mut entry.folder {
+                    folder.offered = Some(offered);
+                }
                 entry.directory = None;
                 let shared = transfer
                     .files
@@ -913,6 +955,17 @@ impl Request {
         Ok(Some(files))
     }
 
+    /// Whether this is a newer version of a folder and nothing of it has arrived yet.
+    pub(super) fn is_new_update(&self) -> bool {
+        !self.resuming && self.folder.as_ref().is_some_and(|folder| folder.update)
+    }
+
+    /// The folder that the user wants to compare with. Only those that were offered count.
+    fn version(&self, index: usize) -> Result<&Version, &'static str> {
+        let version = self.versions.get(index).filter(|_| self.is_new_update());
+        version.ok_or("The earlier version is not available any more.")
+    }
+
     fn wanted(&self, chosen: Option<&[u32]>) -> impl Iterator<Item = &OfferedFile> {
         self.files.iter().zip(0_u32..).filter_map(move |(file, number)| {
             chosen.is_none_or(|chosen| chosen.contains(&number)).then_some(file)
@@ -930,6 +983,7 @@ impl Request {
             folder: self.folder.as_ref().map(|folder| Folder {
                 files: folder.files,
                 update: folder.update,
+                base: self.picked.clone(),
                 ..Folder::default()
             }),
             ..TransferFile::new(&file.name, file.bytes)

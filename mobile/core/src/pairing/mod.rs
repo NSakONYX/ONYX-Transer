@@ -30,6 +30,8 @@ use channel::{
 
 const SESSION_TIME: Duration = Duration::from_secs(120);
 const HANDSHAKE_TIME: Duration = Duration::from_secs(5);
+/// How long an address is tried if there are others.
+const ADDRESS_TIME: Duration = Duration::from_secs(2);
 const MAX_ATTEMPTS: u8 = 3;
 const MAX_INCOMING: usize = 4;
 const REQUESTS_PER_SOURCE: usize = 3;
@@ -80,6 +82,8 @@ enum Decision {
 
 struct State {
     view: SessionView,
+    /// Where the other device is.
+    address: IpAddr,
     /// Requests stay hidden until the other device has proven its identity.
     visible: bool,
     committed: bool,
@@ -92,7 +96,6 @@ struct State {
 struct Session {
     role: Role,
     id: String,
-    address: IpAddr,
     deadline: Instant,
     cancelled: AtomicBool,
     state: Mutex<State>,
@@ -104,7 +107,6 @@ impl Session {
         Ok(Arc::new(Self {
             role,
             id: id.clone(),
-            address,
             deadline: Instant::now() + SESSION_TIME,
             cancelled: AtomicBool::new(false),
             state: Mutex::new(State {
@@ -118,6 +120,7 @@ impl Session {
                     remaining: MAX_ATTEMPTS,
                     incorrect: false,
                 },
+                address,
                 visible: false,
                 committed: false,
                 code: None,
@@ -129,6 +132,10 @@ impl Session {
 
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn address(&self) -> IpAddr {
+        self.state().address
     }
 
     fn check(&self) -> Result<(), Failure> {
@@ -251,17 +258,26 @@ impl Pairing {
         }
     }
 
-    /// Ask a device to pair with this one. Its fingerprint comes from an announcement or a
-    /// connection by address, and only a device that proves it can be paired.
+    /// Ask a device to pair with this one. Its fingerprint comes from an announcement, a
+    /// connection by address or a QR code, and only a device that proves it can be paired.
+    ///
+    /// The device can have several addresses. They are tried in this order, and only the
+    /// device with this fingerprint is accepted.
     pub fn start(
         self: &Arc<Self>,
         name: &str,
         fingerprint: &str,
-        address: Ipv4Addr,
+        addresses: Vec<Ipv4Addr>,
     ) -> Result<(), String> {
-        if !is_fingerprint(fingerprint) || !is_lan(address.into()) {
-            return Err("This device cannot be paired.".to_owned());
-        }
+        let first = match addresses.first() {
+            Some(first)
+                if is_fingerprint(fingerprint)
+                    && addresses.iter().all(|address| is_lan((*address).into())) =>
+            {
+                *first
+            }
+            _ => return Err("This device cannot be paired.".to_owned()),
+        };
         if self.shared().sessions.iter().any(|other| other.role == Role::Initiator) {
             return Err("Another pairing request is still in progress.".to_owned());
         }
@@ -273,7 +289,7 @@ impl Pairing {
             }
             .to_owned()
         })?;
-        let session = Session::new(Role::Initiator, address.into()).map_err(|error| error.to_string())?;
+        let session = Session::new(Role::Initiator, first.into()).map_err(|error| error.to_string())?;
         {
             let mut state = session.state();
             state.view.name = name.to_owned();
@@ -283,7 +299,7 @@ impl Pairing {
         let this = Arc::clone(self);
         self.launch(session, move |session| {
             let mut channel = None;
-            let result = this.initiate(session, address, &mut channel);
+            let result = this.initiate(session, &addresses, &mut channel);
             (result, channel)
         });
         Ok(())
@@ -460,22 +476,49 @@ impl Pairing {
         }
     }
 
-    fn initiate(
+    /// Connect to the first address where the expected device proves its identity.
+    fn reach(
+        &self,
+        session: &Session,
+        addresses: &[Ipv4Addr],
+        connection: &mut Option<Channel>,
+    ) -> Result<(PublicIdentity, [u8; 32]), Failure> {
+        let mut failure = Failure::new("connection_failed");
+        for (index, address) in addresses.iter().enumerate() {
+            session.check()?;
+            let last = index + 1 == addresses.len();
+            let time = if last { HANDSHAKE_TIME } else { ADDRESS_TIME };
+            match self.greet(session, *address, time, connection) {
+                Ok(greeted) => {
+                    session.state().address = (*address).into();
+                    return Ok(greeted);
+                }
+                // An address that does not answer says less than any other failure.
+                Err(other) if failure.status == "connection_failed" => failure = other,
+                Err(_) => {}
+            }
+        }
+        Err(failure)
+    }
+
+    fn greet(
         &self,
         session: &Session,
         address: Ipv4Addr,
+        time: Duration,
         connection: &mut Option<Channel>,
-    ) -> Result<(), Failure> {
+    ) -> Result<(PublicIdentity, [u8; 32]), Failure> {
         let deadline = Instant::now() + HANDSHAKE_TIME;
         let handshake = until(deadline, "connection_failed");
         let check = || session.check().and_then(|()| handshake());
         let stream = TcpStream::connect_timeout(
             &SocketAddr::from((address, self.remote_port)),
-            HANDSHAKE_TIME,
+            time,
         )?;
         let channel = connection.insert(Channel::new(stream, Role::Initiator)?);
         let expected = session.state().view.fingerprint.clone();
-        let offer = hello(&self.public_identity(), &session.id, &expected);
+        let nonce = hex(&random_bytes::<16>()?);
+        let offer = hello(&self.public_identity(), &nonce, &expected);
         channel.send("hello", offer.clone())?;
         let frame = channel.receive(&["hello"], &check)?;
         let (peer, reply) = read_hello(&frame, &self.identity, Some(&expected))?;
@@ -484,6 +527,17 @@ impl Pairing {
         channel.send("proof", json!({"signature": proof}))?;
         let frame = channel.receive(&["proof"], &check)?;
         check_proof(&frame, &peer.certificate_pem, Role::Receiver.name(), &binding)?;
+        Ok((peer, binding))
+    }
+
+    fn initiate(
+        &self,
+        session: &Session,
+        addresses: &[Ipv4Addr],
+        connection: &mut Option<Channel>,
+    ) -> Result<(), Failure> {
+        let (peer, binding) = self.reach(session, addresses, connection)?;
+        let channel = connection.as_mut().ok_or_else(|| Failure::new("connection_failed"))?;
         session.state().view.name.clone_from(&peer.name);
         self.set_phase(session, "waiting");
 
@@ -625,14 +679,14 @@ impl Pairing {
             state.committed = true;
             state.view.fingerprint.clone()
         };
-        self.context.trust_changed(&fingerprint, session.address);
+        self.context.trust_changed(&fingerprint, session.address());
         Ok(())
     }
 
     fn confirm(&self, session: &Session) -> Result<(), Failure> {
         let fingerprint = session.state().view.fingerprint.clone();
         self.trust.confirm(&fingerprint).map_err(storage_failure)?;
-        self.context.trust_changed(&fingerprint, session.address);
+        self.context.trust_changed(&fingerprint, session.address());
         Ok(())
     }
 
@@ -643,7 +697,7 @@ impl Pairing {
             state.view.fingerprint.clone()
         };
         self.trust.remove(&fingerprint).map_err(storage_failure)?;
-        self.context.trust_changed(&fingerprint, session.address);
+        self.context.trust_changed(&fingerprint, session.address());
         Ok(())
     }
 }
@@ -794,6 +848,10 @@ mod tests {
 
     impl Device {
         fn new(name: &'static str, remote_port: u16) -> Self {
+            Self::at(name, remote_port, SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        }
+
+        fn at(name: &'static str, remote_port: u16, address: SocketAddr) -> Self {
             let directory = tempfile::tempdir().unwrap();
             let identity = Arc::new(identity());
             let trust = Arc::new(TrustStore::open(directory.path()).unwrap());
@@ -803,7 +861,7 @@ mod tests {
                 Arc::new(Named(name)),
                 remote_port,
             );
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let listener = TcpListener::bind(address).unwrap();
             let port = listener.local_addr().unwrap().port();
             let running = Arc::new(AtomicBool::new(true));
             thread::spawn({
@@ -858,7 +916,7 @@ mod tests {
     fn start(initiator: &Device, receiver: &Device) -> String {
         initiator
             .pairing
-            .start("claimed name", &receiver.fingerprint, Ipv4Addr::LOCALHOST)
+            .start("claimed name", &receiver.fingerprint, vec![Ipv4Addr::LOCALHOST])
             .unwrap();
         receiver.act("request", "accept", None);
         let session = receiver.wait_for("code");
@@ -889,8 +947,31 @@ mod tests {
 
         let again = initiator
             .pairing
-            .start("Desktop", &receiver.fingerprint, Ipv4Addr::LOCALHOST);
+            .start("Desktop", &receiver.fingerprint, vec![Ipv4Addr::LOCALHOST]);
         assert!(again.unwrap_err().contains("already paired"));
+    }
+
+    #[test]
+    fn only_the_expected_device_is_paired_at_several_addresses() {
+        let (initiator, receiver) = devices();
+        // Another device answers at the first address of the code.
+        let other = Ipv4Addr::new(127, 0, 0, 2);
+        let stranger = Device::at("Stranger", 0, SocketAddr::from((other, receiver.port)));
+        let both = vec![other, Ipv4Addr::LOCALHOST];
+        initiator.pairing.start("Desktop", &receiver.fingerprint, both).unwrap();
+        receiver.act("request", "accept", None);
+        let session = initiator.wait_for("code");
+        assert_eq!(session.fingerprint, receiver.fingerprint);
+        assert!(stranger.pairing.snapshot().sessions.is_empty());
+        initiator.act("code", "cancel", None);
+        receiver.wait_for("cancelled");
+        initiator.wait_for("cancelled");
+
+        // The expected device is at none of them.
+        initiator.pairing.start("Desktop", &receiver.fingerprint, vec![other]).unwrap();
+        initiator.wait_for("verification_failed");
+        assert!(!initiator.trust.contains(&receiver.fingerprint));
+        assert!(!initiator.trust.contains(&stranger.fingerprint));
     }
 
     #[test]
@@ -925,7 +1006,7 @@ mod tests {
         let (initiator, receiver) = devices();
         initiator
             .pairing
-            .start("Desktop", &"a".repeat(64), Ipv4Addr::LOCALHOST)
+            .start("Desktop", &"a".repeat(64), vec![Ipv4Addr::LOCALHOST])
             .unwrap();
         initiator.wait_for("verification_failed");
         assert!(receiver.pairing.snapshot().sessions.is_empty());

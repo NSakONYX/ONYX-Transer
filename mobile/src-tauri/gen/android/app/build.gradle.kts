@@ -15,10 +15,13 @@ val tauriProperties = Properties().apply {
 }
 
 // Without this file, the release build is not signed. It must never be part of the repository.
+// ONYX_ANDROID_SIGNING names the file that mobile/scripts/create-release-key.sh has written.
+val signingFile = System.getenv("ONYX_ANDROID_SIGNING")?.let { File(it) } ?: rootProject.file("keystore.properties")
 val signingProperties = Properties().apply {
-    val propFile = rootProject.file("keystore.properties")
-    if (propFile.exists()) {
-        propFile.inputStream().use { load(it) }
+    if (signingFile.exists()) {
+        signingFile.inputStream().use { load(it) }
+    } else if (System.getenv("ONYX_ANDROID_SIGNING") != null) {
+        throw GradleException("ONYX_ANDROID_SIGNING does not name a file")
     }
 }
 
@@ -37,7 +40,7 @@ android {
     signingConfigs {
         if (signingProperties.containsKey("storeFile")) {
             create("release") {
-                storeFile = file(signingProperties.getProperty("storeFile"))
+                storeFile = signingFile.absoluteFile.parentFile.resolve(signingProperties.getProperty("storeFile"))
                 storePassword = signingProperties.getProperty("storePassword")
                 keyAlias = signingProperties.getProperty("keyAlias")
                 keyPassword = signingProperties.getProperty("keyPassword")

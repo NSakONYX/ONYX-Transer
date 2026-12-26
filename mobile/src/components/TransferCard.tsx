@@ -1,11 +1,11 @@
 import { useState } from "react";
 import { ArrowDownLeft, ArrowUpRight, ChevronDown, FilterX, ListChecks, Pause, Play, RotateCw, Save, X } from "lucide-react";
-import { formatBytes, formatDuration, formatProgress, formatSpeed } from "../../../frontend/src/services/format.ts";
+import { formatBytes, formatDuration, formatFiles, formatProgress, formatSpeed } from "../../../frontend/src/services/format.ts";
 import { ruleSummary } from "../../../frontend/src/services/exclusions.ts";
 import { selectionNote } from "../../../frontend/src/services/requests.ts";
 import { useCore } from "../hooks/useCore.tsx";
 import { core, type Transfer } from "../services/core.ts";
-import { currentFile, describeFiles, describeTransferred, progressOf, speedNote, statusOf, timeLeft, toneOf, wantedFiles } from "../services/transfers.ts";
+import { currentFile, describeFiles, describeTransferred, progressOf, savingsOf, speedNote, statusOf, timeLeft, toneOf, wantedFiles } from "../services/transfers.ts";
 import { FileList } from "./FileList.tsx";
 import { Sheet } from "./Sheet.tsx";
 import { SpeedChart } from "./SpeedChart.tsx";
@@ -27,11 +27,10 @@ export function peerNote({ direction, peer_name }: Transfer) {
 
 /** The numbers of a transfer, also of a finished one. */
 export function Measurements({ transfer }: { transfer: Transfer }) {
-  const { status, speed, measured, files, resumes } = transfer;
+  const { status, speed, measured, resumes } = transfer;
   const { done } = progressOf(transfer);
   const average = measured && measured.seconds > 0 ? measured.bytes / measured.seconds : null;
   const running = status === "active";
-  const folder = files.length === 1 ? files[0]?.folder : undefined;
   return (
     <dl className="numbers">
       {running && <div><dt>Current speed</dt><dd>{formatSpeed(speed)}</dd></div>}
@@ -42,9 +41,33 @@ export function Measurements({ transfer }: { transfer: Transfer }) {
       {running && <div><dt>Complete</dt><dd>{formatBytes(done)}</dd></div>}
       {measured && <div><dt>Network data</dt><dd>{formatBytes(measured.bytes)}</dd></div>}
       {resumes > 0 && <div><dt>Resumed</dt><dd>{resumes === 1 ? "Once" : `${resumes} times`}</dd></div>}
-      {folder?.unchanged !== undefined && <div><dt>Already there</dt><dd>{folder.unchanged} of {folder.files} files</dd></div>}
-      {folder?.reused_bytes !== undefined && <div><dt>Saved by the update</dt><dd>{formatBytes(folder.reused_bytes)}</dd></div>}
     </dl>
+  );
+}
+
+/** How a Smart Folder Update compared with the earlier version. */
+export function UpdateNumbers({ transfer }: { transfer: Transfer }) {
+  const file = transfer.files.length === 1 ? transfer.files[0] : undefined;
+  if (!file?.folder?.update) return null;
+  const savings = savingsOf(transfer);
+  if (!savings) {
+    return file.transferred > 0 ? <p className="note">No earlier version was chosen, so the whole folder is transferred.</p> : null;
+  }
+  const { unchanged, changed, added, needed, total, transfer: bytes, saved, percentage } = savings;
+  return (
+    <section aria-label="Smart Folder Update">
+      <h3>Smart Folder Update</h3>
+      <dl className="numbers">
+        <div><dt>Whole folder</dt><dd>{formatBytes(total)}</dd></div>
+        <div><dt>To transfer</dt><dd>{formatBytes(bytes)}</dd></div>
+        <div><dt>Unchanged</dt><dd>{formatFiles(unchanged)}</dd></div>
+        {changed === undefined || added === undefined
+          ? <div><dt>New or changed</dt><dd>{formatFiles(needed)}</dd></div>
+          : <><div><dt>Changed</dt><dd>{formatFiles(changed)}</dd></div><div><dt>New</dt><dd>{formatFiles(added)}</dd></div></>}
+        <div><dt>Not sent again</dt><dd>{formatBytes(saved)} ({formatProgress(Math.floor(percentage))})</dd></div>
+        {file.status === "done" && <div><dt>Final check</dt><dd>All files match SHA-256</dd></div>}
+      </dl>
+    </section>
   );
 }
 
@@ -74,6 +97,7 @@ export function TransferCard({ transfer }: { transfer: Transfer }) {
   const resumable = status === "paused" || status === "interrupted" || status === "failed";
   const ending = ["pausing", "cancelling", "saving", "completed", "cancelled", "declined"].includes(status);
   const update = files.some((file) => file.folder?.update);
+  const savings = savingsOf(transfer);
   const cancel = () => {
     setConfirming(false);
     void act(core.cancel(id));
@@ -101,6 +125,7 @@ export function TransferCard({ transfer }: { transfer: Transfer }) {
         {speedNote(transfer) && <span>{speedNote(transfer)}</span>}
       </p>
       {status === "active" && currentFile(transfer) && <p className="note one-line">{currentFile(transfer)}</p>}
+      {!expanded && savings && <p className="note">{savings.unchanged} of {formatFiles(savings.files)} unchanged · {formatBytes(savings.saved)} not sent again</p>}
       {message && <p className="note">{message}</p>}
       {!sending && resumable && <p className="note">Continue this transfer on {transfer.peer_name}.</p>}
       {!expanded && transfer.selected && sending && <p className="note">{selectionNote(transfer.selected, "send")}</p>}
@@ -108,6 +133,7 @@ export function TransferCard({ transfer }: { transfer: Transfer }) {
         <div className="transfer-details">
           {running && <LiveStages transfer={transfer} />}
           {transfer.measured && <Measurements transfer={transfer} />}
+          <UpdateNumbers transfer={transfer} />
           {status === "active" && <SpeedChart id={id} />}
           <ChoiceNotes transfer={transfer} />
           <FileList files={transfer.files} note={describeTransferred} />

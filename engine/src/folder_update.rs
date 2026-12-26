@@ -13,6 +13,9 @@
 //! The base is only read. The receiver never tells the sender what else it contains,
 //! and nothing depends on it once the copies exist. A resumed transfer checks the copies
 //! against the digests again, which the sender computes anew for every session.
+//!
+//! On a phone the base can be a folder of another application, which has no path. The
+//! program that contains the engine then opens its files.
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
@@ -25,6 +28,7 @@ use crate::events::{Event, FolderComparison, TransferInfo, emit};
 use crate::folder::{self, Manifest};
 use crate::folder_staging::native;
 use crate::folder_transfer::{HEARTBEAT, Watched, changed, open_source};
+use crate::host::{self, Earlier, OpenEarlier};
 use crate::progress::PhaseProgress;
 use crate::resume_store::UpdateState;
 use crate::resume_transfer::{digest, open_incoming_file};
@@ -168,13 +172,30 @@ pub enum Found {
 }
 
 /// An existing local folder. It is only read, and links in it are not followed.
-pub struct Base<'a> {
-    root: PathBuf,
-    directories: HashSet<&'a str>,
+pub enum Base<'a> {
+    Directory {
+        root: PathBuf,
+        directories: HashSet<&'a str>,
+    },
+    /// A folder without a path.
+    Files(OpenEarlier),
 }
 
 impl<'a> Base<'a> {
-    pub fn new(root: &Path, manifest: &'a Manifest) -> io::Result<Self> {
+    /// The check runs often while a folder without a path is listed, and its error ends that.
+    pub fn new(
+        location: &Path,
+        manifest: &'a Manifest,
+        check: &mut dyn FnMut() -> io::Result<()>,
+    ) -> io::Result<Self> {
+        match host::open_base(location, manifest, check).transpose()? {
+            Some(Earlier::Files(open)) => Ok(Self::Files(open)),
+            Some(Earlier::Directory(path)) => Self::directory(&path, manifest),
+            None => Self::directory(location, manifest),
+        }
+    }
+
+    fn directory(root: &Path, manifest: &'a Manifest) -> io::Result<Self> {
         let root = root.canonicalize()?;
         if !root.is_dir() {
             return Err(io::ErrorKind::NotADirectory.into());
@@ -189,15 +210,19 @@ impl<'a> Base<'a> {
                 directories.insert(path);
             }
         }
-        Ok(Self { root, directories })
+        Ok(Self::Directory { root, directories })
     }
 
     /// Open the file that an offered one may be identical to.
     pub fn open(&self, file: &folder::File<'_>) -> Result<File, Found> {
-        if !self.directories.contains(parent(file.path)) {
+        let (root, directories) = match self {
+            Self::Directory { root, directories } => (root, directories),
+            Self::Files(open) => return open(file),
+        };
+        if !directories.contains(parent(file.path)) {
             return Err(Found::New);
         }
-        let path = native(&self.root, file.path);
+        let path = native(root, file.path);
         match path.symlink_metadata() {
             Ok(metadata) if metadata.is_file() && metadata.len() == file.size => {
                 // Its contents are then simply transferred.
@@ -282,12 +307,12 @@ mod tests {
             ],
         )
         .unwrap();
-        let base = Base::new(&root, &manifest).unwrap();
+        let base = Base::new(&root, &manifest, &mut || Ok(())).unwrap();
         let found: Vec<_> = manifest
             .files()
             .map(|file| base.open(&file).map_or_else(|found| found, |_| Found::Identical))
             .collect();
         assert_eq!(found, [Found::New, Found::Identical, Found::Changed, Found::New]);
-        assert!(Base::new(&root.join("a/same.txt"), &manifest).is_err());
+        assert!(Base::new(&root.join("a/same.txt"), &manifest, &mut || Ok(())).is_err());
     }
 }

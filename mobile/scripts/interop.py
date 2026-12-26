@@ -141,11 +141,11 @@ class Desktop:
         self.call("POST", f"requests/{request['id']}/decision", decision)
         return request
 
-    def send(self, peer, *files, folders=()):
+    def send(self, peer, *files, folders=(), update=False):
         return self.call("POST", "transfers/send", {
             "recipients": [peer], "files": [str(file) for file in files],
             "folders": [str(folder) for folder in folders],
-        })
+        } | ({"update": True} if update else {}))
 
     def finished(self, status, *names):
         def find():
@@ -209,9 +209,9 @@ class Phone:
         return wait("request on the phone", lambda: next(
             (r for r in self.state()["requests"] if not r["answered"]), None))
 
-    def answer(self, accept, files=None):
+    def answer(self, accept, files=None, base=None):
         request = self.request()
-        self.call("answer", id=request["id"], accept=accept, files=files)
+        self.call("answer", id=request["id"], accept=accept, files=files, base=base)
         return request
 
     def checked(self, fingerprint, test):
@@ -245,8 +245,12 @@ def moved(transfer):
     return sum(file["transferred"] for file in transfer["files"])
 
 
-def pair_from_phone(desktop, phone):
-    phone.call("pair", fingerprint=desktop.id)
+def pair_from_phone(desktop, phone, invitation=None):
+    """Pair with the announced desktop, or with the one whose QR code contains this text."""
+    if invitation:
+        phone.call("pair_with_invitation", text=invitation)
+    else:
+        phone.call("pair", fingerprint=desktop.id)
     desktop.act("request", "accept")
     code = desktop.call("GET", f"pairing/{desktop.pairing('code')['id']}/code")["code"]
     phone.act("code", "submit", "00000000" if code != "00000000" else "11111111")
@@ -460,7 +464,17 @@ def main():
         phone = Phone(console, root)
         step("discovery and pairing, started by the phone")
         phone.device(desktop.id, lambda d: d["pairing_available"] and not d["paired"])
-        pair_from_phone(desktop, phone)
+        invitation = None
+        if "link" in desktop.state():
+            step("pairing with the QR code of the desktop, which names no other device")
+            shown = desktop.call("GET", "pairing/invitation")
+            assert shown["addresses"] == [PC_IP], shown
+            assert PHONE_IP in phone.state()["device"]["invitation"]
+            invitation = shown["code"]
+            phone.call("pair_with_invitation", text=invitation.replace(desktop.id, "ab" * 32))
+            phone.pairing("verification_failed")
+            assert not desktop.state()["pairing"]["sessions"]
+        pair_from_phone(desktop, phone, invitation)
         phone.device(desktop.id, lambda d: d["paired"] and d["receiver_available"])
 
         offered = []
@@ -577,6 +591,44 @@ def main():
         versions = [path for path in desktop.received.iterdir() if path.is_dir() and path != base]
         assert [tree(path) for path in versions] == [tree(folder)], versions
         shutil.rmtree(desktop.received)
+
+        step("desktop sends only the changes of a folder")
+        base = phone.downloads / (folder.name + " (1)")
+        old = tree(base)
+        desktop.send(phone.id, folders=[folder], update=True)
+        request = phone.answer(True, base=0)
+        assert request["folder"]["update"], request
+        assert [version["name"] for version in request["versions"]] == [base.name], request
+        received = phone.finished("completed")["files"][0]
+        found = {name: received["folder"][name] for name in ("unchanged", "new_files", "changed_files")}
+        assert found == {"unchanged": 301, "new_files": 1, "changed_files": 1}, received
+        assert received["name"] == folder.name + " (2)"
+        assert tree(phone.downloads / received["name"]) == tree(folder) and tree(base) == old
+        summary = next(t["update_summary"] for t in desktop.state()["transfers"]
+            if t["direction"] == "send" and t["update_summary"])
+        assert (summary["identical_files"], summary["needed_files"]) == (301, 2), summary
+
+        step("the phone app dies while it receives changes, then the desktop continues")
+        (folder / "more.bin").write_bytes(os.urandom(64 * MIB))
+        phone.call("settings", settings=settings | {"receive_limit": 40 * MIB})
+        desktop.send(phone.id, folders=[folder], update=True)
+        assert len(phone.answer(True, base=0)["versions"]) == 2
+        phone.transfer(lambda t: t["files"][0]["folder"].get("unchanged") == 303
+            and moved(t) - t["files"][0]["folder"]["reused_bytes"] > 16 * MIB)
+        phone.kill()
+        phone.start()
+        phone.call("settings", settings=settings)
+        # The earlier version is not needed any more.
+        shutil.rmtree(phone.downloads / received["name"])
+        entry = wait("partial on the desktop", lambda: next(
+            (e for e in desktop.state()["resume_entries"] if e["direction"] == "send" and not e["busy"]), None))
+        desktop.call("POST", f"partials/{entry['id']}/resume")
+        request = phone.answer(True)
+        assert request["resuming"] and not request["versions"], request
+        received = phone.finished("completed")["files"][0]
+        assert received["folder"]["unchanged"] == 303, received
+        assert tree(phone.downloads / received["name"]) == tree(folder)
+        (folder / "more.bin").unlink()
 
         step("phone accepts files of the desktop without asking")
         profile = phone.device(desktop.id)["profile"]

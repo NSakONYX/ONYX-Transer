@@ -54,6 +54,13 @@ export interface Device {
   profile?: Profile;
 }
 
+/** Paired devices that are chosen together. */
+export interface Group {
+  id: string;
+  name: string;
+  members: string[];
+}
+
 export interface Connection {
   address: string;
   status: "connecting" | "paired" | "unknown" | "pairing_unavailable" | "own" | "busy" | "unavailable";
@@ -111,6 +118,17 @@ export interface OfferedFile {
   subfolder: string;
 }
 
+/** A folder on this phone that a Smart Folder Update can be compared with. */
+export interface FolderVersion {
+  name: string;
+  /** Missing for a folder that the user has just picked. */
+  target?: SaveTarget;
+  subfolder: string;
+  received_at?: string;
+  files?: number;
+  bytes?: number;
+}
+
 export interface IncomingRequest {
   id: number;
   peer_id: string;
@@ -118,6 +136,8 @@ export interface IncomingRequest {
   /** Only the folder itself if it is one. */
   files: OfferedFile[];
   folder?: { files: number; update: boolean };
+  /** Only for an update that starts now. The newest version comes first. */
+  versions: FolderVersion[];
   total_bytes: number;
   /** The user can accept some of the files. */
   selectable: boolean;
@@ -151,6 +171,9 @@ export interface TransferFile {
     unchanged?: number;
     /** What the earlier copy already had. */
     reused_bytes?: number;
+    /** Only the receiver knows these. */
+    new_files?: number;
+    changed_files?: number;
     rules?: Rules;
     excluded_files?: number;
     excluded_bytes?: number;
@@ -201,6 +224,15 @@ export interface Transfer {
   selected?: Selected;
   /** The last comparison with the digests of the transfer. */
   integrity?: { checked_at: string; report: IntegrityReport };
+}
+
+/** One selection for several devices. */
+export interface Operation {
+  id: string;
+  created_at: string;
+  recipients: string[];
+  /** Every device has transfers of its own. */
+  transfers: string[];
 }
 
 export interface PresetSource {
@@ -264,10 +296,12 @@ export interface Statistics {
 
 export interface State {
   history_revision: number;
-  device: { name: string; fingerprint: string; addresses: string[] };
+  /** The invitation is what the QR code of this phone contains. It is missing while nobody could use it. */
+  device: { name: string; fingerprint: string; addresses: string[]; invitation?: string };
   settings: Settings;
   receiver: { running: boolean; error?: string };
   devices: Device[];
+  groups: Group[];
   connection?: Connection;
   pairing: { sessions: PairingSession[]; results: PairingResult[] };
   selection: SelectedFile[];
@@ -283,6 +317,7 @@ export interface State {
   /** Only while a comparison is running. */
   integrity?: { transfer_id: string; done_bytes: number; total_bytes: number };
   transfers: Transfer[];
+  operations: Operation[];
 }
 
 export type Update =
@@ -329,9 +364,18 @@ export const core = {
   pause: (id: string) => invoke<void>("pause", { id }),
   resume: (id: string) => invoke<void>("resume", { id }),
   cancel: (id: string) => invoke<void>("cancel", { id }),
+  /** Send again what one of the devices, or all of them, did not get. */
+  retryOperation: (id: string, recipient?: string) => invoke<void>("retry_operation", { id, recipient }),
+  cancelOperation: (id: string) => invoke<void>("cancel_operation", { id }),
+  dismissOperation: (id: string) => invoke<void>("dismiss_operation", { id }),
+  /** Without an identifier, this creates a group. */
+  saveGroup: (id: string | undefined, name: string, members: string[]) => invoke<void>("save_group", { id, name, members }),
+  deleteGroup: (id: string) => invoke<void>("delete_group", { id }),
   saveAgain: (id: string) => invoke<void>("save_again", { id }),
-  /** Accept everything, or only the files with these positions. */
-  answer: (id: number, accept: boolean, files?: number[]) => invoke<void>("answer", { id, accept, files }),
+  /** Accept everything, or only the files with these positions. An update can have a version as its base. */
+  answer: (id: number, accept: boolean, files?: number[], base?: number) => invoke<void>("answer", { id, accept, files, base }),
+  /** Returns the position of the picked folder among the versions, or null. */
+  pickVersion: (id: number) => invoke<number | null>("pick_version", { id }),
   saveExclusions: (name: string, rules: Rules) => invoke<void>("save_exclusions", { name, rules }),
   saveTransfer: (name: string, recipients: string[], update: boolean) => invoke<void>("save_transfer", { name, recipients, update }),
   renamePreset: (id: string, name: string) => invoke<void>("rename_preset", { id, name }),
@@ -354,6 +398,8 @@ export const core = {
   cancelVerify: () => invoke<void>("cancel_verify"),
   network: () => invoke<NetworkInfo>("get_network"),
   pair: (fingerprint: string) => invoke<void>("pair", { fingerprint }),
+  /** The text comes from the QR code of the other device. */
+  pairWithInvitation: (text: string) => invoke<void>("pair_with_invitation", { text }),
   answerPairing: (id: string, action: PairingAction, code?: string) =>
     invoke<void>("answer_pairing", { id, action, code }),
   pairingCode: (id: string) => invoke<string>("get_pairing_code", { id }),
@@ -373,6 +419,6 @@ export const core = {
   showSaved: () => invoke<void>("show_saved"),
   requestNotifications: () => invoke<boolean>("request_notifications"),
   background: () => invoke<{ notifications: boolean; unrestricted: boolean }>("get_background"),
-  openSystemSettings: (page: "battery" | "notifications") => invoke<void>("open_system_settings", { page }),
+  openSystemSettings: (page: "battery" | "notifications" | "app") => invoke<void>("open_system_settings", { page }),
   haptic: (kind: "confirm" | "reject") => void invoke<void>("haptic", { kind }).catch(() => undefined),
 };

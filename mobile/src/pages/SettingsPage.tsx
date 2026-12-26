@@ -3,10 +3,10 @@ import { BatteryWarning, BellOff, FolderDown } from "lucide-react";
 import { organizeChoices } from "../../../frontend/src/services/organize.ts";
 import { BrandMark, PageHeader } from "../components/Brand.tsx";
 import { LimitRow, SelectRow, Switch } from "../components/Controls.tsx";
-import { saveTargetName } from "../components/RequestSheet.tsx";
 import { Sheet } from "../components/Sheet.tsx";
 import { useCore } from "../hooks/useCore.tsx";
 import { core, type Settings, type Theme } from "../services/core.ts";
+import { saveTargetName } from "../services/transfers.ts";
 import { version } from "../../package.json";
 
 const themes: { id: Theme; label: string }[] = [

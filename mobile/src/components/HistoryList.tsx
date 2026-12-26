@@ -9,7 +9,7 @@ import { FileList } from "./FileList.tsx";
 import { IntegrityPanel } from "./Integrity.tsx";
 import { Sheet } from "./Sheet.tsx";
 import { StageBar } from "./Stages.tsx";
-import { ChoiceNotes, Direction, Measurements, peerNote } from "./TransferCard.tsx";
+import { ChoiceNotes, Direction, Measurements, peerNote, UpdateNumbers } from "./TransferCard.tsx";
 
 interface DetailsProps {
   transfer: Transfer;
@@ -47,6 +47,7 @@ function DetailsSheet({ transfer, onClose, onResend }: DetailsProps) {
       {notice && <p className="note">{notice}</p>}
       <ChoiceNotes transfer={transfer} />
       {measured && <Measurements transfer={transfer} />}
+      <UpdateNumbers transfer={transfer} />
       <StageBar transfer={transfer} />
       {received && <IntegrityPanel transfer={transfer} />}
       <FileList files={files}

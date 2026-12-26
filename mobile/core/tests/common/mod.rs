@@ -29,10 +29,16 @@ pub struct Phone {
     pub documents: PathBuf,
     pub downloads: PathBuf,
     pub platform: Arc<TestPlatform>,
+    pub ports: Ports,
 }
 
 impl Phone {
     pub fn open(root: &Path) -> Self {
+        Self::open_with(root, &[])
+    }
+
+    /// The others are paired as well.
+    pub fn open_with(root: &Path, others: &[&Identity]) -> Self {
         let [data, documents, downloads] = ["data", "documents", "downloads"].map(|name| {
             let path = root.join(name);
             fs::create_dir(&path).unwrap();
@@ -52,6 +58,10 @@ impl Phone {
             serde_json::to_vec(&identity.public("Itself")).unwrap(),
         )
         .unwrap();
+        for other in others {
+            let record = serde_json::to_vec(&other.public("Other")).unwrap();
+            fs::write(data.join("peers").join(format!("{}.json", other.fingerprint)), record).unwrap();
+        }
         let address = format!("127.0.0.1:{}", ports.transfer);
         let addresses = json!({ &id: address }).to_string();
         fs::write(data.join("addresses.json"), addresses).unwrap();
@@ -73,6 +83,7 @@ impl Phone {
             documents,
             downloads,
             platform,
+            ports,
         }
     }
 
@@ -115,7 +126,7 @@ impl Phone {
             snapshot.requests.iter().any(|request| !request.answered)
         });
         let waiting = snapshot.requests.iter().find(|request| !request.answered).unwrap();
-        self.core.answer(waiting.id, accept, None).unwrap();
+        self.core.answer(waiting.id, accept, None, None).unwrap();
     }
 
     /// The finished transfers, the sent one first.

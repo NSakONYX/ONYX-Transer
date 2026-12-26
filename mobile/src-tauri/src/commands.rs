@@ -150,8 +150,68 @@ pub async fn answer(
     id: u64,
     accept: bool,
     files: Option<Vec<u32>>,
+    base: Option<usize>,
 ) -> Result<()> {
-    with_core(app, move |core| core.answer(id, accept, files)).await
+    with_core(app, move |core| core.answer(id, accept, files, base)).await
+}
+
+/// Let the user pick an earlier version of an offered folder. Returns its position among the
+/// versions of the request, or nothing if the user has changed their mind.
+#[tauri::command]
+pub async fn pick_version(
+    app: State<'_, App>,
+    system: State<'_, System>,
+    id: u64,
+) -> Result<Option<usize>> {
+    let Some((uri, name)) = system.pick_source_folder().await? else {
+        return Ok(None);
+    };
+    with_core(app, move |core| core.add_version(id, &uri, &name).map(Some)).await
+}
+
+// Several devices
+
+#[tauri::command]
+pub async fn retry_operation(app: State<'_, App>, id: String, recipient: Option<String>) -> Result<()> {
+    with_core(app, move |core| core.retry_operation(&id, recipient.as_deref())).await
+}
+
+#[tauri::command]
+pub async fn cancel_operation(app: State<'_, App>, id: String) -> Result<()> {
+    with_core(app, move |core| {
+        core.cancel_operation(&id);
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn dismiss_operation(app: State<'_, App>, id: String) -> Result<()> {
+    with_core(app, move |core| {
+        core.dismiss_operation(&id);
+        Ok(())
+    })
+    .await
+}
+
+/// Create a group, or change the one with this identifier.
+#[tauri::command]
+pub async fn save_group(
+    app: State<'_, App>,
+    id: Option<String>,
+    name: String,
+    members: Vec<String>,
+) -> Result<()> {
+    with_core(app, move |core| core.save_group(id.as_deref(), &name, members)).await
+}
+
+#[tauri::command]
+pub async fn delete_group(app: State<'_, App>, id: String) -> Result<()> {
+    with_core(app, move |core| {
+        core.delete_group(&id);
+        Ok(())
+    })
+    .await
 }
 
 // Presets
@@ -297,6 +357,12 @@ pub async fn cancel_verify(app: State<'_, App>) -> Result<()> {
 #[tauri::command]
 pub async fn pair(app: State<'_, App>, fingerprint: String) -> Result<()> {
     with_core(app, move |core| core.pair(&fingerprint)).await
+}
+
+/// Start pairing with the device whose QR code contains this text.
+#[tauri::command]
+pub async fn pair_with_invitation(app: State<'_, App>, text: String) -> Result<()> {
+    with_core(app, move |core| core.pair_with_invitation(&text)).await
 }
 
 #[tauri::command]

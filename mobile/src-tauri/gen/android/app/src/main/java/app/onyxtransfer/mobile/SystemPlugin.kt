@@ -642,11 +642,12 @@ class SystemPlugin(private var activity: Activity) : Plugin(activity) {
 
   @Command
   fun openSystemSettings(invoke: Invoke) {
-    val intent = if (invoke.parseArgs(PageArgs::class.java).page == "battery") {
+    val intent = when (invoke.parseArgs(PageArgs::class.java).page) {
       // The user decides there. The app does not ask for an exception itself.
-      Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-    } else {
-      Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+      "battery" -> Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+      // Android does not ask again for a permission that was refused twice.
+      "app" -> Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null))
+      else -> Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
     }
     present(invoke, intent, "This phone does not have this page.")
   }

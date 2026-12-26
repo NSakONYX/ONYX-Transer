@@ -1,9 +1,32 @@
 import { formatBytes, formatEta, formatFiles, formatProgress, formatSpeed } from "../../../frontend/src/services/format.ts";
 import type { LiveStage } from "../../../frontend/src/services/steps.ts";
-import type { Device, SelectedFile, Transfer, TransferFile, TransferStatus } from "./core.ts";
+import type { Device, SaveTarget, SelectedFile, Transfer, TransferFile, TransferStatus } from "./core.ts";
 
 export function sum(values: number[]) {
   return values.reduce((total, value) => total + value, 0);
+}
+
+export function saveTargetName(target: SaveTarget) {
+  return target.kind === "downloads" ? "Downloads / ONYX Transfer" : target.label;
+}
+
+/** What a Smart Folder Update found, or nothing before the comparison or without an earlier version. */
+export function savingsOf({ files }: Transfer) {
+  const file = files.length === 1 ? files[0] : undefined;
+  const folder = file?.folder;
+  if (!file || folder?.unchanged === undefined) return null;
+  const saved = folder.reused_bytes ?? 0;
+  return {
+    files: folder.files,
+    unchanged: folder.unchanged,
+    changed: folder.changed_files,
+    added: folder.new_files,
+    needed: Math.max(0, folder.files - folder.unchanged),
+    total: file.bytes,
+    transfer: Math.max(0, file.bytes - saved),
+    saved,
+    percentage: file.bytes ? (saved / file.bytes) * 100 : 0,
+  };
 }
 
 /** A short name for all files together. */
@@ -152,6 +175,21 @@ export function toneOf(status: TransferStatus, wait?: Transfer["wait"]) {
 /** Transfers that wait for the user do not count. */
 export function isMoving({ status }: Transfer) {
   return !["paused", "interrupted", "failed", "unsaved"].includes(status);
+}
+
+/** The receiver did not get everything, and nothing works on it any more. */
+export function isUnsent({ status }: Transfer) {
+  return ["paused", "interrupted", "failed", "cancelled", "declined"].includes(status);
+}
+
+/** For example "2 completed · 1 declined". */
+export function countResults(transfers: Transfer[]) {
+  const labels: [string, TransferStatus[]][] = [
+    ["completed", ["completed"]], ["waiting", ["queued", "waiting"]], ["active", ["preparing", "connecting", "active", "pausing", "cancelling"]],
+    ["paused", ["paused"]], ["failed", ["failed", "interrupted"]], ["declined", ["declined"]], ["cancelled", ["cancelled"]],
+  ];
+  return labels.map(([label, statuses]) => [transfers.filter(({ status }) => statuses.includes(status)).length, label] as const)
+    .filter(([count]) => count).map(([count, label]) => `${count} ${label}`).join(" · ");
 }
 
 export function availability(device: Device, searching: boolean) {

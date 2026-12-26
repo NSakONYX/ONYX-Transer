@@ -117,6 +117,11 @@ impl Core {
             if test && state.is_transferring() {
                 return Err(TRANSFER_ACTIVE.to_owned());
             }
+            if test && state.link.tests_storage() {
+                return Err(
+                    "The test of this phone is still running. Run the speed test after it.".to_owned(),
+                );
+            }
             let address = state.known_address(fingerprint).ok_or(
                 "No address is known for this device. Use Connect by IP in Devices first.",
             )?;
@@ -392,6 +397,31 @@ impl Inner {
         drop(state);
         self.platform.withdraw(&notice_key(&request.id));
         true
+    }
+
+    /// End what a device that is not trusted any more still does or waits for.
+    pub(super) fn stop_link(&self, fingerprint: &str) {
+        let (requests, sessions) = {
+            let state = self.state();
+            let requests = state.link.requests.iter();
+            let serving = state.link.serving.iter();
+            (
+                requests
+                    .filter(|request| request.peer_id == fingerprint)
+                    .map(|request| request.request)
+                    .collect::<Vec<_>>(),
+                serving
+                    .filter(|serving| serving.peer_id == fingerprint)
+                    .map(|serving| serving.session)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        for request in requests {
+            approval::decide(request, Decision::decline());
+        }
+        for id in sessions {
+            session::cancel(id);
+        }
     }
 
     /// Results do not outlive the trust in a device.
