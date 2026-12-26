@@ -32,6 +32,9 @@
   },
   "bundle": {
     "active": false,
+    "homepage": "https://github.com/NSakONYX/ONYX-Transfer",
+    "shortDescription": "Send files and folders between your devices in the local network",
+    "longDescription": "ONYX Transfer sends files and folders directly between paired devices in the local network. Connections are encrypted, and the receiver approves every transfer.",
     "icon": [
       "icons/icon.png",
       "icons/icon.ico"
