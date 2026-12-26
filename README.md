@@ -20,13 +20,13 @@ Screenshots show the Linux desktop app running in WSL2 with temporary demo profi
 
 ## Download
 
-Version 0.9.0 is a **public beta** for testing on real computers and networks. Installers, checksums and known limitations are published on [GitHub Releases](https://github.com/NSakONYX/ONYX-Transfer/releases). The packages have no publisher signature, so [check the SHA-256 checksum](docs/installation.md#verify-a-download) before installing. To build an installer from a checkout, see the [packaging guide](docs/building.md).
+Version 0.10.0-beta is a **public beta** for testing on real computers and networks. Installers, checksums and known limitations are published on [GitHub Releases](https://github.com/NSakONYX/ONYX-Transfer/releases). The packages have no publisher signature, so [check the SHA-256 checksum](docs/installation.md#verify-a-download) before installing. To build an installer from a checkout, see the [packaging guide](docs/building.md).
 
 | Platform | Installer format | Verification |
 | --- | --- | --- |
 | Windows x64 | EXE | Desktop and backend regression tests run on Windows. Transfers between physical computers are not verified yet. |
 | Linux x64 | AppImage, RPM, DEB | Package installation and launch tested in WSL2 on Ubuntu 22.04, Debian 12, and Fedora 44. Native desktop validation is pending. |
-| macOS Apple Silicon | DMG | Built by the [macOS workflow](.github/workflows/build-macos.yml) and attached to a release when its checks pass. Finder launch and LAN use on a Mac are unverified. |
+| macOS Apple Silicon | DMG | Built by the [macOS workflow](.github/workflows/build-macos.yml) and attached to a release when its checks pass. Not part of 0.10.0-beta. Finder launch and LAN use on a Mac are unverified. |
 | macOS Intel | DMG | Same as Apple Silicon. |
 
 ## Features
@@ -41,7 +41,7 @@ Version 0.9.0 is a **public beta** for testing on real computers and networks. I
 - Keep receiving while the window is minimized to the system tray.
 - Configure the device name, receive folder, outgoing session limit, optional bandwidth limits, and ONYX, Dark, or Light theme.
 
-These features describe the current source. The published 0.9.0 installers can lack some of them.
+Version 0.10.0-beta contains all of these features. Folders and Smart Folder Update need version 0.10.0-beta or later on both devices. Files can still be exchanged with version 0.9.0.
 
 ## Installation
 
