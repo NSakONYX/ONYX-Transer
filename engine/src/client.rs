@@ -11,7 +11,7 @@ use crate::resume_store::Store;
 use crate::resume_transfer::{self, NEGOTIATION_TIMEOUT, Source};
 use crate::session::{Session, Transport};
 use crate::tls;
-use crate::transfer::is_interruption;
+use crate::transfer::{describe, is_interruption};
 
 pub fn start_client(address: &str, filepaths: &[String]) -> std::io::Result<()> {
     let store = Store::open()?;
@@ -132,6 +132,26 @@ impl Selection<'_> {
     }
 }
 
+/// Say what the user can do about a device that cannot be reached.
+fn unreachable(address: &str, error: std::io::Error) -> std::io::Error {
+    use std::io::ErrorKind;
+    let message = match error.kind() {
+        ErrorKind::ConnectionRefused => format!(
+            "Nothing answers at {address}. Start ONYX Transfer on the other device and allow incoming transfers there."
+        ),
+        // Some firewalls report a blocked port like an unknown address.
+        ErrorKind::TimedOut | ErrorKind::HostUnreachable | ErrorKind::NetworkUnreachable => format!(
+            "{address} cannot be reached. Check that both devices are in the same network and that the firewall of the other device allows ONYX Transfer."
+        ),
+        ErrorKind::PermissionDenied => format!(
+            "This device did not allow the connection to {address}. Check its firewall and security software."
+        ),
+        _ => return error,
+    };
+    eprintln!("Connection error: {error}");
+    std::io::Error::other(message)
+}
+
 fn in_session(
     address: &str,
     selection: Selection<'_>,
@@ -147,6 +167,7 @@ fn in_session(
         Ok(address) => TcpStream::connect_timeout(&address, Duration::from_secs(5)),
         Err(_) => TcpStream::connect(address),
     }
+    .map_err(|error| unreachable(address, error))
     .inspect_err(|error| {
         // Nothing was sent, so a queued transfer can safely wait for the device.
         emit(Event::Error {
@@ -176,7 +197,7 @@ fn in_session(
                     if error.kind() == std::io::ErrorKind::Other {
                         std::io::Error::new(
                             std::io::ErrorKind::Unsupported,
-                            "Peer did not accept ONB5 transfer protocol",
+                            "The other device did not accept this kind of transfer. Update ONYX Transfer there.",
                         )
                     } else {
                         error
@@ -184,13 +205,15 @@ fn in_session(
                 })?;
                 Ok((stream, version))
             })()
+            // The receiver checks this device only after its own identity was accepted.
+            .map_err(tls::explain)
             .inspect_err(|error| {
                 // A receiver without a free slot closes the connection. No transfer
                 // was offered, so a queued one can safely try again.
                 if is_interruption(error) && session.check().is_ok() {
                     emit(Event::Error {
                         context: "busy",
-                        message: &error.to_string(),
+                        message: &describe(error),
                     });
                 }
             })?;
@@ -209,4 +232,25 @@ fn in_session(
         }
         result
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn an_unreachable_device_is_described_without_system_codes() {
+        for kind in [
+            ErrorKind::ConnectionRefused,
+            ErrorKind::TimedOut,
+            ErrorKind::HostUnreachable,
+            ErrorKind::PermissionDenied,
+        ] {
+            let error = unreachable("192.168.1.20:7878", Error::from(kind));
+            assert!(error.to_string().contains("192.168.1.20:7878"), "{error}");
+            // Nothing that looks like a lost connection may replace the text later.
+            assert_eq!(describe(&error), error.to_string());
+        }
+    }
 }

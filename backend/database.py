@@ -439,6 +439,15 @@ class Database:
             """, (key,)).fetchone()
             return known_transfer(row) if row else None
 
+    def attempts(self, task_id):
+        """Return the history of one outgoing transfer, which can have several files."""
+        with closing(self.connect()) as connection:
+            # Entries are named after their task, followed by a colon and a number.
+            return [dict(row) for row in connection.execute("""
+                SELECT filename, status, resume_key FROM transfers
+                WHERE id > ? || ':' AND id < ? || ';' AND direction = 'send'
+            """, (task_id, task_id))]
+
     def end_pause(self, transfer_id, status, error):
         """Record the outcome of a paused transfer that cannot continue."""
         with closing(self.connect()) as connection, connection:

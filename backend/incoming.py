@@ -12,6 +12,8 @@ logger = logging.getLogger(__name__)
 SPACE_MARGIN = 256 * 1024 * 1024
 # The engine answers a changed directory at once. The user decides if it does not.
 RELOCATION_SECONDS = 5
+# A network folder can be unreachable. Other actions must not wait for it.
+STORAGE_SECONDS = 4
 FOLDER_UNAVAILABLE = (
     "The folder chosen for this device is not available, so the usual one is shown."
 )
@@ -29,7 +31,7 @@ class Incoming:
     def __init__(self, manager):
         self.manager = manager
         self.tasks = set()
-        # Sessions that were accepted and still need space, by session ID.
+        # Accepted requests whose sessions still need space, by request ID.
         self.reserved = {}
         self.accepted = deque(maxlen=16)
 
@@ -80,13 +82,16 @@ class Incoming:
         if own_folder and not request["relocated"]:
             request["relocated"] = True
             try:
-                directory = await asyncio.to_thread(
-                    prepare_device_directory,
-                    profile["receive_directory"] or manager.settings["receive_directory"],
-                    profile["organize"],
-                )
+                async with asyncio.timeout(STORAGE_SECONDS):
+                    directory = await asyncio.to_thread(
+                        prepare_device_directory,
+                        profile["receive_directory"] or manager.settings["receive_directory"],
+                        profile["organize"],
+                    )
             except (ValueError, OSError):
                 request["notice"] = FOLDER_UNAVAILABLE
+                return False
+            if not self.preparing(request):
                 return False
             if directory != request["receive_directory"]:
                 await manager.bridge.relocate(process, request["request_id"], directory)
@@ -100,12 +105,20 @@ class Incoming:
         if reason is not None:
             request["notice"] = f"Auto-Accept did not apply. {reason}"
             return False
-        await manager.bridge.send_decision(process, request["request_id"], True)
+        session = manager.sessions.get(request["session_id"])
+        if not self.preparing(request) or session is None or session["cancel_requested"]:
+            return False
+        # The session can already end while the answer is written.
         request["status"] = "responded"
         self.reserve(request, automatic=True)
-        session = manager.sessions.get(request["session_id"])
-        if session is not None:
-            session["context"]["auto_accepted"] = True
+        session["context"]["auto_accepted"] = True
+        try:
+            await manager.bridge.send_decision(process, request["request_id"], True)
+        except (OSError, RuntimeError):
+            self.withdraw(request)
+            session["context"]["auto_accepted"] = False
+            request["status"] = "preparing"
+            raise
         self.accepted.append({
             "id": request["id"],
             "peer_id": request["peer_id"],
@@ -115,6 +128,13 @@ class Incoming:
             "accepted_at": datetime.now(UTC).isoformat(),
         })
         return False
+
+    def preparing(self, request):
+        """Whether a request was neither closed nor left to the user in the meantime."""
+        return (
+            self.manager.pending_requests.get(request["id"]) is request
+            and request["status"] == "preparing"
+        )
 
     def release(self, key):
         """Leave a request to the user that the engine has not repeated in time."""
@@ -153,10 +173,11 @@ class Incoming:
                 else "It is larger than the size limit."
             )
         try:
-            volume, free = await asyncio.to_thread(
-                space_on_volume, request["receive_directory"]
-            )
-            needed = await asyncio.to_thread(self.outstanding, volume)
+            async with asyncio.timeout(STORAGE_SECONDS):
+                volume, free = await asyncio.to_thread(
+                    space_on_volume, request["receive_directory"]
+                )
+                needed = await asyncio.to_thread(self.outstanding, volume)
         except OSError:
             return "The receive folder is not available."
         if free - needed < request["total_bytes"] + SPACE_MARGIN:
@@ -164,15 +185,21 @@ class Incoming:
         return None
 
     def reserve(self, request, automatic=False):
-        self.reserved[request["session_id"]] = {
+        self.reserved[request["id"]] = {
+            "session_id": request["session_id"],
             "peer_id": request["peer_id"],
             "total_bytes": request["total_bytes"],
             "directory": request["receive_directory"],
             "automatic": automatic,
         }
 
+    def withdraw(self, request):
+        self.reserved.pop(request["id"], None)
+
     def finished(self, session_id):
-        self.reserved.pop(session_id, None)
+        # Older versions ask separately for each file of a session.
+        for key in [key for key, item in self.reserved.items() if item["session_id"] == session_id]:
+            del self.reserved[key]
 
     def outstanding(self, volume):
         """Return the bytes that accepted transfers will still write to a volume."""
@@ -180,15 +207,18 @@ class Incoming:
         for transfer in self.manager.transfer_manager.get_transfers():
             session_id = transfer["session_id"]
             received[session_id] = received.get(session_id, 0) + transfer["transferred_bytes"]
-        total = 0
-        for session_id, item in list(self.reserved.items()):
+        expected = {}
+        for item in list(self.reserved.values()):
             try:
                 same = space_on_volume(item["directory"])[0] == volume
             except OSError:
                 same = True
             if same:
-                total += max(item["total_bytes"] - received.get(session_id, 0), 0)
-        return total
+                session_id = item["session_id"]
+                expected[session_id] = expected.get(session_id, 0) + item["total_bytes"]
+        return sum(
+            max(total - received.get(session_id, 0), 0) for session_id, total in expected.items()
+        )
 
     async def folder_versions(self, request):
         """Return folders that a Smart Folder Update could be based on."""

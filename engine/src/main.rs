@@ -29,6 +29,7 @@ use std::process::ExitCode;
 use std::sync::mpsc;
 
 use crate::events::{Event, emit};
+use crate::transfer::describe;
 
 fn main() -> ExitCode {
     match run() {
@@ -37,7 +38,7 @@ fn main() -> ExitCode {
         Err(error) => {
             emit(Event::Error {
                 context: "engine",
-                message: &error.to_string(),
+                message: &describe(&error),
             });
 
             ExitCode::FAILURE

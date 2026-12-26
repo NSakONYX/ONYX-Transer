@@ -307,10 +307,17 @@ class EngineManager:
             if transfer["job_id"] == job["id"] and transfer["resume_key"]
             and transfer["status"] in ("paused", "interrupted")
         ]
+        sent = sorted(task["sent"])
+        if status == "paused" and not keys:
+            # The session was paused between two files. The others have their own part.
+            status = "completed" if self.operations.complete(task, sent) else "interrupted"
+        if task["kind"] == "resume" and status != "completed" and task["resume_key"] not in keys:
+            # The device was not even reached. The saved data can still be used.
+            keys.append(task["resume_key"])
         await self.operations.record(
             task["id"], task["operation_id"],
             status="queued" if waiting else status, error=None if waiting else error,
-            sent=sorted(task["sent"]), resume_keys=keys,
+            sent=sent, resume_keys=keys,
         )
 
     async def transfer_context(self, job, event):
@@ -434,7 +441,7 @@ class EngineManager:
                         job["paused"] = True
                         rest = self.queue.session_paused(job_id, session.get("paused_transfer"))
                         if rest is not None:
-                            self.operations.add_part(rest)
+                            self.operations.split(job_id, rest)
 
             case "incoming_request":
                 request_key = f"{job_id}:{event['request_id']}"
@@ -687,8 +694,9 @@ class EngineManager:
                         self.settings["receive_directory"],
                         self.bandwidth_limit("send_limit"),
                     )
+            except ConnectionError:
+                logger.info("The engine finished before it received the new limit")
             except OSError:
-                # An engine that has just finished needs no limit.
                 logger.warning("Unable to limit an active transfer", exc_info=True)
 
         await asyncio.gather(*(
@@ -928,6 +936,7 @@ class EngineManager:
             return await self._resume_transfer(key)
 
     async def _resume_transfer(self, key):
+        await self.queue.take_returned()
         if self.resume_busy(key):
             raise RuntimeError("The transfer is already being resumed or in the queue")
         await self.refresh_resume_entries()
@@ -971,13 +980,16 @@ class EngineManager:
         async def resume():
             operation = self.operations.operations.get(operation_id)
             parts = dict(operation["parts"]) if operation else None
-            self.operations.add_part(task, self.operations.holding(operation_id, key))
+            self.operations.resume(task)
             try:
                 job_id, = await self.queue.add([task])
             except BaseException:
                 if operation:
                     operation["parts"] = parts
                 raise
+            if operation:
+                # A task that waits in the queue has not been recorded yet.
+                await self.operations.save(operation)
             if rest := self.queue.rest_of(key):
                 await self.queue.release(rest)
                 await self.mark_parts(rest, "queued")
@@ -985,12 +997,15 @@ class EngineManager:
 
         return await self._finish_operation(resume())
 
-    async def mark_parts(self, tasks, status):
+    async def mark_parts(self, tasks, status, error=None):
         for task in tasks:
-            await self.operations.record(task["id"], task["operation_id"], status=status)
+            await self.operations.record(
+                task["id"], task["operation_id"], status=status, error=error
+            )
 
     async def resume_queued(self, task_id):
         async with self.lock:
+            await self.queue.take_returned()
             task = self.queue.find(task_id)
             if self.closing or task["state"] != "paused":
                 raise RuntimeError("The transfer is already in the queue")
@@ -1009,6 +1024,7 @@ class EngineManager:
         async with self.lock:
             if self.closing:
                 raise RuntimeError("Engine manager is shutting down")
+            await self.queue.take_returned()
             await self._finish_operation(self._remove_queued([self.queue.find(task_id)]))
 
     async def clear_queue(self):
@@ -1016,29 +1032,36 @@ class EngineManager:
         async with self.lock:
             if self.closing:
                 raise RuntimeError("Engine manager is shutting down")
+            await self.queue.take_returned()
             waiting = [task for task in self.queue.tasks if task["state"] == "queued"]
             await self._finish_operation(self._remove_queued(waiting))
             return len(waiting)
 
     async def prioritize_queued(self, task_id, priority):
         async with self.lock:
+            await self.queue.take_returned()
             await self._finish_operation(self.queue.prioritize(task_id, priority))
 
     async def move_queued(self, task_id, direction):
         async with self.lock:
+            await self.queue.take_returned()
             await self._finish_operation(self.queue.move(task_id, direction))
 
     async def cancel_operation(self, operation_id):
         """Cancel every unfinished transfer of an operation."""
         async with self.lock:
+            await self.queue.take_returned()
             parts = self.operations.find(operation_id)["parts"]
             unfinished = {
                 task_id: part for task_id, part in parts.items() if part["status"] in UNFINISHED
             }
             queued = [task for task in self.queue.tasks if task["id"] in unfinished]
+            running = [task_id for task_id in unfinished if task_id in self.processes]
+            for job_id in running:
+                # From now on, no transfer returns to the queue.
+                self.jobs[job_id]["cancel_requested"] = True
             if queued:
                 await self._finish_operation(self._remove_queued(queued))
-            running = [task_id for task_id in unfinished if task_id in self.processes]
             keys = [
                 key for part in unfinished.values() if part["status"] == "paused"
                 for key in part["resume_keys"]
@@ -1049,9 +1072,8 @@ class EngineManager:
                 ]
                 for job_id in running
             }
-            for job_id in running:
-                self.jobs[job_id]["cancel_requested"] = True
-        for job_id, session_keys in sessions.items():
+
+        async def cancel(job_id, session_keys):
             if not session_keys:
                 # The engine is still connecting.
                 await self.stop_job(job_id)
@@ -1061,6 +1083,9 @@ class EngineManager:
                 except (ValueError, RuntimeError):
                     # It has just finished.
                     continue
+
+        # One slow device must not delay the others.
+        await asyncio.gather(*(cancel(*session) for session in sessions.items()))
         for key in keys:
             try:
                 await self.discard_transfer(key)
@@ -1084,6 +1109,7 @@ class EngineManager:
                 raise RuntimeError("There is nothing to send to this device again.")
             await self.refresh_resume_entries()
             peer = await asyncio.to_thread(self.security.get_peer, peer_id)
+            planned = []
             for task_id, part in parts.items():
                 keys = [key for key in part["resume_keys"] if key in self.resume_entries]
                 resumed = [self.resume_entries[key]["filename"] for key in keys]
@@ -1100,18 +1126,26 @@ class EngineManager:
                     priority=self.profiles.get(peer_id)["priority"],
                     operation_id=operation_id, folder_mode=part["mode"],
                 )
+                planned.append((task_id, keys, tasks))
 
-                async def start(tasks=tasks, keys=keys, task_id=task_id):
-                    for key in keys:
-                        await self._resume_transfer(key)
-                    for task in tasks:
-                        self.operations.add_part(task)
-                    operation["parts"].pop(task_id, None)
-                    await self.operations.save(operation)
+            async def start(task_id, keys, tasks):
+                for key in keys:
+                    await self._resume_transfer(key)
+                for task in tasks:
+                    self.operations.take_files(task_id, task)
+                    self.operations.add_part(task)
+                await self.operations.save(operation)
+                try:
                     if tasks:
                         await self.queue.enqueue(tasks)
+                except Exception as error:
+                    # The parts can be sent again later, for example when the queue has space.
+                    await self.mark_parts(tasks, "failed", error=str(error))
+                    raise
 
-                await self._finish_operation(start())
+            # Nothing starts before all sources were found.
+            for plan in planned:
+                await self._finish_operation(start(*plan))
 
     async def remove_operation(self, operation_id):
         async with self.lock:
@@ -1123,6 +1157,7 @@ class EngineManager:
                 raise RuntimeError("The partial transfer is in use")
 
             async def discard():
+                await self.queue.take_returned()
                 await self.refresh_resume_entries()
                 if self.resume_error:
                     raise OSError(self.resume_error)
@@ -1491,13 +1526,15 @@ class EngineManager:
                 raise RuntimeError("Only a Smart Folder Update can use an earlier version")
 
             request["status"] = "responded"
+            if accept:
+                # The session can already end while the answer is written.
+                self.incoming.reserve(request)
 
             try:
                 await self.bridge.send_decision(process, request["request_id"], accept, base)
-                if accept:
-                    self.incoming.reserve(request)
 
             except (OSError, RuntimeError):
+                self.incoming.withdraw(request)
                 request["status"] = "pending"
                 raise
 

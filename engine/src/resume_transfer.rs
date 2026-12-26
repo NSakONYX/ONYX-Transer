@@ -11,7 +11,7 @@ use crate::diagnostics::{self, Recording, Stage, timed};
 use crate::events::{Direction, Event, TransferInfo, emit, plain_path};
 use crate::file_limits::{validate_filename, validate_filesize};
 use crate::folder::{self, check_root};
-use crate::folder_staging::require_bytes;
+use crate::folder_staging::{rename_new, require_bytes};
 use crate::protocol::{
     FileHeader, ResumeHeader, TransferStatus, expect_status, receive_header, receive_offset,
     receive_resume_header, resume_confirmed, send_header, send_offset, send_resume_header,
@@ -557,11 +557,13 @@ pub fn receive_file(
         entry.save(metadata)?;
         let witness = file_identity(&file)?;
         session.commit(last, || {
-            // Keep a second name for the verified file until its receipt is durable.
-            // hard_link fails if another transfer has already claimed the destination.
-            fs::hard_link(entry.part_path(metadata), &destination)?;
+            let linked = publish(&entry.part_path(metadata), &destination)?;
             publishing = true;
-            if file_identity(&open_incoming_file(&destination, false)?)? != witness {
+            let published = open_incoming_file(&destination, false)?;
+            // On some volumes, a new name changes the number of a file.
+            if published.metadata()?.len() != metadata.total_bytes
+                || linked && file_identity(&published)? != witness
+            {
                 return Err(invalid_partial());
             }
             sync_directory(&metadata.location)?;
@@ -610,6 +612,19 @@ pub fn receive_file(
     }
 }
 
+/// Give a verified file its own name, which never replaces anything. Returns whether it
+/// also keeps its old name until the receipt is durable. Volumes without hard links, for
+/// example with exFAT or on a network, only allow a rename.
+fn publish(part: &Path, destination: &Path) -> io::Result<bool> {
+    match fs::hard_link(part, destination) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(error),
+        Err(_) => rename_new(part, destination).map(|()| false),
+    }
+}
+
+/// Finish a publication that was interrupted before its receipt was saved.
+/// Returns false if the file has not been published.
 fn recover_publication(
     entry: &Entry<'_>,
     metadata: &Metadata,
@@ -628,11 +643,20 @@ fn recover_publication(
         }
         Err(error) => return Err(error),
     };
-    let mut file = open_incoming_file(&part, false)?;
-    let witness = file_identity(&file)?;
-    if file_identity(&published)? != witness {
-        return Err(invalid_partial());
-    }
+    let witness = file_identity(&published)?;
+    let mut file = match open_incoming_file(&part, false) {
+        Ok(file) => {
+            if file_identity(&file)? != witness {
+                return Err(invalid_partial());
+            }
+            file
+        }
+        // The file was renamed. Only its content can prove that now.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            open_incoming_file(&destination, false)?
+        }
+        Err(error) => return Err(error),
+    };
     let calculated = hash_prefix(&mut file, metadata.total_bytes, || session.check())?;
     if digest(&calculated) != metadata.sha256 || file.read(&mut [0_u8; 1])? != 0 {
         return Err(invalid_partial());
@@ -812,10 +836,27 @@ pub fn file_identity(file: &File) -> io::Result<(u64, FileId)> {
 
 #[cfg(windows)]
 pub fn file_identity(file: &File) -> io::Result<(u64, FileId)> {
-    use windows_sys::Win32::Storage::FileSystem::{FILE_ID_INFO, FileIdInfo};
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO, FileIdInfo, GetFileInformationByHandle,
+    };
     // SAFETY: FileIdInfo fills a FILE_ID_INFO structure.
-    let info = unsafe { windows_file_info::<FILE_ID_INFO>(file, FileIdInfo)? };
-    Ok((info.VolumeSerialNumber, info.FileId.Identifier))
+    if let Ok(info) = unsafe { windows_file_info::<FILE_ID_INFO>(file, FileIdInfo) } {
+        return Ok((info.VolumeSerialNumber, info.FileId.Identifier));
+    }
+    // FAT volumes and some network shares only know shorter numbers.
+    let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    // SAFETY: The handle is live and the call fills the structure if it succeeds.
+    let info = unsafe {
+        if GetFileInformationByHandle(file.as_raw_handle() as _, info.as_mut_ptr()) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        info.assume_init()
+    };
+    let index = u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow);
+    let mut identity = [0; 16];
+    identity[..8].copy_from_slice(&index.to_le_bytes());
+    Ok((u64::from(info.dwVolumeSerialNumber), identity))
 }
 
 #[cfg(windows)]

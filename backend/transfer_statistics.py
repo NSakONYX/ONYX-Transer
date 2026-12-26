@@ -38,6 +38,8 @@ def get_statistics(database, name, first=None, last=None):
     if name == "custom":
         if first is None or last is None or first > last:
             raise ValueError("Choose a start date that is not after the end date.")
+        # Nothing has finished after today.
+        last = min(last, max(first, today))
     elif name == "all":
         stored = database.first_transfer_time()
         first, last = (min(local_day(stored), today) if stored else today), today
@@ -46,9 +48,12 @@ def get_statistics(database, name, first=None, last=None):
 
     days = (last - first).days + 1
     bucket = "hour" if days == 1 else "day" if days <= MAX_DAYS else "month"
-    result = database.get_statistics(
-        day_start(first), day_start(last + timedelta(days=1)), bucket
-    )
+    try:
+        since, until = day_start(first), day_start(last + timedelta(days=1))
+    except (OverflowError, OSError) as error:
+        # The system does not know the time zone of such a distant date.
+        raise ValueError("Choose a later start date.") from error
+    result = database.get_statistics(since, until, bucket)
     known = {item["period"]: item for item in result["series"]}
     empty = {"sent": 0, "received": 0, "completed": 0, "failed": 0, "cancelled": 0}
     result["series"] = [

@@ -161,15 +161,30 @@ pub fn is_interruption(error: &io::Error) -> bool {
     )
 }
 
+/// The text of an error for the user. The system and the TLS library have their own
+/// words for every way in which a connection can end.
+pub fn describe(error: &io::Error) -> String {
+    if is_pause(error) || !is_interruption(error) {
+        return error.to_string();
+    }
+    match error.kind() {
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
+            "The other device did not answer in time.".to_owned()
+        }
+        _ => "The connection to the other device was lost.".to_owned(),
+    }
+}
+
 pub fn emit_failure(info: &TransferInfo, error: &io::Error, cancelled: bool) {
     if cancelled {
         emit(Event::TransferCancelled { transfer: info });
     } else if is_pause(error) {
         emit(Event::TransferPaused { transfer: info });
     } else if is_interruption(error) {
+        eprintln!("Transfer interrupted: {error}");
         emit(Event::TransferInterrupted {
             transfer: info,
-            message: &error.to_string(),
+            message: &describe(error),
         });
     } else {
         emit(Event::TransferFailed {

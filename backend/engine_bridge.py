@@ -130,10 +130,10 @@ class EngineBridge:
     @staticmethod
     async def send_command(process, command):
         if process.stdin is None or process.stdin.is_closing():
-            raise OSError("Engine stdin unavailable")
+            raise BrokenPipeError("Engine stdin unavailable")
 
         if process.returncode is not None:
-            raise OSError("Engine process already finished")
+            raise BrokenPipeError("Engine process already finished")
 
         data = (json.dumps(command) + "\n").encode("utf-8")
 

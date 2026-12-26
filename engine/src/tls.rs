@@ -85,6 +85,42 @@ pub fn tls_provider() -> Arc<CryptoProvider> {
     Arc::new(provider)
 }
 
+const OTHER_DEVICE: &str = "Another device answers at this address, or ONYX Transfer was set up again there. Nothing was sent. If it is the right device, remove its trust and pair both devices again.";
+
+/// Say what a failed handshake means for the user of the sending device.
+pub fn explain(error: io::Error) -> io::Error {
+    use rustls::{AlertDescription as Alert, CertificateError as Certificate, Error as Tls};
+    let Some(cause) = error.get_ref().and_then(|cause| cause.downcast_ref::<Tls>()) else {
+        return error;
+    };
+    let message = match cause {
+        Tls::AlertReceived(Alert::CertificateExpired)
+        | Tls::InvalidCertificate(
+            Certificate::Expired
+            | Certificate::ExpiredContext { .. }
+            | Certificate::NotValidYet
+            | Certificate::NotValidYetContext { .. },
+        ) => "The identity of a device is not valid at this time. Check the date and the time on both devices.",
+        Tls::AlertReceived(
+            Alert::UnknownCA
+            | Alert::AccessDenied
+            | Alert::BadCertificate
+            | Alert::CertificateUnknown
+            | Alert::CertificateRequired,
+        ) => "The other device does not trust this one any more. Nothing was sent. Remove the trust on both devices and pair them again.",
+        Tls::InvalidCertificate(_) => OTHER_DEVICE,
+        Tls::AlertReceived(
+            Alert::ProtocolVersion | Alert::HandshakeFailure | Alert::NoApplicationProtocol,
+        )
+        | Tls::PeerIncompatible(_)
+        | Tls::NoApplicationProtocol => "The devices have no secure protocol in common. Update ONYX Transfer on both.",
+        Tls::InvalidMessage(_) => "The program at this address is not ONYX Transfer.",
+        _ => return error,
+    };
+    eprintln!("TLS error: {cause}");
+    io::Error::new(io::ErrorKind::PermissionDenied, message)
+}
+
 fn tls_error(error: impl std::fmt::Display) -> io::Error {
     io::Error::other(error.to_string())
 }
@@ -355,9 +391,36 @@ pub fn connect(socket: Transport, protocol: &[u8]) -> io::Result<ClientTls> {
     if fingerprint != expected {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "Server certificate fingerprint mismatch",
+            OTHER_DEVICE,
         ));
     }
 
     Ok(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::{AlertDescription, CertificateError, Error};
+
+    fn explained(cause: Error) -> String {
+        explain(io::Error::new(io::ErrorKind::InvalidData, cause)).to_string()
+    }
+
+    #[test]
+    fn a_failed_handshake_tells_what_to_do() {
+        for (cause, expected) in [
+            (Error::AlertReceived(AlertDescription::UnknownCA), "does not trust this one"),
+            (Error::AlertReceived(AlertDescription::CertificateExpired), "Check the date"),
+            (Error::InvalidCertificate(CertificateError::NotValidYet), "Check the date"),
+            (Error::InvalidCertificate(CertificateError::UnknownIssuer), "Another device answers"),
+            (Error::AlertReceived(AlertDescription::NoApplicationProtocol), "Update ONYX"),
+        ] {
+            let text = explained(cause);
+            assert!(text.contains(expected), "{text}");
+        }
+        // Other errors keep their kind, which decides whether a transfer can continue.
+        let lost = explain(io::Error::from(io::ErrorKind::ConnectionReset));
+        assert_eq!(lost.kind(), io::ErrorKind::ConnectionReset);
+    }
 }

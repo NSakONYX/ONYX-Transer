@@ -266,7 +266,10 @@ pub fn refusal(status: u8) -> io::Error {
     const DISK_FULL: u8 = TransferStatus::DiskFull as u8;
     let (kind, message) = match status {
         REJECTED => (io::ErrorKind::Other, "Transfer rejected by receiver"),
-        INCOMPATIBLE => (io::ErrorKind::Unsupported, "Incompatible transfer protocol version"),
+        INCOMPATIBLE => (
+            io::ErrorKind::Unsupported,
+            "The other device has an incompatible version. Update ONYX Transfer on both devices",
+        ),
         RESUME_UNAVAILABLE => (io::ErrorKind::NotFound, "Receiver has no matching resumable transfer"),
         INVALID_PARTIAL => (io::ErrorKind::InvalidData, "Receiver rejected partial transfer integrity"),
         STORAGE_LIMIT => (io::ErrorKind::StorageFull, "Receiver partial transfer storage limit reached"),

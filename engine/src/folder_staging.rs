@@ -932,10 +932,10 @@ fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain([0]).collect()
 }
 
-/// Rename a directory without replacing anything. `fs::rename` can replace an
-/// empty directory.
+/// Rename a file or directory without replacing anything. `fs::rename` replaces files
+/// and can replace an empty directory.
 #[cfg(windows)]
-fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
     // SAFETY: Both paths end with a zero.
     let success = unsafe {
@@ -951,12 +951,18 @@ fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Claim the name first. The new directory is empty, or renaming fails.
+/// Claim the name first. A new directory is still empty then, or renaming fails.
 #[cfg(unix)]
-fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
-    fs::create_dir(to)?;
+pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    if from.symlink_metadata()?.is_dir() {
+        fs::create_dir(to)?;
+        return fs::rename(from, to).inspect_err(|_| {
+            let _ = fs::remove_dir(to);
+        });
+    }
+    OpenOptions::new().write(true).create_new(true).open(to)?;
     fs::rename(from, to).inspect_err(|_| {
-        let _ = fs::remove_dir(to);
+        let _ = fs::remove_file(to);
     })
 }
 
@@ -1029,6 +1035,18 @@ mod tests {
             identity
         );
         assert_eq!(fs::read(root.join("Photos (3)/file")).unwrap(), b"data");
+
+        // Files on volumes without hard links get their names in the same way.
+        let source = root.join("source.bin");
+        fs::write(&source, b"new").unwrap();
+        for taken in ["Photos", "Photos (2)", "Photos (3)/file"] {
+            let error = rename_new(&source, &root.join(taken)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        }
+        assert_eq!(fs::read(root.join("Photos (3)/file")).unwrap(), b"data");
+        rename_new(&source, &root.join("new.bin")).unwrap();
+        assert_eq!(fs::read(root.join("new.bin")).unwrap(), b"new");
+        assert!(!source.exists());
     }
 
     #[test]

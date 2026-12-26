@@ -132,7 +132,8 @@ mod tests {
     #[test]
     fn parallel_sessions_share_one_limit_fairly() {
         const SESSIONS: u32 = 4;
-        const SLICES: u32 = 5;
+        // Enough of them that the time which the first session may catch up for hardly counts.
+        const SLICES: u32 = 12;
         let temporary = tempfile::tempdir().unwrap();
         let store = Store::at(temporary.path()).unwrap();
         let start = Instant::now();

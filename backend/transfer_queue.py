@@ -157,7 +157,8 @@ class TransferQueue:
 
     async def take_returned(self):
         """A task that could not reach its device keeps its place at the front."""
-        if returned := list(self.returned):
+        # More engine processes can end while the queue is saved.
+        while returned := list(self.returned):
             await self.save(returned + self.tasks)
             del self.returned[:len(returned)]
 
@@ -263,7 +264,12 @@ class TransferQueue:
         if len(self.tasks) + len(tasks) > QUEUE_LIMIT:
             raise RuntimeError("The transfer queue is full.")
         await self.save(self.tasks + tasks)
-        await self.advance()
+        try:
+            await self.advance()
+        except (sqlite3.Error, OSError):
+            # The tasks are saved, so they were accepted. The worker tries again.
+            logger.exception("Failed to save the transfer queue")
+            self.wake()
         return [task["id"] for task in tasks]
 
     async def launch(self, task):
@@ -318,6 +324,7 @@ class TransferQueue:
             or reason is None
             or not task.get("waited")
             or job["stop_requested"]
+            or job.get("cancel_requested")
             or job.get("cancelled")
             or not self.manager.settings["automatic_discovery"]
         ):
@@ -345,7 +352,10 @@ class TransferQueue:
         return task
 
     def resumes(self, key):
-        return any(task["kind"] == "resume" and task["resume_key"] == key for task in self.tasks)
+        return any(
+            task["kind"] == "resume" and task["resume_key"] == key
+            for task in self.returned + self.tasks
+        )
 
     def rest_of(self, key):
         """The unsent files that were paused together with a transfer."""

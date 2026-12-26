@@ -60,6 +60,8 @@ A sender of files offers the application protocols `onyx-receipts/1` and `onyx-f
 
 With `onyx-files/1`, two or more files use an `ONB7` session. The sender first transmits a list in the format of a folder manifest that contains only files. The receiver checks the names and the number of files, asks the user once and makes sure that every name is free. Each file then follows exactly as in an `ONB5` session, with its own checksum, resume entry, receipt and history record, but without another question. The receiver refuses a file whose name or size differs from the accepted list. Single files and resumed transfers use `ONB5`. The formats of `ONB4`, `ONB5` and `ONB6` have not changed.
 
+A file is received into a private `.onyx-*.part` file in the receive directory. When its checksum has been verified, the engine gives it the final name with a hard link, which cannot replace an existing file, and removes the private name after the receipt is saved. On volumes without hard links, such as exFAT, FAT32 and some network shares, it moves the file to a name that is still free instead.
+
 File names follow the rules for the name of a folder on connections with `onyx-files/1`. Both sides apply the stricter rules of older versions on all other connections. The sender checks this before it sends the session header.
 
 ## Pausing

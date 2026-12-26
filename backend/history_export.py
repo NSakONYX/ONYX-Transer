@@ -30,8 +30,9 @@ FIELDS = (
     "sha256",
     "error",
 )
-# A spreadsheet would run text that starts like this as a formula.
-FORMULA = ("=", "+", "-", "@", "\t", "\r", "\n")
+# A spreadsheet would run text that starts like this as a formula. Some of them also accept
+# the full-width characters.
+FORMULA = ("=", "+", "-", "@", "\t", "\r", "\n", "\uff1d", "\uff0b", "\uff0d", "\uff20")
 
 
 def exported(entry, profiles):
@@ -92,7 +93,7 @@ def write_history(entries, target, file_format, profiles):
                 )
                 for entry in entries:
                     file.write(",\n" if count else "\n")
-                    json.dump(exported(entry, profiles), file, ensure_ascii=False)
+                    file.write(json.dumps(exported(entry, profiles), ensure_ascii=False))
                     count += 1
                 file.write("\n]}\n")
         os.replace(temporary, target)

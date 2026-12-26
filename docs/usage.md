@@ -109,7 +109,7 @@ The app receives files from paired devices while it is open. **Transfer** and **
 
 Several files that are sent together arrive as one request. It lists their names and sizes and the total size. **Accept all** and **Decline all** apply to the whole set. If the sender uses an older version, every file has its own request.
 
-A request shows where the transfer will be saved. The default is the folder from the profile of the device or from **Settings**. **Change folder** selects another one for this transfer only and restarts the 60 seconds. A resumed transfer keeps its folder. Existing files are never replaced. If a file with the same name is already there, the request names it and you can accept the transfer only after you choose another folder.
+A request shows where the transfer will be saved. The default is the folder from the profile of the device or from **Settings**. **Change folder** selects another one for this transfer only and restarts the 60 seconds. A resumed transfer keeps its folder. Existing files are never replaced. If a file with the same name is already there, the request names it and you can accept the transfer only after you choose another folder. The receive folder can also be on an exFAT or FAT32 drive or a network share. FAT32 cannot store files of 4 GiB or more.
 
 After a file or folder has been received, **Open location** shows it in the file manager. The button is also in **History**. It never opens the file itself. If the file was moved or deleted, its folder opens instead and a note says so. Transfers from before this feature have no recorded location.
 
