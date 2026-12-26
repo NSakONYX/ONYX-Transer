@@ -1,6 +1,6 @@
 # Using ONYX Transfer
 
-Install the desktop application using the [installation guide](installation.md), then pair the devices you want to use.
+Install ONYX Transfer using the [installation guide](installation.md), then pair the devices you want to use. This guide describes the desktop app. The Android app works the same way, and its [own page](mobile.md) explains what is different on a phone.
 
 ## Pair two devices
 
@@ -10,6 +10,16 @@ Install the desktop application using the [installation guide](installation.md),
 4. Choose **Send** next to the device or select it in **Transfer**. It is available while the other app is open and allows incoming transfers. The recipient must accept each incoming transfer in the dialog that opens on any tab, unless the recipient has set up [Auto-Accept](#accept-transfers-automatically) for your device.
 
 The pairing panel appears on every tab. **Allow incoming LAN pairing requests** in **Settings** controls the pairing listener. The file receiver and incoming pairing have separate settings.
+
+### Pair a phone with a QR code
+
+1. On the computer, open **Devices** and select **Pair with QR code**.
+2. On the phone, open **Devices**, choose **Scan QR code** and point the camera at the screen. Android asks for access to the camera the first time.
+3. Accept the request on the computer, enter its eight-digit code on the phone, and confirm on both devices.
+
+The QR code only tells the phone where the computer is and which identity to expect. Scanning alone pairs nothing. The code contains no secret and does not expire, but **Allow incoming LAN pairing requests** has to be on in the settings of the computer, and both devices have to be in the same network. To pair two phones, choose **Show QR code** on one of them.
+
+If the phone does not reach the computer, check the network and the [firewall ports](installation.md#allow-lan-traffic). Pairing without a camera stays possible with the list of discovered devices or with **Connect by IP**.
 
 ### Connect by IP
 
@@ -50,6 +60,8 @@ The other person has to allow a speed test within 45 seconds, unless they have c
 If the connection fails, ONYX Link shows what was observed and **possible explanations**. ONYX Transfer cannot see a firewall or an antivirus program, so it never claims that one of them is the cause.
 
 The test of **this computer** writes up to 256 MiB of temporary data to the receive folder, reads it back and calculates SHA-256. The data is deleted at the end, and no other file is touched. With both tests, the view estimates what probably limits a transfer. The speed of the storage of the other device is not known.
+
+**Noticed** appears if the measurements contain something unusual for a local network: a long or strongly varying response time, a speed that varied a lot, or little free space. These are hints for a search and no diagnosis.
 
 **Export report** saves the results as text or JSON on this computer. Without **Include names, addresses and paths** the report contains only versions, results, limits and errors. It never contains keys, tokens or pairing codes.
 

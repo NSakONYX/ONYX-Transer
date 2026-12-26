@@ -83,9 +83,13 @@ bash scripts/build-macos.sh x86_64-apple-darwin
 
 Omit the target to build for the current Mac. The script verifies the CPython archive and Python dependency hashes, builds the release engine and creates a PyInstaller onedir helper inside the Tauri app. It verifies the Mach-O architectures and signatures in the mounted DMG. Add `--test` after the target to exercise the packaged backend and receiver with a temporary profile and run the frontend, Rust and selected backend tests. Outputs are under `build/macos/<target>/tauri-target/<target>/release/bundle/dmg/`.
 
-The script defaults to ad-hoc signing. For a build with release credentials, set `APPLE_SIGNING_IDENTITY` to the Developer ID Application identity installed in the local keychain and configure the Tauri notarization credentials. Verify the release's notarization before distribution. [Tauri macOS signing and notarization variables](https://v2.tauri.app/distribute/sign/macos/).
+The script defaults to ad-hoc signing. For a build with release credentials, set `APPLE_SIGNING_IDENTITY` to the Developer ID Application identity installed in the local keychain and configure the Tauri notarization credentials. Verify the release's notarization before distribution. The DMGs of version 1.0.0 are built without them, and their [installation](installation.md#install-on-macos) says so. [Tauri macOS signing and notarization variables](https://v2.tauri.app/distribute/sign/macos/).
 
 To build without a local Mac, run **Actions → Build macOS DMGs → Run workflow**. The `macos-15` and `macos-15-intel` jobs each run a loopback smoke test and upload a DMG on success. Verify the Finder launch and local-network prompt on a Mac for LAN use. [macOS build workflow](../.github/workflows/build-macos.yml).
+
+## Build the Android app
+
+The Android app has its own project in `mobile/`. See [its build and signing instructions](mobile.md#build).
 
 ## Build and check
 

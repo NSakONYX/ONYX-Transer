@@ -1,68 +1,130 @@
-<img src="frontend/src-tauri/icons/icon.png" alt="" width="56" height="56">
+<p align="center">
+  <img src="frontend/src-tauri/icons/icon.png" alt="" width="96" height="96">
+</p>
 
-# ONYX Transfer
+<h1 align="center">ONYX Transfer</h1>
 
-ONYX Transfer is a desktop app for sending files and folders between paired devices on a local network. It uses encrypted connections, lets you approve incoming transfers, and keeps partial transfers and history in a local profile.
+<p align="center">
+  Send files and folders directly between your own devices.<br>
+  In your local network, encrypted, without an account or a cloud.
+</p>
+
+<p align="center">
+  <a href="https://github.com/NSakONYX/ONYX-Transfer/releases/latest"><b>Download</b></a> ·
+  <a href="docs/installation.md">Installation</a> ·
+  <a href="docs/usage.md">Usage guide</a> ·
+  <a href="docs/mobile.md">Android</a> ·
+  <a href="docs/architecture.md">Architecture</a>
+</p>
+
+[![Transfer screen of the desktop app with a folder, a group of recipients and Smart Folder Update](docs/screenshots/transfer-onyx.png)](docs/screenshots/transfer-onyx.png)
+
+ONYX Transfer connects **Windows, Linux, macOS and Android** in the same network. You pair two devices once, with a QR code or from a list, and confirm it with a one-time code. After that, they can send each other files of any size over TLS 1.3. The receiving person decides about every transfer, and every file is verified with SHA-256.
+
+## What it does
+
+**Transfer**
+
+- Send files and whole folders to one or [several devices](docs/usage.md#send-to-several-devices), or to a group of them. Every device gets a transfer of its own and answers for itself.
+- Send only what has changed with [Smart Folder Update](docs/usage.md#smart-folder-update). Files are compared by content, and the earlier version of the folder is never touched.
+- Pause and resume. Interrupted transfers continue from the last verified data, also after a restart.
+- [Queue](docs/usage.md#queue-transfers) transfers with priorities, limit the bandwidth and save [presets](docs/usage.md#transfer-presets) for what you send often.
+- [Leave out files](docs/usage.md#leave-out-files) such as `node_modules`, accept [only some files](docs/usage.md#receive-files) of a set, or [ask another device for files](docs/usage.md#ask-for-files).
+
+**Stay in control**
+
+- Nothing is saved without your approval. [Auto-Accept](docs/usage.md#accept-transfers-automatically) is off by default and applies to one paired device and up to a size that you choose.
+- Choose a folder for each device, sort received files into [subfolders](docs/usage.md#sort-received-files-into-subfolders), and check later whether they are [still unchanged](docs/usage.md#transfer-history). Existing files are never replaced.
+- Search the history, see [statistics](docs/usage.md#statistics), and open every transfer in the inspector with its stages and speeds. All of this stays on your device.
+
+**Understand the connection**
+
+- [ONYX Link](docs/usage.md#check-a-connection-with-onyx-link) measures the response time and the real speed between two paired devices, tests your storage, and points out what looks unusual. It exports a report that contains no names or addresses unless you want them.
 
 ## Screenshots
 
-[![Transfer screen in the ONYX theme with a listening receiver and three completed transfers](docs/screenshots/transfer-onyx.png)](docs/screenshots/transfer-onyx.png)
-
-| Devices | History |
+| ONYX Link | Pair with a QR code |
 | --- | --- |
-| [![Devices screen with a paired device and its discovery announcement](docs/screenshots/devices-onyx.png)](docs/screenshots/devices-onyx.png) | [![History screen with search, filters, and three completed transfers](docs/screenshots/history-onyx.png)](docs/screenshots/history-onyx.png) |
+| [![ONYX Link with the measured speed in both directions](docs/screenshots/link-onyx.png)](docs/screenshots/link-onyx.png) | [![Dialog with a QR code for pairing](docs/screenshots/pairing-onyx.png)](docs/screenshots/pairing-onyx.png) |
 
-| Settings · ONYX | Settings · Dark | Settings · Light |
+| History | Dark theme | Light theme |
 | --- | --- | --- |
-| [![Settings screen with the ONYX theme selected](docs/screenshots/settings-onyx.png)](docs/screenshots/settings-onyx.png) | [![Settings screen with the Dark theme selected](docs/screenshots/settings-dark.png)](docs/screenshots/settings-dark.png) | [![Settings screen with the Light theme selected](docs/screenshots/settings-light.png)](docs/screenshots/settings-light.png) |
+| [![History with search and filters](docs/screenshots/history-onyx.png)](docs/screenshots/history-onyx.png) | [![Devices in the Dark theme](docs/screenshots/devices-dark.png)](docs/screenshots/devices-dark.png) | [![Settings in the Light theme](docs/screenshots/settings-light.png)](docs/screenshots/settings-light.png) |
 
-Screenshots show the Linux desktop app running in WSL2 with temporary demo profiles and files transferred over loopback. The displayed fingerprints belong to those demo profiles.
+**Android**
+
+| Send to a group | Update a folder | ONYX Link | Devices |
+| --- | --- | --- | --- |
+| [![Selected folder with a group of two devices as recipients](docs/screenshots/android-send.png)](docs/screenshots/android-send.png) | [![Question about a folder update with the choice of an earlier version](docs/screenshots/android-update.png)](docs/screenshots/android-update.png) | [![Connection test on the phone](docs/screenshots/android-link.png)](docs/screenshots/android-link.png) | [![Paired devices, a group and QR pairing](docs/screenshots/android-devices.png)](docs/screenshots/android-devices.png) |
+
+The pictures show the desktop app on Linux and the Android app in an emulator, with demo devices and demo files. Speeds in them come from a virtual network.
 
 ## Download
 
-Version 0.10.0-beta is a **public beta** for testing on real computers and networks. Installers, checksums and known limitations are published on [GitHub Releases](https://github.com/NSakONYX/ONYX-Transfer/releases). The packages have no publisher signature, so [check the SHA-256 checksum](docs/installation.md#verify-a-download) before installing. To build an installer from a checkout, see the [packaging guide](docs/building.md).
+Get version 1.0.0 from [**GitHub Releases**](https://github.com/NSakONYX/ONYX-Transfer/releases/latest) and compare it with `SHA256SUMS.txt`, as the [installation guide](docs/installation.md#verify-a-download) explains.
 
-| Platform | Installer format | Verification |
+| System | Package | Signature |
 | --- | --- | --- |
-| Windows x64 | EXE | Desktop and backend regression tests run on Windows. Transfers between physical computers are not verified yet. |
-| Linux x64 | AppImage, RPM, DEB | Package installation and launch tested in WSL2 on Ubuntu 22.04, Debian 12, and Fedora 44. Native desktop validation is pending. |
-| macOS Apple Silicon | DMG | Built by the [macOS workflow](.github/workflows/build-macos.yml) and attached to a release when its checks pass. Not part of 0.10.0-beta. Finder launch and LAN use on a Mac are unverified. |
-| macOS Intel | DMG | Same as Apple Silicon. |
+| Windows 10 and 11, x64 | EXE installer | Unsigned. SmartScreen can show a warning. |
+| Ubuntu 22.04 or later, Debian 12 or later, x86_64 | DEB | Unsigned |
+| Fedora, x86_64 | RPM | Unsigned |
+| Other Linux systems with glibc 2.35 or later, x86_64 | AppImage | Unsigned |
+| macOS 15 or later, Apple Silicon or Intel | DMG | Ad-hoc signature only. **Not notarized**, so Gatekeeper asks. |
+| Android 10 or later, 64-bit ARM | APK | Signed with the release key of the project |
 
-## Features
+If you have used a **test version of the Android app**, remove it before you install 1.0.0. Its signature was a different one. This deletes its history and pairings, but no received files. [Details](docs/installation.md#install-on-android).
 
-- Discover devices on the LAN or reach them with [Connect by IP](docs/usage.md#connect-by-ip), and pair them with a one-time eight-digit code.
-- Send files and whole folders to one or [several devices](docs/usage.md#send-to-several-devices) through the native pickers, drag and drop or **Send with ONYX** in Windows Explorer and Dolphin. The receiver sees every file and its size, and approves a set of files or a folder once.
-- Update a folder that was sent before with [Smart Folder Update](docs/usage.md#smart-folder-update). Only new and changed files cross the network, and the earlier version stays untouched.
-- Check the connection to a device with [ONYX Link](docs/usage.md#check-a-connection-with-onyx-link): response time, speed in both directions, possible causes of a problem and a report without personal data.
-- [Ask a paired device for files](docs/usage.md#ask-for-files). The person there chooses what to send.
-- [Accept only some files](docs/usage.md#receive-files) of a set, and [leave out files](docs/usage.md#leave-out-files) such as `node_modules` when you send a folder.
-- Run multiple outgoing sessions and queue further transfers with priorities. Pause, resume or cancel them, and resume eligible partial transfers after an interruption.
-- Keep favorites, local names and groups of devices. Choose a folder for each device, or let a trusted device send up to a size limit without a question with [Auto-Accept](docs/usage.md#accept-transfers-automatically), which is off by default.
-- Choose another folder for a single incoming transfer, and show received files in the file manager.
-- Save [presets](docs/usage.md#transfer-presets) of transfers that you repeat, and sort received files into [subfolders](docs/usage.md#sort-received-files-into-subfolders).
-- See the stages of a transfer with their times, and compare received files with their original checksums at any time.
-- Search, filter, sort and export the local history, send a file again, and see [statistics](docs/usage.md#statistics) that never leave the computer.
-- Keep receiving while the window is minimized to the system tray.
-- Configure the device name, receive folder, outgoing session limit, optional bandwidth limits, and ONYX, Dark, or Light theme.
+## Get started
 
-ONYX Link, requests for files, the choice of files, left out files, presets, subfolders by device and type, stages and integrity checks are in development and not part of version 0.10.0-beta. Transfers between both versions work as before. Folders and Smart Folder Update need version 0.10.0-beta or later on both devices. Files can still be exchanged with version 0.9.0.
+1. Install ONYX Transfer on two devices and connect them to the same network.
+2. On a computer, open **Devices → Pair with QR code** and scan the code with the phone. For two computers, select **Pair device** beside the other one.
+3. Accept the request, enter the eight-digit code and confirm on both sides.
+4. Drop files on the window or choose them on the phone, select a device and send.
 
-## Installation
+If the devices do not find each other, use [Connect by IP](docs/usage.md#connect-by-ip) and check the [firewall ports](docs/installation.md#allow-lan-traffic).
 
-The installers bundle the Python backend and Rust transfer engine. Start ONYX Transfer as a regular desktop user after installation.
+## Security
 
-- **Windows** — run the x64 EXE installer and launch ONYX Transfer from the Start menu. The app uses Microsoft Edge WebView2 Runtime.
-- **Linux** — mark the AppImage executable and run it, or install the DEB with APT or the RPM with DNF. Launch installed packages from the application menu or with `onyx-transfer-desktop`.
-- **macOS** — choose the DMG for your CPU, open it in Finder, and drag ONYX Transfer into Applications. See the [macOS signing notes](docs/installation.md#install-on-macos) before installing a test build.
+- **Identity.** Every device has its own certificate. Pairing checks both certificates and a one-time code with the OPAQUE protocol, and both users confirm. A QR code contains only public data and never replaces this step. [Pairing protocol](docs/pairing.md).
+- **Encryption.** Transfers use TLS 1.3, and both sides prove their identity. Devices that are not paired are refused during the handshake.
+- **Consent.** Being paired gives no access to files. Requests for files show nothing about the other device, and speed tests need the permission of the person there.
+- **Integrity.** SHA-256 verifies every file before it appears. A folder appears only when all of it has been verified. Resumed transfers check the data that they already have.
+- **Private keys** stay on the device. On Android, a key of the Android Keystore encrypts them. On a computer they are in your profile, protected by the permissions of your user account.
+- **No telemetry.** The apps contact no server. They talk to devices in private networks only.
 
-The default profile is `~/.onyx-transfer` on Linux and macOS and `%USERPROFILE%\.onyx-transfer` on Windows. See the [installation guide](docs/installation.md) for runtime dependencies, AppImage extraction without FUSE, and profile overrides. If devices cannot find each other, check the [firewall ports](docs/installation.md#allow-lan-traffic). The [usage guide](docs/usage.md) walks through pairing and receiving a file.
+ONYX Transfer has not been audited by independent experts. It uses established libraries, rustls and opaque-ke, instead of its own cryptography. The `opaque-ke` version is a [prerelease](docs/pairing.md#dependencies-and-assumptions).
 
-## Getting Started
+## Architecture
 
-Install Python 3.11 or newer, Node.js 22.12 or newer, npm, and a current stable Rust toolchain. Follow the [native prerequisites and packaging instructions](docs/building.md) for your operating system.
+```mermaid
+flowchart LR
+    subgraph desktop["Desktop: Windows, Linux, macOS"]
+        ui["React interface"] <-->|"IPC"| shell["Tauri 2 host"]
+        shell <-->|"Loopback API with a token"| backend["Python backend"]
+        backend <--> db[("SQLite")]
+        backend <-->|"stdin and stdout"| engine["Rust engine"]
+    end
+    subgraph android["Android"]
+        mui["React interface"] <-->|"IPC"| core["Rust core with the same engine"]
+        core <--> kotlin["Kotlin: documents, Keystore, service"]
+    end
+    engine <-->|"TLS 1.3 in the local network"| core
+```
 
-On Linux or macOS, run from the repository root.
+All apps contain the same Rust engine for discovery, TLS, transfers, resuming and connection tests. The desktop adds a Python backend for the queue, the history and the settings. The Android app has these parts in Rust and needs neither Python nor a local server. The [architecture notes](docs/architecture.md) describe the protocols, limits and lifecycles.
+
+| Path | Contents |
+| --- | --- |
+| [`engine/`](engine/) | Transfer engine in Rust |
+| [`backend/`](backend/) | Desktop backend in Python with FastAPI and SQLite |
+| [`frontend/`](frontend/) | Desktop interface in React and TypeScript, and the Tauri host in [`src-tauri/`](frontend/src-tauri/) |
+| [`mobile/`](mobile/) | Android app: Rust core, Tauri host, Kotlin and React |
+| [`scripts/`](scripts/) | Builds of the installers with locked dependencies |
+| [`docs/`](docs/) | Documentation |
+
+## Build from source
+
+You need Python 3.11 or newer, Node.js 22.12 or newer, a current stable Rust toolchain and the [native prerequisites](docs/building.md) of your system.
 
 ```sh
 python3 -m venv .venv
@@ -73,74 +135,22 @@ npm ci
 npm run tauri -- dev
 ```
 
-On Windows PowerShell, run from the repository root.
+On Windows, use `python`, `.\.venv\Scripts\python.exe` and `npm.cmd` instead. A separate absolute `ONYX_DATA_DIR` keeps development away from your real profile. The [building guide](docs/building.md) explains how to create the installers, and the [Android page](docs/mobile.md#build) how to build and sign the APK.
 
-```powershell
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r backend/requirements.txt
-cargo build --locked --manifest-path engine/Cargo.toml
-cd frontend
-npm.cmd ci
-npm.cmd run tauri -- dev
-```
+## Known limitations
 
-Tauri starts Vite and the local backend. Use a separate absolute `ONYX_DATA_DIR` when you want an isolated development profile.
+- It works in private IPv4 networks. There is no transfer over the internet. Guest networks and access points with client isolation block the connection.
+- The desktop packages have no publisher signature, and the macOS packages are not notarized.
+- The automated tests use virtual networks, an Android emulator and macOS computers of GitHub Actions. They do not replace tests with your own devices and network.
+- Android can end a receiver in the background to save energy, and some makers of phones do so early. Interrupted transfers can be resumed. [What Android allows](docs/mobile.md#receiving-in-the-background).
+- A folder update needs the space of a complete copy. Renamed and moved files count as new.
+- Folders keep the modification times of files, but no permissions, links or other attributes.
+- There is no app for iOS.
 
-## Architecture
+## Future development
 
-```mermaid
-flowchart TD
-    ui["React<br/>Desktop interface"] <-->|"IPC commands and events"| desktop["Tauri<br/>Rust desktop host"]
-    desktop <-->|"Authenticated REST and WebSocket on loopback"| backend["FastAPI<br/>Local backend"]
-    backend <-->|"Transfer history and settings"| db[("SQLite")]
-    backend <-->|"Child process stdin and stdout"| engine["Rust transfer engine"]
-    engine <-->|"TLS file transfers"| peer["Paired device"]
-    classDef onyx fill:#211a2d,stroke:#8f74c6,color:#f4efff
-    class ui,desktop,backend,db,engine onyx
-```
-
-Tauri supervises the backend process. FastAPI coordinates transfers and manages local history and settings. The Rust engine handles LAN discovery and sends file data directly to a paired device. See the [architecture notes](docs/architecture.md) for process lifecycle, API behavior, and live state.
-
-## Technology Stack
-
-| Layer | Technologies |
-| --- | --- |
-| Desktop interface | React, TypeScript, Vite |
-| Native desktop host | Tauri 2, Rust |
-| Local backend and persistence | Python, FastAPI, Uvicorn, SQLite |
-| Transfer engine | Rust, rustls, SHA-256 |
-| Distribution | Tauri bundler, PyInstaller onedir, GitHub Actions |
-
-## Project Structure
-
-| Path | Contents |
-| --- | --- |
-| [`frontend/`](frontend/) | React interface and Vite configuration |
-| [`frontend/src-tauri/`](frontend/src-tauri/) | Tauri commands, process supervision, and bundle configuration |
-| [`backend/`](backend/) | FastAPI service, profile persistence, and transfer coordination |
-| [`engine/`](engine/) | Native discovery, TLS, and resumable transfer code |
-| [`mobile/`](mobile/) | [Android app](docs/mobile.md) in development, which uses the same engine |
-| [`scripts/`](scripts/) | Installer builds, dependency locks, and packaging checks |
-| [`docs/`](docs/) | Installation, development, architecture, and screenshots |
-| [`.github/workflows/`](.github/workflows/) | macOS packaging workflow |
-
-## Security
-
-- **Peer identity and TLS.** Interactive pairing verifies a one-time code and both device certificates with OPAQUE. Manual pairing uses exchanged public identities and independently verified SHA-256 fingerprints. The transfer engine uses mutual TLS with the saved certificates. [LAN pairing protocol](docs/pairing.md).
-- **Local approval.** Every transfer needs the consent of the receiving user. The only exception is an Auto-Accept rule that this user has set for one paired device. It is bound to the certificate of the device, limited in size and removed together with the trust. [Conditions](docs/architecture.md#automatic-approval).
-- **Transfer integrity.** SHA-256 checksums verify received file contents. A folder appears in the receive directory only after all of its files have been verified. Resume also checks the retained data before continuing a partial transfer.
-- **Discovery and local API.** UDP discovery announcements report addresses and require separate identity verification. The desktop backend listens on loopback, and Tauri supplies a per-session token for local REST and WebSocket requests.
-
-See the [pairing instructions](docs/usage.md#pair-two-devices) for accepting transfers and revoking trust.
-
-## Roadmap
-
-Proposed priorities ahead of a stable release:
-
-- Verify native installation and cross-platform transfers on physical Windows, Linux and macOS computers.
-- Improve in-app guidance when discovery, pairing, or transfer recovery needs user action.
-- Sign the installers and notarize the macOS packages.
+Development ends with version 1.0.0 for now. Ideas for later are signed Windows and macOS packages, an app for iOS and a recognition of renamed files in folder updates.
 
 ## License
 
-License selection is pending.
+No license has been chosen yet. Until then, all rights stay with the author, and the public source code alone is no permission to copy, change or distribute it. Components of others keep their own licenses.

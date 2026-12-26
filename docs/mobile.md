@@ -1,8 +1,16 @@
-# Mobile app
+# ONYX Transfer for Android
 
-ONYX Transfer for Android is a separate app in `mobile/`. It sends and receives files and folders directly between a phone and paired computers in the same local network, without an account or a server. It is a **preview** and not part of a release yet.
+The Android app sends and receives files and folders directly between a phone and paired computers or other phones in the same local network, without an account or a server. It has been part of the releases since version 1.0.0. [Installation](installation.md#install-on-android).
 
-It works with the desktop app **from version 0.10.0-beta** without any change there. It uses the existing protocol, ports and pairing. Speed tests, requests for files and the choice of files in a set need a newer desktop version. The app recognizes an older one and says what it lacks.
+It uses the same engine, protocol, ports and pairing as the desktop app. It also works with desktop version 0.10.0-beta, which knows no speed tests, no requests for files and no choice of files in a set. The app recognizes this and says what the other device lacks.
+
+There is no app for iOS. The core is independent of the operating system, but nothing has been built or tested there.
+
+## Pairing
+
+**Devices → Scan QR code** opens the camera and reads the code that a computer shows under **Pair with QR code**, or another phone under **Show QR code**. The scan only finds the device. You still accept the request there, enter its one-time code and confirm on both sides. [What the code contains](pairing.md#starting-with-a-qr-code).
+
+Android asks for access to the camera when you open the scanner for the first time, not before. The camera runs only while the scanner is visible and stops as soon as a code was read. The app stores no picture and sends none. If you refuse the access, use **Pair** beside a discovered device or **Connect by IP**.
 
 ## Structure
 
@@ -12,7 +20,7 @@ mobile/core/                 What the app does, independent of the operating sys
 mobile/src-tauri/            Tauri 2 application: commands, state updates, access to Android
 mobile/src-tauri/gen/android Android project with the Kotlin code
 mobile/src/                  User interface: React and TypeScript
-mobile/scripts/interop.py    Test of the core against a real desktop
+mobile/scripts/              Test against a real desktop, creation of the release key
 ```
 
 ```mermaid
@@ -34,9 +42,10 @@ There is no Python and no local HTTP server on the phone. The page has no access
 ## Security
 
 - Every phone creates its own ECDSA P-256 identity. The private key is encrypted with an AES-256-GCM key in the **Android Keystore** and stored in the private directory of the app, which is excluded from backups and device transfers. The engine needs the decrypted key in memory while the app runs, because the Keystore cannot do the TLS handshakes of the engine.
-- Only paired devices can ask to send files. The phone refuses others during the TLS handshake, whatever name or address they have. Every transfer needs an answer on the phone, unless the user has turned on [Auto-Accept](#devices-and-auto-accept) for that device.
+- Only paired devices can ask to send files. The phone refuses others during the TLS handshake, whatever name or address they have. Every transfer needs an answer on the phone, unless the user has turned on [Auto-Accept](#devices-groups-and-auto-accept) for that device.
 - Files arrive in a private directory. After the engine has verified the size and the SHA-256 checksum, the app saves them where the user wants them. Until then no other app sees them. The app never replaces an existing file, and numbers the new one instead.
 - The app asks for no access to the storage. It reads only documents that the user selects or shares.
+- The camera is used only to scan a QR code, and only after the user has opened the scanner.
 
 ## ONYX Link
 
@@ -61,7 +70,7 @@ A **folder to send** is chosen in the picker of Android, which gives access to t
 
 **Leave out files** excludes parts of the selected folders by rules, for example `node_modules` or `*.log`. The rules are those of the [desktop](usage.md#leave-out-files). They apply while the app lists the folder, before anything is sent, and stay the same when the transfer is resumed or sent again.
 
-You can select several devices for one transfer. Each of them gets a transfer of its own, which waits in the queue, is approved there and has its own result.
+You can select several devices or a [group](#devices-groups-and-auto-accept) for one transfer, up to 32 devices. Each of them gets a transfer of its own, which waits in the queue, is approved there and has its own result. One card shows them together: the progress of all, and at the end how many devices got everything. It opens to a list with every device, where you can cancel or repeat a single one. **Cancel all** and **Send again** apply to all devices that have not got everything.
 
 A **preset** remembers a selection with its devices, mode and rules. It only fills in the form. Android can end the access to single files, and the app then says which ones it cannot read any more. Saving under an existing name replaces the preset.
 
@@ -84,18 +93,34 @@ How the finished folder appears depends on the destination, and the app does not
 | A chosen folder that cannot rename folders | The copy grows under its final name. It is visible before it is complete, and the app removes it after an error. |
 | `Download/ONYX Transfer`, Android 10 | Not possible. The app explains that another save folder has to be chosen. |
 
-**Send only what has changed** (Smart Folder Update, `ONB8`) works from the phone to a computer that has an earlier version of the folder. The phone does not receive such an update as one, because it cannot reliably read and replace a folder of the user. It asks for the whole folder instead.
+### Smart Folder Update
 
-## Devices and Auto-Accept
+**Only send changes** compares the folder with an earlier version on the other device, which the person there chooses. It works between phones and computers in both directions and uses the [same protocol](architecture.md#smart-folder-update) (`ONB8`) as between two computers. The [usage guide](usage.md#smart-folder-update) explains the steps.
 
-A paired device can have a name on this phone, be a favourite, and have its own save folder. All of this stays on the phone and belongs to the cryptographic identity of the device, not to its name or address.
+### Receiving a Smart Folder Update
+
+If a device offers a new version of a folder, the phone lists the versions that it has received from this device under this name and that still exist. You choose one of them, pick **another folder** with the picker of Android, or receive everything again.
+
+- **The earlier version is only read.** The new one is always a complete folder of its own with a free name. Nothing is ever replaced, merged or deleted. The app therefore checks that there is space for the whole folder, also if only a little is transferred.
+- Files count as the same if their path, size and SHA-256 checksum are equal. Names, dates and what Android tells about a document are not trusted. Renamed and moved files are transferred again.
+- The folder is assembled in the private directory of the app and compared with all checksums there. Only then it is copied to its destination, as described above, with the same guarantees for each kind of destination.
+- A document of the earlier version that cannot be opened, or comes from an online storage as a stream, is transferred like a changed one.
+- Pausing, a lost connection or the end of the app do not lose what was copied or transferred. After a continuation, all of it is verified again. Cancelling deletes the unfinished folder.
+- Access to a folder that you have picked only for the comparison ends with the transfer.
+
+During the transfer, the card shows how much is copied on the phone and how much crosses the network. The details show the size of the whole folder, the transferred data, the number of unchanged, changed and new files, what was saved, and the final check.
+
+## Devices, groups and Auto-Accept
+
+A paired device can have a name on this phone, be a favourite, and have its own save folder. **Groups** collect several devices under a name, so that they can be chosen as recipients at once. All of this stays on the phone and belongs to the cryptographic identity of the device, not to its name or address. A group gives no rights and is never sent to other devices. Deleting a group keeps its devices paired. Removing a device takes it out of all groups and ends its queued and paused transfers.
 
 **Auto-Accept** follows the rules of the desktop. It is off by default and possible only for paired devices. Removing or pairing a device again turns it off. If **Receive files** is off, nothing is accepted at all. The phone still asks if
 
 - the save folder is not available,
 - a name exists already,
 - the size limit is exceeded, also together with other transfers that have been accepted automatically (1 GiB by default),
-- the space is not sufficient for all accepted transfers together, or
+- the space is not sufficient for all accepted transfers together,
+- the transfer is a Smart Folder Update, or
 - the transfer continues an earlier one.
 
 The app never opens received files by itself.
@@ -126,14 +151,14 @@ The history can be searched, filtered and sorted. It keeps the last 500 transfer
 
 Statistics are calculated on the phone and sent nowhere. A transfer counts once, after its end, however often it was paused or repeated. Transfers of older versions have no measured speed, and the app says so instead of guessing.
 
-**Verify integrity** compares received files and folders with the SHA-256 checksums from their transfer and changes nothing. A set or a folder of which something is left counts as **Modified** if files are missing, and the result names them. Additional files are counted only in a folder that you have chosen yourself, because Android hides what other apps have added to `Download`. For folders from versions before 0.3.0 there are no checksums, and the app says that it cannot verify them.
+**Verify integrity** compares received files and folders with the SHA-256 checksums from their transfer and changes nothing. A set or a folder of which something is left counts as **Modified** if files are missing, and the result names them. Additional files are counted only in a folder that you have chosen yourself, because Android hides what other apps have added to `Download`. For folders from test versions before 0.3.0 there are no checksums, and the app says that it cannot verify them.
 
 ## Limits
 
 | Topic | Behaviour |
 | --- | --- |
-| Several devices | The phone can send to several devices at once. Groups of devices exist only on the desktop. |
-| Smart Folder Update | The phone sends updates and receives whole folders. |
+| Storage | An update needs the space of the whole folder, and for a moment twice in the save location and in the app. Android limits what an app can promise about [publishing a folder](#files-and-folders). |
+| Cloud folders | A provider that streams its files cannot serve as an earlier version. The files are then transferred. |
 | Running transfers | Continue in the background with a visible notification, which can pause or cancel them. Android or the maker of the phone can still end them. The app then shows them as interrupted, and they continue from the last confirmed byte. |
 | Pause | The sender can pause. Both sides can cancel. |
 | Photos | Sent unchanged, which includes the location if the camera has saved one. |
@@ -157,33 +182,40 @@ npm run tauri android build -- --debug --apk --target aarch64
 
 The APK is in `src-tauri/gen/android/app/build/outputs/apk/`. Use `x86_64` for the emulator. `npm run tauri android dev` starts the app with live reload.
 
-A release build is signed only if `src-tauri/gen/android/keystore.properties` exists. Git ignores this file and all keystores. Never commit them:
+The version comes from `tauri.conf.json`, and Android gets the number *major × 1,000,000 + minor × 1,000 + patch*, for example 1000000 for 1.0.0. It has to grow with every build that is given away.
 
-```properties
-storeFile=/absolute/path/to/release.jks
-storePassword=…
-keyAlias=…
-keyPassword=…
-```
+### Sign a release
 
-The test builds are signed with a debug key. **Android updates an app only if the signature stays the same**, so the first release with a final key cannot be installed over a test build: the test build has to be removed first, together with its history and pairings. Before the first release, the owner of the project creates the key once, outside the repository, and keeps a copy of it in a safe place:
+**Android updates an app only if the signature stays the same.** All public versions therefore need the same key, for as long as the app exists. If the key is lost, nobody can publish an update any more. If somebody else gets it, they can sign apps that Android takes for ONYX Transfer.
+
+The owner of the project creates the key once, in a private directory **outside the repository**:
 
 ```sh
-keytool -genkeypair -keystore release.jks -alias onyx -keyalg RSA -keysize 4096 -validity 10000
+bash mobile/scripts/create-release-key.sh /path/to/a/private/directory
 ```
 
-Nothing else changes: the build takes the key from `keystore.properties`. The version comes from `tauri.conf.json`, and Android gets the number *major × 1,000,000 + minor × 1,000 + patch*, so it has to grow with every build that is given away.
+The script creates a 4096-bit RSA key in a PKCS #12 store with a random password, and a file `keystore.properties` that the build reads. It never shows the password, and it never replaces an existing key. **Back up both files right away**, for example on an encrypted medium that is not connected to the computer, or in a password manager.
+
+Then name the file for the build:
+
+```sh
+export ONYX_ANDROID_SIGNING=/path/to/a/private/directory/keystore.properties
+npm run tauri android build -- --apk --split-per-abi --target aarch64
+```
+
+Without the variable, the build uses `src-tauri/gen/android/keystore.properties` if that exists, and otherwise creates an unsigned APK. Git ignores keystores and `keystore.properties` everywhere in the repository. Do not copy the key to a CI service without need. If you do, use the encrypted secrets of the service and never print them.
+
+Compare the certificate of every release with the one before:
+
+```sh
+"$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs app-arm64-release.apk
+```
+
+Test builds before 1.0.0 were signed with a debug key. Version 1.0.0 cannot be installed over them, see the [installation guide](installation.md#install-on-android).
 
 `npm run tauri dev` opens the user interface in a window of the computer, with a temporary profile and with other ports than the desktop app. It cannot open the pickers of Android.
 
-## Install a test build
-
-1. Copy the APK to the phone and open it, or connect the phone with USB debugging and run `adb install -r` with the APK. Android asks for the permission to install unknown apps. Installing over an older test build with the same signature keeps settings, history and paired devices.
-2. Connect the phone and the computer to the same network, and open ONYX Transfer on both.
-3. On the phone, open **Devices** and press **Pair** beside the computer. If it is missing, use **Connect by IP** with the local IPv4 address of the computer. Windows shows it with `ipconfig`, Linux with `ip address`.
-4. Accept the request on the computer, enter its code on the phone, and confirm on both devices.
-
-If nothing connects, check the [firewall ports](installation.md#allow-lan-traffic) of the computer and whether the access point isolates its clients.
+Connect a phone with USB debugging and run `adb install -r` with the APK to install your own build. Installing over an older build with the same signature keeps settings, history and paired devices.
 
 ## Test
 
@@ -192,4 +224,4 @@ cargo test --locked --manifest-path engine/Cargo.toml
 cargo test --locked --manifest-path mobile/Cargo.toml -p onyx-mobile-core
 ```
 
-The second command also runs two complete phones against each other over loopback. [`interop.py`](../mobile/scripts/interop.py) tests the core against a real desktop, for example an exported release, in two network namespaces of Linux. Against a current desktop it covers speed tests with consent, refusal and cancellation, requests for files in both directions, the choice of files, subfolders, left out files and integrity checks. `--features` limits it to these. Against version 0.10.0-beta it checks that the older desktop is recognized and gets nothing that it does not know. In both cases it covers pairing from both sides, files and folders in both directions, Smart Folder Update, Auto-Accept, names that are already taken, limits, decline, pause, cancel, killed apps, the queue, Connect by IP and missing trust.
+The second command also runs two complete phones against each other over loopback. [`interop.py`](../mobile/scripts/interop.py) tests the core against a real desktop, for example an exported release, in two network namespaces of Linux. Against a current desktop it covers speed tests with consent, refusal and cancellation, requests for files in both directions, the choice of files, subfolders, left out files and integrity checks. `--features` limits it to these. Against version 0.10.0-beta it checks that the older desktop is recognized and gets nothing that it does not know. In both cases it covers pairing from both sides, files, folders and Smart Folder Updates in both directions, a killed app in the middle of an update, Auto-Accept, names that are already taken, limits, decline, pause, cancel, killed apps, the queue, Connect by IP and missing trust.

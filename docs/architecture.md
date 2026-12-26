@@ -36,7 +36,20 @@ The TLS handshake selects what a connection is for. The client offers the applic
 | `onyx-requests/1` | messages | [Requests for files](#requests-for-files) |
 | `onyx-receipts/1` | `ONB4`, `ONB5` | Single files, known to all versions since 0.9.0 |
 
-`onyx-files/2`, `onyx-link/1` and `onyx-requests/1` are not part of 0.10.0-beta. A client always offers `onyx-receipts/1` as well. An older device selects that one, and the newer device then either uses the older format or stops before it sends anything and says what the other device lacks. No existing format has changed.
+No format has changed since it was introduced. A client always offers `onyx-receipts/1` as well. An older device selects that one, and the newer device then either uses the older format or stops before it sends anything and says what the other device lacks.
+
+### Compatibility between versions
+
+| Other device | What works with 1.0.0 |
+| --- | --- |
+| 1.0.0, desktop or Android | Everything |
+| 0.10.0-beta | Pairing, files, folders and Smart Folder Update. Missing there are ONYX Link, requests for files, the choice of single files and the display of a QR code. |
+| 0.9.0 | Pairing and files. Every file has a request of its own. |
+| Test versions of the Android app | Everything except receiving Smart Folder Updates and pairing with a QR code, depending on the version |
+
+A pairing stays valid when either side is updated. The only exception is the change from a test version of the Android app to 1.0.0, which [needs a new installation](installation.md#install-on-android).
+
+A QR code only replaces the search for a device. The [pairing protocol](pairing.md) behind it is version 1 as before.
 
 ## Folder transfers
 
@@ -75,6 +88,8 @@ The session begins like `ONB6` with the digest of the manifest, the manifest, al
 The receiver opens base files read-only, does not follow links and never writes to the base. It makes real copies and no hard links, so later changes to one folder cannot affect the other. The check of the free space covers the whole folder. A resumed session computes the digests of the source again and checks all copies against them. It needs neither the base nor another choice.
 
 The sender learns which offered files the receiver already has, and nothing else. It cannot name a path, list folders or ask about a digest without the approval and a base. The receiver's paths never leave its computer. `GET /api/requests/{id}/versions` lists received folders with the same name from the same device on the loopback API only, and the decision takes the chosen `base`, which must be an existing folder outside the profile.
+
+The Android app contains the same engine and speaks the same format in both directions. Its base can be a folder without a path, which only the document provider of Android can open. [How the phone handles this](mobile.md#receiving-a-smart-folder-update).
 
 Both engines report the steps as `phase` with `analysing`, `copying` or `verifying` and their own progress. Speed is measured only while contents cross the network. `folder_compared` provides the `update_summary`. The number of new and changed files is known only to the receiver.
 
@@ -132,7 +147,7 @@ The sleep happens before a read or write starts its timeout, and cancelling or p
 
 ## Device profiles and groups
 
-The tables `device_profiles` and `device_groups` hold what the user has chosen for a paired device. The key is always the certificate fingerprint. `PUT /api/peers/{fingerprint}/profile` changes single fields, and `POST /api/groups`, `PUT /api/groups/{id}` and `DELETE /api/groups/{id}` manage groups. The state messages carry both as `device_profiles` and `device_groups`. None of this is sent to other devices. Removing trust deletes the profile and the memberships, so a device that is paired again starts without its former permissions. At startup the backend also removes entries of devices that an older version has unpaired.
+The tables `device_profiles` and `device_groups` hold what the user has chosen for a paired device. The key is always the certificate fingerprint. `PUT /api/peers/{fingerprint}/profile` changes single fields, and `POST /api/groups`, `PUT /api/groups/{id}` and `DELETE /api/groups/{id}` manage groups. The state messages carry both as `device_profiles` and `device_groups`. None of this is sent to other devices. Removing trust deletes the profile and the memberships, so a device that is paired again starts without its former permissions. At startup the backend also removes entries of devices that an older version has unpaired. The Android app keeps its own profiles and groups under the same rules.
 
 The profile stores the last address from an announcement or a direct connection, and the last activity with a precision of five minutes. Both are only hints. A wrong address leads to a connection that fails the certificate check.
 
@@ -173,13 +188,14 @@ A paired device gets no additional rights through this:
 - The other device limits a test to 10 seconds and 1 GiB in each direction, whatever it is asked for. This version asks for 5 seconds and 512 MiB. A device that sends more is disconnected.
 - Only one test runs at a time, and none begins while a transfer is active on either device.
 - After a test a device has to wait 10 seconds, and 60 seconds after a refusal.
+- Removing the trust in a device ends its running test and its open question at once.
 - The check before the test ends after 15 seconds. Both sides can cancel at any time.
 
 `POST /api/peers/{fingerprint}/link` starts a check, with `test` for a speed test. The state messages carry `link`, with the last result of each device, the running check, questions and tests that others run here. The last result of each device is saved in SQLite and deleted together with the trust in it.
 
 If a check fails, the engine reports a code for what it has observed, such as `refused`, `timeout`, `identity` or `incompatible`. The interface turns it into possible explanations. A connection without an answer looks the same whether a device is off or a firewall discards the packets, so the app never names one of them as the cause.
 
-`POST /api/local-test` measures this computer: it writes up to 256 MiB of random data to a new file in the receive directory for at most three seconds, reads it back and hashes data in memory. The file has no name that a user could have chosen, and the operating system deletes it when the engine closes it or ends. On Windows and Linux the test bypasses the cache where the file system allows it. If the test cannot, it says so.
+`POST /api/local-test` measures this computer: it writes up to 256 MiB of random data to a new file in the receive directory for at most three seconds, reads it back and hashes data in memory. The file has no name that a user could have chosen, and the operating system deletes it when the engine closes it or ends. On Windows and Linux the test bypasses the cache where the file system allows it. If the test cannot, it says so. It does not run at the same time as a speed test, because each would slow down the other.
 
 `POST /api/peers/{fingerprint}/link/report` writes a report as text or JSON to a file that the user has chosen. By default names, addresses, identities and paths are removed, also from error messages. Keys, tokens and codes are not available to the module that writes it.
 

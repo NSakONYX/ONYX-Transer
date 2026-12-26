@@ -1,6 +1,30 @@
 # LAN pairing protocol
 
-Interactive pairing uses TCP 7881 on private, link-local and loopback IPv4 networks. A discovered address is a routing hint and its advertised fingerprint is an expected pin. A UDP advertisement cannot create trust. The same applies to an address that the user enters with [Connect by IP](architecture.md#connect-by-ip). It replaces the announcement as the hint, and the fingerprint that answers there becomes the expected pin. The token-protected desktop API stays on loopback. TCP 7878 continues to carry the mutual TLS file-transfer protocol. On a firewall that filters incoming LAN connections, allow TCP 7881 for the backend on trusted local networks when using incoming pairing.
+Interactive pairing uses TCP 7881 on private, link-local and loopback IPv4 networks. A discovered address is a routing hint and its advertised fingerprint is an expected pin. A UDP advertisement cannot create trust. The same applies to a [QR code](#starting-with-a-qr-code) and to an address that the user enters with [Connect by IP](architecture.md#connect-by-ip). It replaces the announcement as the hint, and the fingerprint that answers there becomes the expected pin. The token-protected desktop API stays on loopback. TCP 7878 continues to carry the mutual TLS file-transfer protocol. On a firewall that filters incoming LAN connections, allow TCP 7881 for the backend on trusted local networks when using incoming pairing.
+
+## Starting with a QR code
+
+A QR code saves the search for a device and the typing of an address. It is not a part of the authentication, and the protocol below does not know about it. It contains one line of ASCII text:
+
+```text
+ONYX-PAIR|1|<fingerprint>|<name>|<address>[,<address>…]
+```
+
+| Field | Content |
+| --- | --- |
+| `1` | Version of this format. A device refuses a newer one and asks for an update. |
+| Fingerprint | SHA-256 of the device certificate, 64 lowercase hexadecimal digits |
+| Name | 1 to 64 letters, digits, dots, hyphens and underscores |
+| Addresses | 1 to 4 private or link-local IPv4 addresses without a port |
+
+The whole text has at most 256 characters. The device that scans it refuses everything else before it opens a connection.
+
+- **Only public data.** Discovery announces the same fingerprint, name and address in the network. The code contains no private key, one-time code or token, so it does not have to expire. A photo of it allows nothing that a member of the same network could not try anyway.
+- **Protection against another identity.** The fingerprint is the expected pin of the session. The initiator ends the session if a device with another certificate answers at the address, before anyone is asked for a code.
+- **No automatic trust.** The receiver still asks its user, shows a new one-time code for this session and checks it with OPAQUE. Both users confirm at the end. The limits for requests and attempts are the same as without a QR code.
+- **Several addresses.** The initiator starts with the one that is closest to its own network and tries the next one if a device does not answer. Every attempt uses a new nonce.
+
+On the desktop, the engine creates the code with the command `invitation`, and `GET /api/pairing/invitation` returns it. This fails if pairing requests are turned off or the computer has no private address. Phones show and scan codes. The camera is used only while the scanner is open, the picture is evaluated on the phone, and neither is stored or sent.
 
 ## Identity and key exchange
 
