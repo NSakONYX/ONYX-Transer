@@ -15,6 +15,7 @@ from .engine_tasks import EngineTask
 logger = logging.getLogger(__name__)
 ASK_SECONDS = 45
 TRANSFER_ACTIVE = "A transfer is active. Run the speed test when it has finished."
+LOCAL_TEST_ACTIVE = "The test of this computer is still running. Run the speed test after it."
 
 
 def now():
@@ -58,6 +59,8 @@ class DeviceLink:
                 raise RuntimeError("Another connection check is still running.")
             if test and self.transferring():
                 raise RuntimeError(TRANSFER_ACTIVE)
+            if test and self.local_task is not None:
+                raise RuntimeError(LOCAL_TEST_ACTIVE)
             address = manager.known_address(peer_id)
             if address is None:
                 raise ValueError(

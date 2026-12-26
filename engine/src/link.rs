@@ -473,6 +473,8 @@ fn run(address: &str, peer: &Peer, report: &mut Report) -> Result<(), Problem> {
     let session = Session::register(&mut socket, Direction::Send)
         .map_err(|error| Problem::new("connection", error.to_string()))?;
     report.session_id = session.id;
+    // From now on the app can cancel the check.
+    report.publish();
     socket.set_deadline(Some(Instant::now() + CHECK_TIME));
     if let Ok(peer) = socket.peer_addr() {
         report.address = peer.to_string();

@@ -9,7 +9,8 @@ import {
 import { formatBytes, formatDuration, formatEta, formatFiles, formatFilesDone, formatProgress, formatSpeed, progressValue } from "./src/services/format.ts";
 import { elapsedSeconds, emptyFilter, historyType, isFiltered } from "./src/services/history.ts";
 import { builtInPresets, includesRules, noRules, parseRules, ruleSummary, toggleRules } from "./src/services/exclusions.ts";
-import { addSpeed, explainProblem, likelyLimit, linkHealth, linkLimits, noSpeeds, stabilityLabel } from "./src/services/link.ts";
+import { addSpeed, explainProblem, likelyLimit, linkHealth, linkLimits, linkSigns, noSpeeds, stabilityLabel } from "./src/services/link.ts";
+import { qrPath } from "./src/services/qr.ts";
 import { isOpenRequest, selectionNote } from "./src/services/requests.ts";
 import { MAX_SAMPLES, SpeedLog } from "./src/services/speed.ts";
 import { activitiesOf, busiest, formatStage, liveStages, stagesOf } from "./src/services/steps.ts";
@@ -411,4 +412,19 @@ test("skipped files are never called sent", () => {
   assert.match(selectionNote({ ...chosen, accepted_files: 24 }, "receive"), /1 file was not transferred/);
   assert.ok(isOpenRequest({ status: "pending" }));
   assert.ok(!isOpenRequest({ status: "withdrawn" }));
+});
+
+test("only unusual measurements of a connection are pointed out", () => {
+  const latency = (median_ms, jitter_ms) => ({ median_ms, jitter_ms, min_ms: 1, max_ms: 90, samples: 11 });
+  const speed = (upload, download) => ({ upload: { stability: upload }, download: { stability: download } });
+  assert.deepEqual(linkSigns(null, null, null), []);
+  assert.deepEqual(linkSigns(latency(4, 3), speed(95, null), { free_bytes: 9e9 }), []);
+  assert.match(linkSigns(latency(60, 30), null, null).join(), /takes long to answer/);
+  assert.match(linkSigns(latency(5, 30), null, null).join(), /response time varies/);
+  assert.match(linkSigns(null, speed(40, 30), null).join(), /the upload and the download varied/);
+  assert.match(linkSigns(null, null, { free_bytes: 5e8 }).join(), /little free space/);
+});
+
+test("a QR code is drawn without gaps", () => {
+  assert.equal(qrPath([[true, true, false], [false, false, false], [true, false, true]]), "M0 0h2v1h-2zM0 2h1v1h-1zM2 2h1v1h-1z");
 });

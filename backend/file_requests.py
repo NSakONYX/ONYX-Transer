@@ -60,11 +60,13 @@ class FileRequests:
     async def save(self):
         """Save all requests, and forget the ones that nobody can repeat any more."""
         limit = datetime.now(UTC) - KEPT
-        kept = [
-            (key, request) for key, request in self.requests.items()
-            if request["status"] in OPEN or datetime.fromisoformat(request["expires_at"]) > limit
-        ]
-        self.requests = dict(kept[-MAX_KEPT:])
+        old = len(self.requests) - MAX_KEPT
+        # One device must not displace the open requests of another one.
+        self.requests = {
+            key: request for number, (key, request) in enumerate(self.requests.items())
+            if request["status"] in OPEN
+            or number >= old and datetime.fromisoformat(request["expires_at"]) > limit
+        }
         self.manager.notify()
         try:
             await asyncio.to_thread(

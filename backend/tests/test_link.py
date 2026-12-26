@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from backend.config import ENGINE_PATH
-from backend.file_requests import MAX_OPEN
+from backend.file_requests import MAX_KEPT, MAX_OPEN
 from backend.link_report import write_report
 from backend.tests import test_lan_pairing
 from backend.tests.test_desktop import port_is_free
@@ -110,7 +110,8 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
                 delta=measured["average_bps"] * 0.02,
             )
             self.assertGreaterEqual(measured["peak_bps"], measured["average_bps"] * 0.98)
-            self.assertLessEqual(measured["stability"], 100)
+            # A fast connection moves all data before this can be judged.
+            self.assertLessEqual(measured["stability"] or 0, 100)
         await eventually(lambda: not self.receiver.link.snapshot()["serving"])
         # Test data is no transfer and reaches no disk.
         self.assertEqual(self.receiver.database.get_history()["total"], 0)
@@ -142,6 +143,12 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
                 await self.sender.link.start(self.receiver_id, True)
             with self.assertRaises(RuntimeError):
                 await self.sender.link.start_local()
+        # The test of the storage would distort the measured speed.
+        with (
+            patch.object(self.sender.link, "local_task", object()),
+            self.assertRaisesRegex(RuntimeError, "still running"),
+        ):
+            await self.sender.link.start(self.receiver_id, True)
 
     async def test_a_running_test_can_be_cancelled(self):
         await self.receiver.change_profile(self.sender_id, {"link_tests": "always"})
@@ -273,9 +280,19 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
         await self.receiver.file_requests.review()
         self.assertEqual(self.requests(self.receiver)[second], "expired")
 
+        # One device cannot displace the open request of another one.
+        requests = self.receiver.file_requests
+        other = requests.new("e" * 32, "incoming", "c" * 64, "", 3600)
+        requests.requests = {("incoming", other["id"]): other, **requests.requests}
+        for number in range(2 * MAX_KEPT):
+            requests.new(f"{number:032d}", "incoming", self.sender_id, "", 60)["status"] = "withdrawn"
+        await requests.save()
+        self.assertEqual(self.requests(self.receiver)["e" * 32], "pending")
+        self.assertLessEqual(len(requests.requests), MAX_KEPT + MAX_OPEN + 1)
+
         # Nothing is left once the trust ends.
         await self.revoke(self.receiver, self.sender_id)
-        self.assertEqual(self.requests(self.receiver), {})
+        self.assertEqual(list(self.requests(self.receiver)), [other["id"]])
 
 
 if __name__ == "__main__":

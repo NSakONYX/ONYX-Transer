@@ -10,7 +10,8 @@ import { availabilityLabels } from "../../services/devices";
 import type { PairedDevice } from "../../services/devices";
 import { formatBytes, formatDate, formatSpeed } from "../../services/format";
 import {
-  addSpeed, explainProblem, formatBits, formatMilliseconds, latencyNote, likelyLimit, limitNotes, linkHealth, linkLimits, linkStages,
+  addSpeed, explainProblem, formatBits, formatMilliseconds, latencyNote, likelyLimit, limitNotes, linkHealth, linkLimits, linkSigns,
+  linkStages,
   localStages, noSpeeds, platformNames, protocolName, stabilityLabel,
 } from "../../services/link";
 import type { LiveSpeeds } from "../../services/link";
@@ -139,9 +140,11 @@ export function LinkView({ device, onBack }: { device: PairedDevice; onBack: () 
   const measured = local && !local.active ? local.report : null;
   const estimates = current ? []
     : limitNotes(likelyLimit("upload", speed, measured, limits), likelyLimit("download", speed, measured, limits));
+  const signs = current ? [] : linkSigns(latency, speed, measured);
   const active = Boolean(snapshot?.sessions.length);
   const disabled = !online || pending !== null;
-  const blocked = active ? "A transfer is active. Run the test when it has finished." : elsewhere ? "Another check is running." : null;
+  const blocked = active ? "A transfer is active. Run the test when it has finished." : elsewhere ? "Another check is running."
+    : local?.active ? "The test of this computer is still running." : null;
   const RemoteIcon = remote?.platform === "android" || remote?.platform === "ios" ? Smartphone : remote ? Laptop : Monitor;
   const receiver = snapshot?.receiver;
 
@@ -243,6 +246,11 @@ export function LinkView({ device, onBack }: { device: PairedDevice; onBack: () 
         <strong>Estimate</strong>
         <span>{estimates.join(" ")}{!measured && " Test this computer as well to compare its storage."}
           {" "}Nothing is known about the storage of the other device.</span>
+      </div>}
+
+      {signs.length > 0 && <div className="link-estimate">
+        <strong>Noticed</strong>
+        <span>{signs.join(" ")}</span>
       </div>}
 
       {(current?.test || speed) && <section className="page-section link-chart">

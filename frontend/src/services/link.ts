@@ -197,6 +197,21 @@ export function limitNotes(upload: Bottleneck | null, download: Bottleneck | nul
   ];
 }
 
+const UNEVEN = "A weak Wi-Fi signal, other traffic or the power saving of a phone can be the reason.";
+const LITTLE_SPACE = 1024 ** 3;
+
+/** What was measured and is unusual in a local network. No check can see the reason for it. */
+export function linkSigns(latency: Latency | null | undefined, speed: SpeedTest | null | undefined,
+  local: LocalReport | null | undefined) {
+  const signs: string[] = [];
+  if (latency && latency.median_ms >= 30) signs.push(`The other device takes long to answer for a local network. ${UNEVEN}`);
+  else if (latency && latency.jitter_ms >= 15) signs.push(`The response time varies a lot. ${UNEVEN}`);
+  const varying = (["upload", "download"] as const).filter((direction) => (speed?.[direction]?.stability ?? 100) < 60);
+  if (varying.length) signs.push(`The speed of the ${varying.join(" and the ")} varied a lot during the test. ${UNEVEN}`);
+  if (local?.free_bytes != null && local.free_bytes < LITTLE_SPACE) signs.push("There is little free space on this device, so receiving can fail.");
+  return signs;
+}
+
 export const SAMPLE_SECONDS = 0.25;
 
 /** The speeds of a running test, which only arrive one by one. */
