@@ -349,14 +349,14 @@ pub struct Transfer {
 /// Stages that follow each other, in milliseconds. A stage that did not occur is missing.
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
 pub struct Steps {
-    pub scan_ms: Option<u64>,
-    pub prepare_ms: Option<u64>,
-    pub hash_ms: Option<u64>,
-    pub wait_ms: Option<u64>,
-    pub compare_ms: Option<u64>,
-    pub transfer_ms: Option<u64>,
-    pub verify_ms: Option<u64>,
-    pub total_ms: u64,
+    pub scan_ms: Option<f64>,
+    pub prepare_ms: Option<f64>,
+    pub hash_ms: Option<f64>,
+    pub wait_ms: Option<f64>,
+    pub compare_ms: Option<f64>,
+    pub transfer_ms: Option<f64>,
+    pub verify_ms: Option<f64>,
+    pub total_ms: f64,
     #[serde(default)]
     pub during: Activity,
 }
@@ -364,11 +364,11 @@ pub struct Steps {
 /// What happened at the same time while the contents were transferred. These times overlap.
 #[derive(Clone, Default, Deserialize, PartialEq, Serialize)]
 pub struct Activity {
-    pub network_ms: Option<u64>,
-    pub limit_ms: Option<u64>,
-    pub read_ms: Option<u64>,
-    pub write_ms: Option<u64>,
-    pub hash_ms: Option<u64>,
+    pub network_ms: Option<f64>,
+    pub limit_ms: Option<f64>,
+    pub read_ms: Option<f64>,
+    pub write_ms: Option<f64>,
+    pub hash_ms: Option<f64>,
 }
 
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
@@ -1180,7 +1180,16 @@ mod tests {
                 "update_summary": {
                     "based": true, "identical_files": 1, "identical_bytes": 3,
                     "needed_files": 2, "needed_bytes": 6, "new_files": 1, "changed_files": null
-                }
+                },
+                "active_seconds": 0.21, "queued_seconds": 0.012,
+                "steps": {
+                    "scan_ms": 0.256, "wait_ms": 276.746, "total_ms": 672.935,
+                    "during": { "network_ms": 41.612, "hash_ms": 74.034 }
+                },
+                "selection": {
+                    "offered_files": 25, "offered_bytes": 90, "accepted_files": 8, "accepted_bytes": 30
+                },
+                "exclusions": { "directories": ["target"] }
             }],
             "queue": [{
                 "id": id, "state": "queued", "kind": "folder", "position": 1, "address": null,
@@ -1218,7 +1227,18 @@ mod tests {
             "link": {
                 "current": {
                     "peer_id": peer, "test": true, "started_at": "",
-                    "report": { "stage": "upload", "address": "10.0.0.2:7878", "current_bps": 1.5 }
+                    "report": {
+                        "stage": "upload", "address": "10.0.0.2:7878", "current_bps": 1.5,
+                        "connect_ms": 4.217, "tested": true, "test_seconds": 5,
+                        "latency": {
+                            "median_ms": 0.41, "min_ms": 0.3, "max_ms": 1.25, "jitter_ms": 0.08,
+                            "samples": 20
+                        },
+                        "download": {
+                            "bytes": 9, "ms": 5000.12, "average_bps": 1.5, "peak_bps": 2.5,
+                            "stability": 98.7, "samples": [1.5, 2.5]
+                        }
+                    }
                 },
                 "results": [{
                     "peer_id": peer, "checked_at": "", "last_contact": null, "speed": null,
@@ -1265,6 +1285,9 @@ mod tests {
         }
         assert!(snapshot.settings.minimize_to_tray && snapshot.settings.incoming_transfers);
         assert!(snapshot.settings.organize == Organize::None);
+        let steps = &shown["transfers"][0]["steps"];
+        assert_eq!((&steps["scan_ms"], &steps["during"]["hash_ms"]), (&json!(0.256), &json!(74.034)));
+        assert_eq!(shown["link"]["current"]["report"]["latency"]["median_ms"], 0.41);
         assert!(snapshot.link.results[0].report.problem.is_some());
         assert_eq!(shown["link"]["current"]["report"]["stage"], "upload");
         assert!(snapshot.integrity.unwrap().report.unwrap().extra.is_none());
