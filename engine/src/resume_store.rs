@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use crate::events::Direction;
 use crate::file_limits::validate_filesize;
 use crate::folder::check_root;
+use crate::host;
 use crate::resume_transfer::FileId;
 
 const RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -181,11 +182,7 @@ impl Drop for Entry<'_> {
 
 impl Store {
     pub fn open() -> io::Result<Self> {
-        let root = match std::env::var_os("ONYX_RESUME_DIRECTORY") {
-            Some(path) => PathBuf::from(path),
-            None => std::env::current_dir()?.join(".onyx-resume"),
-        };
-        Self::at(&root)
+        Self::at(&host::resume_directory()?)
     }
 
     pub fn at(root: &Path) -> io::Result<Self> {

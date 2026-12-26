@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ONYX Transfer</string>
+    <string name="main_activity_title">ONYX Transfer</string>
+    <string name="send_with_onyx">Send with ONYX</string>
+    <string name="channel_requests">Requests and results</string>
+    <string name="channel_transfers">Running transfers</string>
+</resources>

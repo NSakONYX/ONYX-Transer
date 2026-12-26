@@ -4,6 +4,8 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::host;
+
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 pub fn next_id() -> u64 {
@@ -264,6 +266,9 @@ pub enum Event<'a> {
 }
 
 pub fn emit(event: Event<'_>) {
+    if host::report(&event) {
+        return;
+    }
     match serde_json::to_string(&event) {
         Ok(json) => {
             let stdout = io::stdout();

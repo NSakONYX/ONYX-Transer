@@ -54,16 +54,16 @@ pub fn send_new(
     stream: &mut ClientTls,
     session: &Session,
     store: &Store,
+    peer_id: &str,
     path: &Path,
     update: bool,
 ) -> io::Result<()> {
-    let peer = std::env::var("ONYX_EXPECTED_PEER").map_err(io::Error::other)?;
     let (location, manifest) = read_source(path, session)?;
     let (key, entry) = new_entry(store)?;
     let mut metadata = Metadata::new(
         key,
         manifest.root().to_owned(),
-        peer,
+        peer_id.to_owned(),
         manifest.total_bytes(),
         Sha256::digest(manifest.encode()).into(),
         location,

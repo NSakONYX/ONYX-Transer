@@ -78,7 +78,11 @@ impl LanSocket {
     }
 }
 
-pub(super) fn advertise(announcements: &[&str], own_id: &str) -> io::Result<()> {
+pub(super) fn advertise(
+    announcements: &[&str],
+    own_id: &str,
+    running: &dyn Fn() -> bool,
+) -> io::Result<()> {
     let mut lan = LanSocket::open()?;
     lan.send(QUERY);
     let now = Instant::now();
@@ -87,7 +91,7 @@ pub(super) fn advertise(announcements: &[&str], own_id: &str) -> io::Result<()> 
     let mut check_interfaces = now + ANNOUNCE_INTERVAL;
     let mut retry_membership = false;
     let mut buffer = [0; 65535];
-    loop {
+    while running() {
         let now = Instant::now();
         if now >= check_interfaces {
             if let Ok(current) = interfaces()
@@ -131,4 +135,5 @@ pub(super) fn advertise(announcements: &[&str], own_id: &str) -> io::Result<()> 
         }
         thread::sleep(POLL_INTERVAL);
     }
+    Ok(())
 }

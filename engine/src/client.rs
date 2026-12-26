@@ -10,28 +10,33 @@ use crate::protocol::{TransferStatus, Version, expect_status, send_session_heade
 use crate::resume_store::Store;
 use crate::resume_transfer::{self, NEGOTIATION_TIMEOUT, Source};
 use crate::session::{Session, Transport};
-use crate::tls;
+use crate::tls::{self, Peer};
 use crate::transfer::{describe, is_interruption};
 
-pub fn start_client(address: &str, filepaths: &[String]) -> std::io::Result<()> {
-    let store = Store::open()?;
-    let mut sources = filepaths
+pub fn start_client(address: &str, peer: &Peer, filepaths: &[String]) -> std::io::Result<()> {
+    let sources = filepaths
         .iter()
         .map(|path| Source::read(Path::new(path)))
         .collect::<std::io::Result<Vec<_>>>()?;
+    send_files(address, peer, sources)
+}
+
+pub fn send_files(address: &str, peer: &Peer, mut sources: Vec<Source>) -> std::io::Result<()> {
+    let store = Store::open()?;
     let manifest = file_batch::list(&mut sources)?;
     let names: Vec<_> = manifest.files().map(|file| file.path).collect();
     in_session(
         address,
+        peer,
         Selection::Files(&names),
         || Ok(()),
         |stream, session, version| {
             if version == Version::V7 {
-                return file_batch::send(stream, session, &store, sources, &manifest);
+                return file_batch::send(stream, session, &store, &peer.id, sources, &manifest);
             }
             for (index, source) in sources.into_iter().enumerate() {
                 let last = index + 1 == names.len();
-                resume_transfer::send_new(stream, session, &store, source, last)?;
+                resume_transfer::send_new(stream, session, &store, &peer.id, source, last)?;
             }
             Ok(())
         },
@@ -39,24 +44,24 @@ pub fn start_client(address: &str, filepaths: &[String]) -> std::io::Result<()> 
 }
 
 /// An update transfers only what an earlier version on the other device lacks.
-pub fn send_folder(address: &str, path: &str, update: bool) -> std::io::Result<()> {
+pub fn send_folder(address: &str, peer: &Peer, path: &str, update: bool) -> std::io::Result<()> {
     let store = Store::open()?;
     in_session(
         address,
+        peer,
         if update { Selection::Update } else { Selection::Folder },
         || Ok(()),
         |stream, session, _| {
-            folder_transfer::send_new(stream, session, &store, Path::new(path), update)
+            folder_transfer::send_new(stream, session, &store, &peer.id, Path::new(path), update)
         },
     )
 }
 
-pub fn resume(address: &str, key: &str) -> std::io::Result<()> {
+pub fn resume(address: &str, peer: &Peer, key: &str) -> std::io::Result<()> {
     let store = Store::open()?;
     let entry = store.wait_for_entry(key)?;
     let metadata = entry.load()?;
-    let expected = std::env::var("ONYX_EXPECTED_PEER").map_err(std::io::Error::other)?;
-    if metadata.discarded || metadata.address.is_none() || metadata.peer_id != expected {
+    if metadata.discarded || metadata.address.is_none() || metadata.peer_id != peer.id {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "Resume peer does not match stored transfer",
@@ -74,6 +79,7 @@ pub fn resume(address: &str, key: &str) -> std::io::Result<()> {
     };
     in_session(
         address,
+        peer,
         selection,
         || entry.remove(&metadata),
         |stream, session, version| {
@@ -154,6 +160,7 @@ fn unreachable(address: &str, error: std::io::Error) -> std::io::Error {
 
 fn in_session(
     address: &str,
+    device: &Peer,
     selection: Selection<'_>,
     cancel_cleanup: impl FnOnce() -> std::io::Result<()>,
     send: impl FnOnce(&mut tls::ClientTls, &Session, Version) -> std::io::Result<()>,
@@ -188,7 +195,7 @@ fn in_session(
     session.execute(count, &peer, |session| {
         let result = (|| {
             let (mut stream, version) = (|| {
-                let mut stream = tls::connect(socket, protocol)?;
+                let mut stream = tls::connect(socket, protocol, device)?;
                 eprintln!("Encrypted connection established: {}", address);
 
                 let version = selection.version(stream.conn.alpn_protocol())?;

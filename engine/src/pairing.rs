@@ -1,5 +1,7 @@
-//! Private stdin/stdout adapter for OPAQUE. The Python pairing service owns
-//! the network, timeout and user decisions. This command handles one attempt.
+//! The key exchange with a one-time code, based on OPAQUE.
+//!
+//! `run` is a private stdin/stdout adapter for one attempt. The Python pairing service
+//! of the desktop owns the network, timeout and user decisions.
 use std::io::{self, Read, Write};
 
 use opaque_ke::{
@@ -35,28 +37,115 @@ pub fn run(role: &str) -> io::Result<()> {
     }
 }
 
+/// The key that both sides derive from the right code.
+pub type SessionKey = Zeroizing<Vec<u8>>;
+
+/// One attempt of the device on which the user enters the code.
+pub struct ClientAttempt {
+    state: ClientLogin<PairingSuite>,
+    code: Zeroizing<Vec<u8>>,
+}
+
+impl ClientAttempt {
+    /// Returns the first message as well.
+    pub fn start(code: &[u8]) -> io::Result<(Self, Vec<u8>)> {
+        let login =
+            ClientLogin::<PairingSuite>::start(&mut UnwrapErr(SysRng), code).map_err(pake_error)?;
+        let message = login.message.serialize().to_vec();
+        let code = Zeroizing::new(code.to_vec());
+        Ok((Self { state: login.state, code }, message))
+    }
+
+    /// Returns the last message and the key, or nothing if the codes differ.
+    pub fn finish(
+        self,
+        context: &[u8],
+        response: &[u8],
+    ) -> io::Result<Option<(Vec<u8>, SessionKey)>> {
+        let response = CredentialResponse::deserialize(response).map_err(pake_error)?;
+        let parameters = ClientLoginFinishParameters {
+            context: Some(context),
+            ..Default::default()
+        };
+        let Ok(result) =
+            self.state.finish(&mut UnwrapErr(SysRng), &self.code, response, parameters)
+        else {
+            return Ok(None);
+        };
+        let key = Zeroizing::new(result.session_key);
+        let _export_key = Zeroizing::new(result.export_key);
+        Ok(Some((result.message.serialize().to_vec(), Zeroizing::new(key.to_vec()))))
+    }
+}
+
+/// One attempt of the device that shows the code.
+pub struct ServerAttempt {
+    state: ServerLogin<PairingSuite>,
+    context: Vec<u8>,
+}
+
+impl ServerAttempt {
+    /// Answers the first message of the client.
+    pub fn start(code: &[u8], context: &[u8], request: &[u8]) -> io::Result<(Self, Vec<u8>)> {
+        let mut rng = UnwrapErr(SysRng);
+        let request = CredentialRequest::deserialize(request).map_err(pake_error)?;
+        // Both sides of registration are local to the code-generating device.
+        let setup = ServerSetup::<PairingSuite>::new(&mut rng);
+        let registration =
+            ClientRegistration::<PairingSuite>::start(&mut rng, code).map_err(pake_error)?;
+        let response =
+            ServerRegistration::start(&setup, registration.message, context).map_err(pake_error)?;
+        let result = registration
+            .state
+            .finish(&mut rng, code, response.message, Default::default())
+            .map_err(pake_error)?;
+        let _export_key = Zeroizing::new(result.export_key);
+        let record = ServerRegistration::finish(result.message);
+        let login = ServerLogin::start(
+            &mut rng,
+            &setup,
+            Some(record),
+            request,
+            context,
+            server_parameters(context),
+        )
+        .map_err(pake_error)?;
+        let message = login.message.serialize().to_vec();
+        Ok((Self { state: login.state, context: context.to_vec() }, message))
+    }
+
+    /// Returns the key, or nothing if the client has not proven that it knows the code.
+    pub fn finish(self, finalization: &[u8]) -> io::Result<Option<SessionKey>> {
+        let finalization = CredentialFinalization::deserialize(finalization).map_err(pake_error)?;
+        Ok(self
+            .state
+            .finish(finalization, server_parameters(&self.context))
+            .ok()
+            .map(|result| Zeroizing::new(Zeroizing::new(result.session_key).to_vec())))
+    }
+}
+
+fn server_parameters(context: &[u8]) -> ServerLoginParameters<'_, '_> {
+    ServerLoginParameters {
+        context: Some(context),
+        ..Default::default()
+    }
+}
+
 fn client(
     input: &mut impl Read,
     output: &mut impl Write,
     code: &[u8],
     context: &[u8],
 ) -> io::Result<()> {
-    let mut rng = UnwrapErr(SysRng);
-    let login = ClientLogin::<PairingSuite>::start(&mut rng, code).map_err(pake_error)?;
-    write_frame(output, &login.message.serialize())?;
-    let response = CredentialResponse::deserialize(&read_frame(input)?).map_err(pake_error)?;
-    let parameters = ClientLoginFinishParameters {
-        context: Some(context),
-        ..Default::default()
-    };
-    match login.state.finish(&mut rng, code, response, parameters) {
-        Ok(result) => {
-            let key = Zeroizing::new(result.session_key);
-            let _export_key = Zeroizing::new(result.export_key);
-            write_frame(output, &result.message.serialize())?;
-            write_frame(output, key.as_ref())
+    let (attempt, request) = ClientAttempt::start(code)?;
+    write_frame(output, &request)?;
+    match attempt.finish(context, &read_frame(input)?)? {
+        Some((finalization, key)) => {
+            write_frame(output, &finalization)?;
+            write_frame(output, &key)
         }
-        Err(_) => write_frame(output, &[]),
+        None => write_frame(output, &[]),
     }
 }
 
@@ -66,40 +155,11 @@ fn server(
     code: &[u8],
     context: &[u8],
 ) -> io::Result<()> {
-    let mut rng = UnwrapErr(SysRng);
-    let request = CredentialRequest::deserialize(&read_frame(input)?).map_err(pake_error)?;
-    // Both sides of registration are local to the code-generating device.
-    let setup = ServerSetup::<PairingSuite>::new(&mut rng);
-    let registration =
-        ClientRegistration::<PairingSuite>::start(&mut rng, code).map_err(pake_error)?;
-    let response =
-        ServerRegistration::start(&setup, registration.message, context).map_err(pake_error)?;
-    let result = registration
-        .state
-        .finish(&mut rng, code, response.message, Default::default())
-        .map_err(pake_error)?;
-    let _export_key = Zeroizing::new(result.export_key);
-    let record = ServerRegistration::finish(result.message);
-
-    let parameters = ServerLoginParameters {
-        context: Some(context),
-        ..Default::default()
-    };
-    let login = ServerLogin::start(
-        &mut rng,
-        &setup,
-        Some(record),
-        request,
-        context,
-        parameters.clone(),
-    )
-    .map_err(pake_error)?;
-    write_frame(output, &login.message.serialize())?;
-    let finalization =
-        CredentialFinalization::deserialize(&read_frame(input)?).map_err(pake_error)?;
-    match login.state.finish(finalization, parameters) {
-        Ok(result) => write_frame(output, Zeroizing::new(result.session_key).as_ref()),
-        Err(_) => write_frame(output, &[]),
+    let (attempt, response) = ServerAttempt::start(code, context, &read_frame(input)?)?;
+    write_frame(output, &response)?;
+    match attempt.finish(&read_frame(input)?)? {
+        Some(key) => write_frame(output, &key),
+        None => write_frame(output, &[]),
     }
 }
 
@@ -124,4 +184,26 @@ fn write_frame(output: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
     output.write_all(&size.to_be_bytes())?;
     output.write_all(bytes)?;
     output.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_same_code_and_context_give_a_common_key() {
+        for (code, context, matches) in [
+            (b"01234567", b"session", true),
+            (b"01234568", b"session", false),
+            (b"01234567", b"another", false),
+        ] {
+            let (client, request) = ClientAttempt::start(code).unwrap();
+            let (server, response) = ServerAttempt::start(b"01234567", b"session", &request).unwrap();
+            let finished = client.finish(context, &response).unwrap();
+            assert_eq!(finished.is_some(), matches);
+            if let Some((finalization, key)) = finished {
+                assert_eq!(server.finish(&finalization).unwrap(), Some(key));
+            }
+        }
+    }
 }

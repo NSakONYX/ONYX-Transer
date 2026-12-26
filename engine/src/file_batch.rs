@@ -82,6 +82,7 @@ pub fn send(
     stream: &mut ClientTls,
     session: &Session,
     store: &Store,
+    peer_id: &str,
     sources: Vec<Source>,
     manifest: &Manifest,
 ) -> io::Result<()> {
@@ -112,7 +113,7 @@ pub fn send(
 
     let count = sources.len();
     for (index, source) in sources.into_iter().enumerate() {
-        resume_transfer::send_new(stream, session, store, source, index + 1 == count)?;
+        resume_transfer::send_new(stream, session, store, peer_id, source, index + 1 == count)?;
     }
     Ok(())
 }

@@ -1,5 +1,4 @@
 use std::collections::HashSet;
-use std::env;
 use std::fs::{self, File};
 use std::io::{self, BufReader};
 use std::path::PathBuf;
@@ -26,6 +25,7 @@ use rustls::{
 
 use sha2::{Digest, Sha256};
 
+use crate::host;
 use crate::session::{Session, Transport, paused};
 use crate::transfer::is_interruption;
 
@@ -125,26 +125,14 @@ fn tls_error(error: impl std::fmt::Display) -> io::Error {
     io::Error::other(error.to_string())
 }
 
-fn config_value(name: &str) -> io::Result<String> {
-    env::var(name).map_err(tls_error)
-}
-
-fn load_certificates(
-    variable: &str,
-) -> io::Result<Vec<CertificateDer<'static>>> {
-    let path = config_value(variable)?;
-
-    let mut reader = BufReader::new(File::open(path)?);
-
-    rustls_pemfile::certs(&mut reader).collect()
+fn load_certificates(pem: &[u8]) -> io::Result<Vec<CertificateDer<'static>>> {
+    rustls_pemfile::certs(&mut &pem[..]).collect()
 }
 
 fn load_private_key() -> io::Result<PrivateKeyDer<'static>> {
-    let path = config_value("ONYX_TLS_KEY")?;
+    let pem = host::private_key_pem()?;
 
-    let mut reader = BufReader::new(File::open(path)?);
-
-    rustls_pemfile::private_key(&mut reader)?
+    rustls_pemfile::private_key(&mut pem.as_slice())?
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -153,14 +141,30 @@ fn load_private_key() -> io::Result<PrivateKeyDer<'static>> {
         })
 }
 
-fn load_roots() -> io::Result<RootCertStore> {
+fn load_roots(pem: &[u8]) -> io::Result<RootCertStore> {
     let mut roots = RootCertStore::empty();
 
-    for certificate in load_certificates("ONYX_TLS_CA")? {
+    for certificate in load_certificates(pem)? {
         roots.add(certificate).map_err(tls_error)?;
     }
 
     Ok(roots)
+}
+
+/// The paired device that a session sends to.
+pub struct Peer {
+    /// The fingerprint of its certificate.
+    pub id: String,
+    pub ca_pem: Vec<u8>,
+}
+
+impl Peer {
+    pub fn from_environment() -> io::Result<Self> {
+        Ok(Self {
+            id: host::variable("ONYX_EXPECTED_PEER")?,
+            ca_pem: fs::read(host::variable("ONYX_TLS_CA")?)?,
+        })
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -180,17 +184,13 @@ pub enum ReceiverSecurity {
 
 impl ReceiverSecurity {
     pub fn new() -> io::Result<Self> {
-        let Some(directory) = env::var_os("ONYX_TRUST_DIRECTORY") else {
+        let Some(directory) = host::trust_directory() else {
             return Ok(Self::Static(ServerSecurity::new()?));
         };
-        let mut local_roots = RootCertStore::empty();
-        for certificate in load_certificates("ONYX_LOCAL_CA")? {
-            local_roots.add(certificate).map_err(tls_error)?;
-        }
         let security = Self::Live {
-            directory: PathBuf::from(directory),
-            local_roots,
-            local_id: config_value("ONYX_IDENTITY_ID")?,
+            directory,
+            local_roots: load_roots(&host::ca_pem()?)?,
+            local_id: host::fingerprint()?,
         };
         // Validate the initial snapshot before accepting any connection.
         security.live_snapshot()?;
@@ -280,11 +280,12 @@ pub struct ServerSecurity {
 
 impl ServerSecurity {
     pub fn new() -> io::Result<Self> {
-        let allowed_peers = config_value("ONYX_ALLOWED_PEERS")?
+        let allowed_peers = host::variable("ONYX_ALLOWED_PEERS")?
             .split(',')
             .map(String::from)
             .collect();
-        Self::with_trust(load_roots()?, allowed_peers)
+        let ca = fs::read(host::variable("ONYX_TLS_CA")?)?;
+        Self::with_trust(load_roots(&ca)?, allowed_peers)
     }
 
     fn with_trust(roots: RootCertStore, allowed_peers: HashSet<String>) -> io::Result<Self> {
@@ -301,14 +302,11 @@ impl ServerSecurity {
             .map_err(tls_error)?
             .with_client_cert_verifier(verifier)
             .with_single_cert(
-                load_certificates("ONYX_TLS_CERT")?,
+                load_certificates(&host::certificate_pem()?)?,
                 load_private_key()?,
             )
             .map_err(tls_error)?;
-        // The first one that the sender offers as well is selected.
-        config.alpn_protocols = [UPDATE_ALPN, FOLDER_ALPN, FILES_ALPN, RECEIPT_ALPN]
-            .map(<[u8]>::to_vec)
-            .to_vec();
+        config.alpn_protocols = host::protocols();
 
         Ok(Self {
             config: Arc::new(config),
@@ -351,13 +349,13 @@ impl ServerSecurity {
 
 /// Offer the protocol that a session needs. An older receiver selects the one for
 /// receipts instead.
-pub fn connect(socket: Transport, protocol: &[u8]) -> io::Result<ClientTls> {
+pub fn connect(socket: Transport, protocol: &[u8], peer: &Peer) -> io::Result<ClientTls> {
     let mut config = ClientConfig::builder_with_provider(tls_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(tls_error)?
-        .with_root_certificates(load_roots()?)
+        .with_root_certificates(load_roots(&peer.ca_pem)?)
         .with_client_auth_cert(
-            load_certificates("ONYX_TLS_CERT")?,
+            load_certificates(&host::certificate_pem()?)?,
             load_private_key()?,
         )
         .map_err(tls_error)?;
@@ -386,9 +384,7 @@ pub fn connect(socket: Transport, protocol: &[u8]) -> io::Result<ClientTls> {
         stream.conn.peer_certificates(),
     )?;
 
-    let expected = config_value("ONYX_EXPECTED_PEER")?;
-
-    if fingerprint != expected {
+    if fingerprint != peer.id {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             OTHER_DEVICE,

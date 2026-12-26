@@ -1,0 +1,14 @@
+[workspace]
+members = ["core", "src-tauri"]
+resolver = "3"
+
+# Release builds for the phone. Panics keep unwinding, because one failed transfer
+# must not end the others.
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true
+
+# Without this, a debug build needs minutes for the checksum of a large video.
+[profile.dev.package.sha2]
+opt-level = 3

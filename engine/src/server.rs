@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use crate::admission::{AUTHENTICATION_DEADLINE, Admission, MAX_TRANSFERS, Ticket};
 use crate::approval::StopRequest;
 use crate::configuration;
-use crate::discovery::{DISCOVERY_PORT, start_discovery_responder};
+use crate::discovery::start_discovery_responder;
 use crate::events::{Direction, Event, emit};
 use crate::file_batch;
 use crate::folder_transfer;
@@ -36,7 +36,7 @@ pub const TCP_PORT: u16 = 7878;
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
-fn bind_error(error: io::Error) -> io::Error {
+fn bind_error(tcp_port: u16, error: io::Error) -> io::Error {
     let reason = match error.kind() {
         io::ErrorKind::AddrInUse => {
             "Another application is using this port. Close it, then try again.".to_owned()
@@ -49,21 +49,29 @@ fn bind_error(error: io::Error) -> io::Error {
     };
     io::Error::new(
         error.kind(),
-        format!("Could not listen for incoming transfers on TCP {TCP_PORT}. {reason}"),
+        format!("Could not listen for incoming transfers on TCP {tcp_port}. {reason}"),
     )
 }
 
-pub fn start_server(stop_requests: Receiver<StopRequest>) -> io::Result<()> {
+/// Receive files until a stop request is accepted.
+pub fn start_server(
+    tcp_port: u16,
+    discovery_port: u16,
+    stop_requests: Receiver<StopRequest>,
+) -> io::Result<()> {
     let security = Arc::new(ReceiverSecurity::new()?);
 
     // The standard library caps the system's queue of unaccepted connections.
-    let listener = TcpListener::bind(("0.0.0.0", TCP_PORT)).map_err(bind_error)?;
+    let listener = TcpListener::bind(("0.0.0.0", tcp_port))
+        .map_err(|error| bind_error(tcp_port, error))?;
 
     listener.set_nonblocking(true)?;
     let mut listener = Some(listener);
     let accepting = Arc::new(AtomicBool::new(true));
+    // The responder ends with the receiver, also after an error.
+    let _stopped = StopOnDrop(Arc::clone(&accepting));
 
-    if let Err(error) = start_discovery_responder(TCP_PORT, Arc::clone(&accepting)) {
+    if let Err(error) = start_discovery_responder(tcp_port, discovery_port, Arc::clone(&accepting)) {
         eprintln!("Legacy discovery unavailable: {error}");
     }
 
@@ -73,12 +81,12 @@ pub fn start_server(stop_requests: Receiver<StopRequest>) -> io::Result<()> {
     let mut next = None;
 
     emit(Event::ServerStarted {
-        tcp_port: TCP_PORT,
-        discovery_port: DISCOVERY_PORT,
+        tcp_port,
+        discovery_port,
         max_connections: MAX_TRANSFERS,
     });
 
-    eprintln!("Secure TLS server started on port {}.", TCP_PORT);
+    eprintln!("Secure TLS server started on port {}.", tcp_port);
 
     loop {
         if let Ok(request) = stop_requests.try_recv() {
@@ -129,6 +137,14 @@ pub fn start_server(stop_requests: Receiver<StopRequest>) -> io::Result<()> {
         if let Err(error) = start_worker(socket, source, &admission, &security) {
             eprintln!("Worker creation failed: {}", error);
         }
+    }
+}
+
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
     }
 }
 

@@ -1,0 +1,334 @@
+//! Transfers as the user sees them. One transfer can hold several files.
+use std::path::{Path, PathBuf};
+
+use onyx_engine::folder::check_root;
+use serde::{Deserialize, Serialize};
+
+/// The most files that the protocol allows in one session.
+pub const MAX_FILES: usize = 256;
+const MAX_NAME: usize = 255;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Direction {
+    Send,
+    Receive,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Preparing,
+    Connecting,
+    /// The user of the other device has not answered yet.
+    Waiting,
+    Active,
+    Pausing,
+    Cancelling,
+    /// Received files are moved to the place that the user has chosen.
+    Saving,
+
+    // These need a decision and stay in the list of transfers.
+    Paused,
+    Interrupted,
+    Failed,
+    /// Received files could not be saved and are still inside the application.
+    Unsaved,
+
+    // These are only in the history.
+    Completed,
+    Cancelled,
+    Declined,
+}
+
+impl Status {
+    pub fn is_running(self) -> bool {
+        matches!(
+            self,
+            Self::Preparing
+                | Self::Connecting
+                | Self::Waiting
+                | Self::Active
+                | Self::Pausing
+                | Self::Cancelling
+                | Self::Saving
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileStatus {
+    Pending,
+    Active,
+    /// Both devices know how much has arrived, and the transfer can continue there.
+    Partial,
+    /// Verified, but still inside the application.
+    Received,
+    Unsaved,
+    Done,
+    Failed,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TransferFile {
+    pub name: String,
+    pub bytes: u64,
+    pub transferred: u64,
+    pub status: FileStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// Where a received file has been saved, for other applications.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_key: Option<String>,
+    /// The document that is sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// A copy of a document that cannot be read more than once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy: Option<PathBuf>,
+    /// The private directory in which a file arrives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory: Option<PathBuf>,
+    /// The incomplete copy for other applications. The process can end while it is written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export: Option<String>,
+}
+
+impl TransferFile {
+    pub fn new(name: &str, bytes: u64) -> Self {
+        Self {
+            name: name.to_owned(),
+            bytes,
+            transferred: 0,
+            status: FileStatus::Pending,
+            sha256: None,
+            uri: None,
+            resume_key: None,
+            source: None,
+            copy: None,
+            directory: None,
+            export: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Transfer {
+    pub id: String,
+    pub direction: Direction,
+    pub peer_id: String,
+    pub peer_name: String,
+    pub status: Status,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    pub files: Vec<TransferFile>,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
+    /// Bytes per second.
+    #[serde(default, skip_deserializing)]
+    pub speed: f64,
+    /// How a transfer ends once its received files have been saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<Status>,
+}
+
+impl Transfer {
+    pub fn total_bytes(&self) -> u64 {
+        self.files.iter().map(|file| file.bytes).sum()
+    }
+
+    pub fn transferred_bytes(&self) -> u64 {
+        self.files.iter().map(|file| file.transferred).sum()
+    }
+
+    pub fn percent(&self) -> u8 {
+        let total = self.total_bytes();
+        if total == 0 {
+            return 0;
+        }
+        (self.transferred_bytes() as f64 / total as f64 * 100.0).min(100.0) as u8
+    }
+
+    pub fn has(&self, status: FileStatus) -> bool {
+        self.files.iter().any(|file| file.status == status)
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.files.iter().all(|file| file.status == FileStatus::Done)
+    }
+
+    /// A short name for all files together.
+    pub fn title(&self) -> String {
+        describe_files(self.files.iter().map(|file| file.name.as_str()))
+    }
+
+    /// Find a file by what the engine reports about it.
+    pub fn file_mut(&mut self, key: Option<&str>, name: &str) -> Option<&mut TransferFile> {
+        let by_key = key.and_then(|key| {
+            self.files.iter().position(|file| file.resume_key.as_deref() == Some(key))
+        });
+        let index = by_key.or_else(|| {
+            self.files.iter().position(|file| {
+                file.name == name && (file.resume_key.is_none() || file.resume_key.as_deref() == key)
+            })
+        })?;
+        self.files.get_mut(index)
+    }
+
+    pub fn received_file(&self, directory: &Path, name: &str) -> bool {
+        self.files
+            .iter()
+            .any(|file| file.name == name && file.directory.as_deref() == Some(directory))
+    }
+
+    /// The state of a transfer that nothing works on.
+    pub fn settle(&mut self) {
+        self.speed = 0.0;
+        self.status = if self.has(FileStatus::Received) {
+            Status::Saving
+        } else if self.has(FileStatus::Unsaved) {
+            Status::Unsaved
+        } else if self.is_complete() {
+            self.message = None;
+            Status::Completed
+        } else if self.has(FileStatus::Partial) {
+            match self.outcome {
+                Some(Status::Paused) => Status::Paused,
+                _ => Status::Interrupted,
+            }
+        } else {
+            self.outcome.unwrap_or(Status::Failed)
+        };
+    }
+}
+
+pub fn describe_files<'a>(mut names: impl Iterator<Item = &'a str>) -> String {
+    let first = names.next().unwrap_or_default();
+    match names.count() {
+        0 => first.to_owned(),
+        more => format!("{first} and {more} more"),
+    }
+}
+
+/// Turn the name of a document into one that every device accepts.
+pub fn portable_name(name: &str) -> String {
+    if check_root(name).is_ok() {
+        return name.to_owned();
+    }
+    let replaced: String = name
+        .chars()
+        .map(|character| {
+            if check_root(&format!("a{character}a")).is_ok() { character } else { '_' }
+        })
+        .collect();
+    let trimmed = shorten(replaced.trim_end_matches(['.', ' ']), MAX_NAME);
+    if trimmed.is_empty() {
+        return "file".to_owned();
+    }
+    if check_root(&trimmed).is_ok() {
+        return trimmed;
+    }
+    // The name itself is reserved.
+    shorten(&format!("_{trimmed}"), MAX_NAME)
+}
+
+/// Shorten a name but keep its extension.
+fn shorten(name: &str, limit: usize) -> String {
+    if name.len() <= limit {
+        return name.to_owned();
+    }
+    let (stem, extension) = split_extension(name);
+    let mut end = limit.saturating_sub(extension.len());
+    while !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{extension}", stem[..end].trim_end())
+}
+
+fn split_extension(name: &str) -> (&str, &str) {
+    match name.rfind('.') {
+        Some(dot) if dot > 0 && name.len() - dot <= 16 => name.split_at(dot),
+        _ => (name, ""),
+    }
+}
+
+/// Number a name if another file already has it. Some devices ignore the case.
+pub fn unique_name(name: &str, taken: &dyn Fn(&str) -> bool) -> String {
+    if !taken(name) {
+        return name.to_owned();
+    }
+    let (stem, extension) = split_extension(name);
+    (1_u32..)
+        .map(|number| {
+            let suffix = format!(" ({number}){extension}");
+            format!("{}{suffix}", shorten(stem, MAX_NAME - suffix.len()))
+        })
+        .find(|candidate| !taken(candidate))
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_of_documents_become_portable() {
+        for (name, expected) in [
+            ("Zażółć 東京.txt", "Zażółć 東京.txt"),
+            ("12:30 a/b?.pdf", "12_30 a_b_.pdf"),
+            ("notes. ", "notes"),
+            ("CON.txt", "_CON.txt"),
+            ("...", "file"),
+            ("", "file"),
+            (".onyx-1", "_.onyx-1"),
+        ] {
+            assert_eq!(portable_name(name), expected, "{name}");
+        }
+        let long = portable_name(&format!("{}.jpeg", "ż".repeat(200)));
+        assert!(long.len() <= MAX_NAME && long.ends_with("ż.jpeg"));
+        assert!(check_root(&long).is_ok());
+    }
+
+    #[test]
+    fn equal_names_are_numbered() {
+        let taken = ["a.jpg", "a (1).jpg", ".env"];
+        let taken = |name: &str| taken.contains(&name.to_lowercase().as_str());
+        assert_eq!(unique_name("A.jpg", &taken), "A (2).jpg");
+        assert_eq!(unique_name("b.jpg", &taken), "b.jpg");
+        assert_eq!(unique_name(".env", &taken), ".env (1)");
+    }
+
+    #[test]
+    fn a_transfer_ends_only_after_its_files_were_saved() {
+        let mut transfer = Transfer {
+            id: String::new(),
+            direction: Direction::Receive,
+            peer_id: String::new(),
+            peer_name: String::new(),
+            status: Status::Active,
+            message: None,
+            files: vec![TransferFile::new("a", 1), TransferFile::new("b", 1)],
+            created_at: String::new(),
+            finished_at: None,
+            speed: 1.0,
+            outcome: Some(Status::Failed),
+        };
+        for (files, expected) in [
+            ([FileStatus::Received, FileStatus::Partial], Status::Saving),
+            ([FileStatus::Unsaved, FileStatus::Partial], Status::Unsaved),
+            ([FileStatus::Done, FileStatus::Partial], Status::Interrupted),
+            ([FileStatus::Done, FileStatus::Pending], Status::Failed),
+            ([FileStatus::Done, FileStatus::Done], Status::Completed),
+        ] {
+            for (file, status) in transfer.files.iter_mut().zip(files) {
+                file.status = status;
+            }
+            transfer.settle();
+            assert_eq!(transfer.status, expected);
+        }
+    }
+}

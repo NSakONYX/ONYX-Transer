@@ -114,6 +114,7 @@ Tauri supervises the backend process. FastAPI coordinates transfers and manages 
 | [`frontend/src-tauri/`](frontend/src-tauri/) | Tauri commands, process supervision, and bundle configuration |
 | [`backend/`](backend/) | FastAPI service, profile persistence, and transfer coordination |
 | [`engine/`](engine/) | Native discovery, TLS, and resumable transfer code |
+| [`mobile/`](mobile/) | [Android app](docs/mobile.md) in development, which uses the same engine |
 | [`scripts/`](scripts/) | Installer builds, dependency locks, and packaging checks |
 | [`docs/`](docs/) | Installation, development, architecture, and screenshots |
 | [`.github/workflows/`](.github/workflows/) | macOS packaging workflow |

@@ -1,7 +1,6 @@
 mod multicast;
 
 use std::collections::HashMap;
-use std::env;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::{
@@ -15,13 +14,17 @@ use if_addrs::{IfAddr, get_if_addrs};
 
 use crate::configuration;
 use crate::events::{Event, emit};
+use crate::host;
 
 pub const DISCOVERY_PORT: u16 = 7879;
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long the responder outlives the receiver that it answers for.
+const RESPONDER_POLL: Duration = Duration::from_millis(500);
 const MAX_DEVICES: usize = 256;
 const MAX_PACKETS_PER_POLL: usize = 64;
 
-const DISCOVERY_REQUEST: &[u8] = b"ONX4_DISCOVER";
+/// Asks the responder of a single device whether its receiver is available.
+pub const DISCOVERY_REQUEST: &[u8] = b"ONX4_DISCOVER";
 const RESPONSE_PREFIX: &str = "ONX4_DEVICE";
 const ANNOUNCEMENT_PREFIX: &str = "ONX5_DEVICE";
 const PAIRING_ANNOUNCEMENT_PREFIX: &str = "ONX6_DEVICE";
@@ -64,9 +67,11 @@ fn get_device_name() -> String {
 
 pub fn start_discovery_responder(
     tcp_port: u16,
+    discovery_port: u16,
     accepting: Arc<AtomicBool>,
 ) -> io::Result<JoinHandle<()>> {
-    let socket = UdpSocket::bind(("0.0.0.0", DISCOVERY_PORT))?;
+    let socket = UdpSocket::bind(("0.0.0.0", discovery_port))?;
+    socket.set_read_timeout(Some(RESPONDER_POLL))?;
 
     let peer_id = local_identity()?;
 
@@ -75,7 +80,7 @@ pub fn start_discovery_responder(
         .spawn(move || {
             let mut buffer = [0u8; 1024];
 
-            loop {
+            while accepting.load(Ordering::Relaxed) {
                 match socket.recv_from(&mut buffer) {
                     Ok((bytes_read, address)) => {
                         if &buffer[..bytes_read] != DISCOVERY_REQUEST
@@ -94,7 +99,12 @@ pub fn start_discovery_responder(
                     }
 
                     Err(error) => {
-                        if error.kind() == io::ErrorKind::Interrupted {
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::Interrupted
+                                | io::ErrorKind::WouldBlock
+                                | io::ErrorKind::TimedOut
+                        ) {
                             continue;
                         }
 
@@ -114,7 +124,7 @@ fn valid_peer_id(peer_id: &str) -> bool {
 }
 
 fn local_identity() -> io::Result<String> {
-    env::var("ONYX_IDENTITY_ID")
+    host::fingerprint()
         .ok()
         .filter(|id| valid_peer_id(id))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid device identity"))
@@ -125,20 +135,35 @@ fn ipv4_interfaces() -> io::Result<Vec<(Option<u32>, if_addrs::Ifv4Addr)>> {
         .into_iter()
         .filter(|interface| interface.is_oper_up())
         .filter_map(|interface| match interface.addr {
+            // Announcements must not reach the mobile network, which has no broadcast.
+            IfAddr::V4(address) if cfg!(target_os = "android") && address.broadcast.is_none() => {
+                None
+            }
             IfAddr::V4(address) => Some((interface.index, address)),
             IfAddr::V6(_) => None,
         })
         .collect())
 }
 
-pub fn advertise(tcp_port: u16, receiver_available: bool) -> io::Result<()> {
+/// What this device tells others about itself.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Presence {
+    pub tcp_port: u16,
+    pub receiver_available: bool,
+    pub pairing_available: bool,
+}
+
+/// Announce this device and report others as long as `running` allows it.
+pub fn advertise(presence: &Presence, running: &dyn Fn() -> bool) -> io::Result<()> {
     let peer_id = local_identity()?;
     let name = get_device_name();
-    let fields = format!("{name}|{tcp_port}|{peer_id}|{}", u8::from(receiver_available));
+    let port = presence.tcp_port;
+    let receiver = u8::from(presence.receiver_available);
+    let fields = format!("{name}|{port}|{peer_id}|{receiver}");
     let legacy = format!("{ANNOUNCEMENT_PREFIX}|{fields}");
-    let pairing = u8::from(env::var("ONYX_PAIRING_AVAILABLE").is_ok_and(|value| value == "1"));
+    let pairing = u8::from(presence.pairing_available);
     let current = format!("{PAIRING_ANNOUNCEMENT_PREFIX}|{fields}|{pairing}");
-    multicast::advertise(&[&legacy, &current], &peer_id)
+    multicast::advertise(&[&legacy, &current], &peer_id, running)
 }
 
 pub fn discover_devices() -> io::Result<Vec<DiscoveredDevice>> {
@@ -206,6 +231,11 @@ pub fn discover_devices() -> io::Result<Vec<DiscoveredDevice>> {
     // Emit loopback observations last so local profiles prefer the local route.
     devices.sort_by_key(|device| (device.address.ip().is_loopback(), device.address));
     Ok(devices)
+}
+
+/// Read the answer to a `DISCOVERY_REQUEST`. Anyone can claim an identity this way.
+pub fn read_answer(data: &[u8], source: SocketAddr) -> Option<DiscoveredDevice> {
+    parse_response(data, source, false)
 }
 
 fn parse_response(data: &[u8], mut address: SocketAddr, modern: bool) -> Option<DiscoveredDevice> {

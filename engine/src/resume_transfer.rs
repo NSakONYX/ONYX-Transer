@@ -12,6 +12,7 @@ use crate::events::{Direction, Event, TransferInfo, emit, plain_path};
 use crate::file_limits::{validate_filename, validate_filesize};
 use crate::folder::{self, check_root};
 use crate::folder_staging::{rename_new, require_bytes};
+use crate::host;
 use crate::protocol::{
     FileHeader, ResumeHeader, TransferStatus, expect_status, receive_header, receive_offset,
     receive_resume_header, resume_confirmed, send_header, send_offset, send_resume_header,
@@ -40,15 +41,25 @@ pub struct Source {
 
 impl Source {
     pub fn read(path: &Path) -> io::Result<Self> {
-        let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
         let filename = path
             .file_name()
             .and_then(|name| name.to_str())
-            .ok_or_else(|| invalid("Invalid source filename".to_owned()))?;
-        check_root(filename)
-            .map_err(|reason| invalid(format!("“{filename}” cannot be sent. {reason}.")))?;
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "Invalid source filename")
+            })?;
         let path = path.canonicalize()?;
         let size = fs::metadata(&path)?.len();
+        Self::new(filename, path, size)
+    }
+
+    /// Describe a file whose location does not contain its name.
+    pub fn new(filename: &str, path: PathBuf, size: u64) -> io::Result<Self> {
+        check_root(filename).map_err(|reason| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("“{filename}” cannot be sent. {reason}."),
+            )
+        })?;
         validate_filesize(size)?;
         Ok(Self {
             filename: filename.to_owned(),
@@ -62,16 +73,16 @@ pub fn send_new(
     stream: &mut ClientTls,
     session: &Session,
     store: &Store,
+    peer_id: &str,
     source: Source,
     last: bool,
 ) -> io::Result<()> {
     session.check()?;
-    let peer = std::env::var("ONYX_EXPECTED_PEER").map_err(io::Error::other)?;
     let (key, entry) = new_entry(store)?;
     let metadata = Metadata::new(
         key,
         source.filename,
-        peer,
+        peer_id.to_owned(),
         source.size,
         [0; 32],
         source.path,
@@ -231,7 +242,7 @@ pub fn report_acknowledged_send(entry: &Entry<'_>, metadata: &Metadata, peer: &s
 
 pub fn sender_completed(entry: &Entry<'_>, metadata: &Metadata, info: &TransferInfo) {
     // The desktop backend removes this only after committing history.
-    let stored = if std::env::var("ONYX_MANAGED_ENGINE").is_ok_and(|value| value == "1") {
+    let stored = if host::is_managed() {
         entry.record_acknowledgement()
     } else {
         entry.remove(metadata)
@@ -247,7 +258,7 @@ fn open_source(
     session: &Session,
     resume: bool,
 ) -> io::Result<(File, [u8; 32])> {
-    let mut file = File::open(&metadata.location).map_err(|error| {
+    let mut file = host::open_source(&metadata.location).map_err(|error| {
         io::Error::new(error.kind(), format!("Cannot open source file: {error}"))
     })?;
     let properties = file.metadata()?;

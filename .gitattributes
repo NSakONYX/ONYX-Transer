@@ -1,2 +1,3 @@
 scripts/build-linux.sh text eol=lf
 scripts/build-macos.sh text eol=lf
+mobile/src-tauri/gen/android/gradlew text eol=lf

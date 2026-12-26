@@ -80,6 +80,16 @@ enum Command {
     Approval(ApprovalCommand),
 }
 
+/// Accept or refuse a request. An update can be based on an earlier version.
+pub fn decide(request_id: u64, accept: bool, base: Option<PathBuf>) {
+    answer(request_id, Answer::Decision(accept, base));
+}
+
+/// Save one transfer in another directory. The request is then announced again.
+pub fn relocate(request_id: u64, receive_directory: PathBuf) {
+    answer(request_id, Answer::Relocate(receive_directory));
+}
+
 fn answer(request_id: u64, answer: Answer) {
     if let Ok(requests) = pending().lock()
         && let Some(sender) = requests.get(&request_id)
@@ -112,10 +122,10 @@ pub fn start_reader(stop_sender: Sender<StopRequest>, managed: bool) -> io::Resu
                         request_id,
                         receive_directory,
                     })) => {
-                        answer(request_id, Answer::Relocate(receive_directory));
+                        relocate(request_id, receive_directory);
                     }
                     Ok(Command::Approval(command)) => {
-                        answer(command.request_id, Answer::Decision(command.accept, command.base));
+                        decide(command.request_id, command.accept, command.base);
                     }
                     Err(_) => {}
                 }

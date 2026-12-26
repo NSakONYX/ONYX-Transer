@@ -3,6 +3,14 @@ name = "engine"
 version = "0.10.0-beta"
 edition = "2024"
 
+# The library has another name than the program, because both have debug symbols.
+[lib]
+name = "onyx_engine"
+
+[[bin]]
+name = "engine"
+path = "src/main.rs"
+
 [dependencies]
 if-addrs = { version = "0.16.0", features = ["link-local"] }
 opaque-ke = { version = "=5.0.0-pre.0", default-features = false, features = ["ristretto255"] }
