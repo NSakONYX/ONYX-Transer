@@ -22,6 +22,7 @@ from backend.transfer_queue import BUSY_DELAY, OVERTAKEN_LIMIT
 
 PEER = "a" * 64
 ADDRESS = "192.168.1.20:7878"
+KEY = "s-" + "2" * 32
 
 
 @unittest.skipUnless(ENGINE_PATH.is_file(), "Build the transfer engine first")
@@ -272,10 +273,14 @@ class TransferControlTests(unittest.TestCase):
                 [job["id"] for job in state["jobs"] if job["kind"] == "send"],
                 [jobs[0], jobs[1], jobs[3]],
             )
+            # After the restart, the queue waits for the device and not the other way round.
+            self.configure(api, automatic_discovery=True)
 
         # The active transfer may have reached the receiver, so only the queued one starts.
         with self.managed() as (api, _, __):
             self.start_receiver(api)
+            self.assertEqual([item["id"] for item in api("state")[1]["queue"]], [jobs[4]])
+            self.configure(api, automatic_discovery=False)
             self.accept(api, self.approval(api, "4.bin"))
             wait_for(lambda: len(self.finished(api, "receive")) == 2)
             state = api("state")[1]
@@ -606,6 +611,161 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
     def statuses(self):
         operation, = self.manager.operations.snapshot()
         return [part["status"] for part in operation["parts"]]
+
+    async def start_operation(self, *names):
+        """Send files to a device that is there and to one that is away."""
+        self.announce()
+        (job_id, _), operation_id = await self.manager.send(
+            [PEER, "b" * 64], [f"C:/{name}" for name in names], []
+        )
+        session = {
+            "event": "session_started", "session_id": 1, "direction": "send",
+            "file_count": len(names), "peer": ADDRESS,
+        }
+        await self.manager.handle_event(job_id, session)
+        return job_id, operation_id
+
+    async def report(self, job_id, event, filename, **details):
+        await self.manager.handle_event(job_id, {
+            "event": event, "transfer": {
+                "id": int(filename[0]) + 1, "session_id": 1, "filename": filename,
+                "direction": "send", "peer": ADDRESS, "total_bytes": 10,
+                "resume_key": "s-" + filename[0] * 32,
+            },
+        } | details)
+
+    def parts(self, peer=PEER):
+        """The files and states of what one device gets."""
+        operation, = self.manager.operations.operations.values()
+        return [
+            ([Path(path).name for path in part["paths"]], part["sent"], part["status"])
+            for part in operation["parts"].values() if part["peer_id"] == peer
+        ]
+
+    async def test_a_session_paused_between_files_leaves_nothing_open(self):
+        job_id, operation_id = await self.start_operation("1.txt", "2.txt", "3.txt")
+        await self.report(job_id, "transfer_started", "1.txt", offset=0)
+        await self.report(job_id, "transfer_completed", "1.txt", sha256="0" * 64)
+        await self.manager.handle_event(job_id, {
+            "event": "session_finished", "session_id": 1, "cancelled": False, "paused": True,
+        })
+        await self.finish(job_id, status="paused")
+        self.assertEqual(self.parts(), [
+            (["1.txt"], ["1.txt"], "completed"), (["2.txt", "3.txt"], [], "paused"),
+        ])
+        await self.manager.cancel_operation(operation_id)
+        self.assertEqual([part[2] for part in self.parts()], ["completed", "cancelled"])
+        self.assertFalse(self.queue.tasks)
+
+    async def test_a_resumed_file_leaves_the_others_of_its_session_to_a_retry(self):
+        job_id, operation_id = await self.start_operation("1.txt", "2.txt", "3.txt")
+        await self.report(job_id, "transfer_started", "1.txt", offset=0)
+        await self.report(job_id, "transfer_completed", "1.txt", sha256="0" * 64)
+        await self.report(job_id, "transfer_started", "2.txt", offset=0)
+
+        # The application ends without a chance to write anything.
+        self.open()
+        self.database.initialize()
+        await self.manager.operations.load()
+        await self.manager.operations.review()
+        self.assertEqual(
+            self.parts(), [(["1.txt", "2.txt", "3.txt"], ["1.txt"], "interrupted")]
+        )
+        self.manager.bridge.storage.return_value = [{
+            "event": "resume_entry", "source_available": True, "metadata": {
+                "key": KEY, "filename": "2.txt", "peer_id": PEER, "address": ADDRESS,
+                "total_bytes": 10, "offset": 4, "location": "C:/2.txt", "folder": None,
+            },
+        }]
+        with patch("backend.engine_manager.Path.is_file", return_value=True):
+            resumed = await self.manager.resume_transfer(KEY)
+        self.assertEqual(self.parts(), [
+            (["1.txt", "3.txt"], ["1.txt"], "interrupted"), (["2.txt"], [], "active"),
+        ])
+        # The device cannot be reached, but the saved data stays usable.
+        await self.finish(resumed, status="failed", error="lost")
+        part = self.manager.operations.find(operation_id)["parts"][resumed]
+        self.assertEqual(part["resume_keys"], [KEY])
+        with (
+            patch("backend.engine_manager.Path.exists", return_value=True),
+            patch("backend.engine_manager.Path.is_dir", return_value=False),
+            patch("backend.engine_manager.Path.is_file", return_value=True),
+        ):
+            await self.manager.retry_operation(operation_id, PEER)
+        self.assertEqual(sorted(self.parts()), [
+            (["1.txt"], ["1.txt"], "completed"), (["2.txt"], [], "active"),
+            (["3.txt"], [], "queued"),
+        ])
+
+    async def test_a_transfer_that_just_returned_to_the_queue_can_be_changed(self):
+        for action in ("cancel", "remove", "priority"):
+            with self.subTest(action=action):
+                self.open()
+                await self.queue.start()
+                self.announce()
+                (job_id, _), operation_id = await self.manager.send(
+                    [PEER, "b" * 64], ["C:/1.txt"], []
+                )
+                self.queue.worker.cancel()
+                task = self.queue.running.pop(job_id)
+                del self.manager.processes[job_id]
+                self.queue.returned.append(task)
+                if action == "cancel":
+                    await self.manager.cancel_operation(operation_id)
+                    self.assertFalse(self.queue.tasks)
+                elif action == "remove":
+                    await self.manager.remove_queued(job_id)
+                    self.assertNotIn(job_id, [item["id"] for item in self.queue.tasks])
+                else:
+                    await self.manager.prioritize_queued(job_id, "high")
+                    self.assertEqual(self.queue.find(job_id)["priority"], "high")
+                self.assertFalse(self.queue.returned)
+                await self.manager.clear_queue()
+
+    async def test_the_last_state_of_an_operation_is_the_one_that_is_saved(self):
+        _, operation_id = await self.start_operation("1.txt")
+        operation = self.manager.operations.find(operation_id)
+        save = self.database.save_operation
+        delays = iter((0.2, 0))
+
+        def slow(saved):
+            time.sleep(next(delays))
+            save(saved)
+
+        with patch.object(self.database, "save_operation", side_effect=slow):
+            first = asyncio.create_task(self.manager.operations.save(operation))
+            await asyncio.sleep(0.05)
+            operation["label"] = "changed"
+            await asyncio.gather(first, self.manager.operations.save(operation))
+        self.assertEqual(self.database.load_operations()[0]["label"], "changed")
+
+    async def test_an_accepted_transfer_survives_a_storage_error(self):
+        self.announce()
+        save = self.database.save_queue
+        with patch.object(
+            self.database, "save_queue", side_effect=[None, sqlite3.OperationalError("full")]
+        ) as saved:
+            with self.assertLogs("backend.transfer_queue"):
+                (job_id,), _ = await self.manager.send([PEER], ["C:/1.txt"], [])
+            save(saved.call_args_list[0].args[0])
+        self.assertFalse(self.manager.processes)
+        self.assertEqual([task["id"] for task in self.queue.tasks], [job_id])
+        self.assertTrue(self.queue.changed.is_set())
+        await self.advance()
+        self.assertIn(job_id, self.manager.processes)
+
+    async def test_a_retry_that_finds_no_place_can_be_repeated(self):
+        job_id, operation_id = await self.start_operation("1.txt")
+        await self.finish(job_id, status="failed", error="lost")
+        with (
+            patch("backend.engine_manager.Path.exists", return_value=True),
+            patch("backend.engine_manager.Path.is_dir", return_value=False),
+        ):
+            with patch("backend.transfer_queue.QUEUE_LIMIT", 1), self.assertRaises(RuntimeError):
+                await self.manager.retry_operation(operation_id, PEER)
+            self.assertEqual(self.parts(), [(["1.txt"], [], "failed")])
+            await self.manager.retry_operation(operation_id, PEER)
+        self.assertEqual(self.parts(), [(["1.txt"], [], "active")])
 
     async def test_clearing_the_queue_keeps_paused_and_active_transfers(self):
         self.announce()

@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import sqlite3
+import time
 import unittest
 from contextlib import closing
 from pathlib import Path
@@ -160,6 +161,57 @@ class ProfileTests(unittest.IsolatedAsyncioTestCase):
 
         self.manager.jobs["server"]["stop_requested"] = True
         self.assertEqual((await self.offer(30, 10))["status"], "pending")
+
+    async def test_auto_accept_ignores_requests_that_ended_meanwhile(self):
+        manager = self.manager
+        decisions = manager.bridge.send_decision
+        await manager.change_profile(PEER, {"auto_accept": True})
+
+        def ending(event):
+            async def objection(*_):
+                await manager.handle_event("server", event)
+            return objection
+
+        for number, event in enumerate((
+            {"event": "request_closed", "request_id": 1, "decision": "expired"},
+            {"event": "session_finished", "session_id": 2, "cancelled": True, "paused": False},
+        ), 1):
+            with self.subTest(event=event), patch.object(
+                manager.incoming, "objection", ending(event)
+            ):
+                try:
+                    await self.offer(number, 10)
+                except KeyError:
+                    # The request is gone.
+                    pass
+        decisions.assert_not_awaited()
+
+        # An answer that cannot be delivered leaves the request to the user.
+        decisions.side_effect = OSError("closed")
+        with self.assertLogs("backend.incoming"):
+            self.assertEqual((await self.offer(3, 10))["status"], "pending")
+        with self.assertRaises(OSError):
+            await manager.approve_request("server:3", True)
+        self.assertEqual(manager.pending_requests["server:3"]["status"], "pending")
+        self.assertFalse(manager.incoming.reserved)
+        self.assertFalse(manager.snapshot()["auto_accepted"])
+
+    async def test_an_unreachable_folder_does_not_block_the_manager(self):
+        manager = self.manager
+        await manager.change_profile(PEER, {"auto_accept": True})
+
+        def stuck(_):
+            time.sleep(0.5)
+            return 1, 10 ** 15
+
+        with (
+            patch.object(incoming, "space_on_volume", side_effect=stuck),
+            patch.object(incoming, "STORAGE_SECONDS", 0.05),
+        ):
+            request = await self.offer(1, 10)
+        self.assertEqual(request["status"], "pending")
+        self.assertIn("not available", request["notice"])
+        manager.bridge.send_decision.assert_not_awaited()
 
     async def test_a_device_has_its_own_directory(self):
         own = self.root / "From laptop"

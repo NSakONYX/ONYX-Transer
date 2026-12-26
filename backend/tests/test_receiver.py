@@ -19,7 +19,9 @@ from backend.security import DeviceSecurity
 from backend.tests.test_cancellation import read_exact, send_header
 from backend.tests.test_desktop import (
     allow_incoming,
+    client_tls,
     desktop,
+    port_is_free,
     receiver_job,
     request,
     wait_for,
@@ -28,18 +30,6 @@ from backend.tests.test_lan_pairing import eventually
 from backend.tests.test_pairing import identity_at, pair_request
 
 ADDRESS = ("127.0.0.1", 7878)
-
-
-def port_is_free():
-    with socket.socket() as probe:
-        if os.name != "nt":
-            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            # Windows permits a loopback bind next to the engine's wildcard one.
-            probe.bind(("0.0.0.0", ADDRESS[1]))
-        except OSError:
-            return False
-        return True
 
 
 def open_handles(pid):
@@ -58,7 +48,7 @@ def open_handles(pid):
 
 def client_context(profile, identity):
     """Connect to the receiver of a profile with another device's identity."""
-    context = ssl.create_default_context(cafile=str(profile / "security" / "ca.pem"))
+    context = client_tls(profile)
     context.load_cert_chain(identity.cert_path, identity.key_path)
     return context
 
@@ -145,9 +135,7 @@ class AutomaticReceiverTests(unittest.TestCase):
 
             with self.assertRaises((OSError, EOFError)):
                 read_exact(connect(), 1)
-            anonymous = ssl.create_default_context(
-                cafile=str(self.profile / "security" / "ca.pem")
-            )
+            anonymous = client_tls(self.profile)
             with self.assertRaises(OSError):
                 raw = socket.create_connection(ADDRESS, timeout=5)
                 with anonymous.wrap_socket(raw, server_hostname="onyx.invalid") as peer:

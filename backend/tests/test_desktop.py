@@ -24,6 +24,26 @@ from backend.config import ENGINE_PATH, PROJECT_ROOT
 from backend.database import Database
 
 
+def port_is_free():
+    with socket.socket() as probe:
+        if os.name != "nt":
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            # Windows permits a loopback bind next to the engine's wildcard one.
+            probe.bind(("0.0.0.0", 7878))
+        except OSError:
+            return False
+        return True
+
+
+def client_tls(profile):
+    """Trust the identity of a profile like the engine does. Python 3.13 and later would also
+    ask for certificate fields that ONYX identities do not have."""
+    context = ssl.create_default_context(cafile=str(profile / "security" / "ca.pem"))
+    context.verify_flags &= ~ssl.VERIFY_X509_STRICT
+    return context
+
+
 @contextmanager
 def desktop(profile, *, port=0, receive=False):
     """Run a backend. All profiles on a host share the receiver port, so tests
@@ -221,11 +241,8 @@ class ManagedBackendTests(unittest.TestCase):
 
     @unittest.skipUnless(ENGINE_PATH.is_file(), "Build the Rust transfer engine to test an incoming session")
     def test_shutdown_guard_preserves_incoming_transfer(self):
-        with socket.socket() as probe:
-            try:
-                probe.bind(("127.0.0.1", 7878))
-            except OSError:
-                self.skipTest("The receiver port is already in use")
+        if not port_is_free():
+            self.skipTest("The receiver port is already in use")
 
         profile = self.root / "receiving-profile"
         with desktop(profile) as (process, token, events):
@@ -239,7 +256,7 @@ class ManagedBackendTests(unittest.TestCase):
             allow_incoming(lambda *args, **options: request(port, token, *args, **options))
 
             security = profile / "security"
-            context = ssl.create_default_context(cafile=str(security / "ca.pem"))
+            context = client_tls(profile)
             context.load_cert_chain(security / "device.pem", security / "device.key")
             body = b"keep the active session"
             filename = b"test.txt"
@@ -263,11 +280,8 @@ class ManagedBackendTests(unittest.TestCase):
 
     @unittest.skipUnless(ENGINE_PATH.is_file(), "Build the transfer engine first")
     def test_paired_concurrent_sends_receive_decisions_and_disconnect(self):
-        with socket.socket() as probe:
-            try:
-                probe.bind(("127.0.0.1", 7878))
-            except OSError:
-                self.skipTest("The receiver port is already in use")
+        if not port_is_free():
+            self.skipTest("The receiver port is already in use")
 
         source = self.root / "source with spaces"
         source.mkdir()
@@ -422,9 +436,7 @@ class ManagedBackendTests(unittest.TestCase):
                 )
 
                 security = sender_profile / "security"
-                context = ssl.create_default_context(
-                    cafile=str(receiver_profile / "security" / "ca.pem")
-                )
+                context = client_tls(receiver_profile)
                 context.load_cert_chain(
                     security / "device.pem", security / "device.key"
                 )

@@ -3,7 +3,6 @@ import json
 import os
 import shutil
 import socket
-import ssl
 import struct
 import time
 import unittest
@@ -13,7 +12,7 @@ from backend.config import ENGINE_PATH
 from backend.security import DeviceSecurity
 from backend.tests import test_resume
 from backend.tests.test_cancellation import read_exact, tls_context
-from backend.tests.test_desktop import request, wait_for
+from backend.tests.test_desktop import client_tls, request, wait_for
 from backend.tests.test_resume import RECEIPT_PROTOCOL, RECEIVER_PORT, sever_after
 
 FOLDER_PROTOCOL = "onyx-folders/1"
@@ -297,7 +296,7 @@ class FolderTests(unittest.TestCase):
             saved = self.make_partial(api, data, transfer_id, body[:3000])
             self.assertEqual((saved["offset"], saved["files_done"]), (3000, 0))
 
-            alternate = ssl.create_default_context(cafile=str(self.profile / "security" / "ca.pem"))
+            alternate = client_tls(self.profile)
             alternate.load_cert_chain(other.cert_path, other.key_path)
             with self.wire_session(context=alternate) as peer:
                 self.assertEqual(self.offer(peer, data, transfer_id, resume=True), UNAVAILABLE)
@@ -475,7 +474,7 @@ class FolderTests(unittest.TestCase):
 
     def test_the_sender_can_cancel_and_an_older_receiver_is_recognized(self):
         source = self.make_folder("Sent")
-        with self.managed() as (api, websocket, _), socket.socket() as listener:
+        with self.managed() as (api, _, __), socket.socket() as listener:
             self.start_receiver(api)
             job, = self.send(api, [source])
             self.approval(api, source.name)

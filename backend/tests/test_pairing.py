@@ -13,6 +13,7 @@ from backend.security import AlreadyPairedError, DeviceSecurity
 from backend.tests.test_desktop import (
     allow_incoming,
     desktop,
+    port_is_free,
     receiver_job,
     request,
     wait_for,
@@ -120,11 +121,8 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
 @unittest.skipUnless(ENGINE_PATH.is_file(), "Build the Rust transfer engine first")
 class PairingTransferTests(unittest.TestCase):
     def test_tls_rejects_unpaired_and_revoked_peers_and_wrong_discovery_identity(self):
-        with socket.socket() as probe:
-            try:
-                probe.bind(("127.0.0.1", 7878))
-            except OSError:
-                self.skipTest("The receiver port is already in use")
+        if not port_is_free():
+            self.skipTest("The receiver port is already in use")
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

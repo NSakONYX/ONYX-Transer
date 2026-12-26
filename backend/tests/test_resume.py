@@ -2,7 +2,6 @@ import hashlib
 import json
 import select
 import socket
-import ssl
 import struct
 import threading
 import unittest
@@ -15,8 +14,15 @@ from websockets.sync.client import connect
 from backend.config import ENGINE_PATH
 from backend.security import DeviceSecurity
 from backend.tests.test_cancellation import read_exact, send_header, tls_context
-from backend.tests.test_desktop import allow_incoming, desktop, read_state, request, wait_for
-
+from backend.tests.test_desktop import (
+    allow_incoming,
+    client_tls,
+    desktop,
+    port_is_free,
+    read_state,
+    request,
+    wait_for,
+)
 
 BODY = bytes(range(251)) * 3000
 HASH = hashlib.sha256(BODY).digest()
@@ -91,11 +97,8 @@ class ResumeTests(unittest.TestCase):
                 yield api, websocket, port
 
     def start_receiver(self, api):
-        with socket.socket() as probe:
-            try:
-                probe.bind(("127.0.0.1", RECEIVER_PORT))
-            except OSError:
-                self.skipTest("The receiver port is already in use")
+        if not port_is_free():
+            self.skipTest("The receiver port is already in use")
         self.assertEqual(api("settings", {
             "device_name": "Receiver",
             "receive_directory": str(self.destination),
@@ -138,8 +141,8 @@ class ResumeTests(unittest.TestCase):
                     self.assertEqual(peer.recv(1), b"")
 
     @staticmethod
-    def offer(peer, filename, transfer_id, resume=False, *, digest=HASH, size=len(BODY)):
-        send_header(peer, filename, size)
+    def offer(peer, filename, transfer_id, resume=False, *, digest=HASH, size=None):
+        send_header(peer, filename, len(BODY) if size is None else size)
         peer.sendall(transfer_id + digest + bytes([resume]))
 
     def negotiate(self, peer):
@@ -230,6 +233,7 @@ class ResumeTests(unittest.TestCase):
         other.initialize()
         name, transfer_id = "published.bin", bytes([8]) * 16
         pending_name, pending_id = "verified.bin", bytes([10]) * 16
+        renamed_name, renamed_id = "renamed.bin", bytes([11]) * 16
         with self.managed() as (api, _, __):
             identity = other.identity()
             code, response = api("peers", {
@@ -242,9 +246,10 @@ class ResumeTests(unittest.TestCase):
             self.start_receiver(api)
             saved = self.make_partial(api, name, transfer_id)
             pending = self.make_partial(api, pending_name, pending_id)
+            renamed = self.make_partial(api, renamed_name, renamed_id)
 
         # Recreate the verified manifests before and after the publication step.
-        for item in (saved, pending):
+        for item in (saved, pending, renamed):
             part = next(self.destination.glob(f".onyx-*-{item['id']}.part"))
             part.write_bytes(BODY)
             manifest = self.profile / "resume" / f"{item['id']}.json"
@@ -254,6 +259,10 @@ class ResumeTests(unittest.TestCase):
         part = next(self.destination.glob(f".onyx-*-{saved['id']}.part"))
         destination = self.destination / name
         destination.write_bytes(BODY)
+        # Volumes without hard links only allow a rename.
+        renamed_part = next(self.destination.glob(f".onyx-*-{renamed['id']}.part"))
+        renamed_part.unlink()
+        (self.destination / renamed_name).write_bytes(BODY[:-1] + b"x")
         with self.managed() as (api, _, __):
             self.start_receiver(api)
             with self.wire_session(receipts=True) as peer:
@@ -263,7 +272,7 @@ class ResumeTests(unittest.TestCase):
 
             destination.unlink()
             destination.hardlink_to(part)
-            alternate = ssl.create_default_context(cafile=str(self.profile / "security" / "ca.pem"))
+            alternate = client_tls(self.profile)
             alternate.load_cert_chain(other.cert_path, other.key_path)
             with self.wire_session(context=alternate, receipts=True) as peer:
                 self.offer(peer, name, transfer_id, resume=True)
@@ -298,8 +307,17 @@ class ResumeTests(unittest.TestCase):
                 peer.sendall(HASH)
                 self.assertEqual(read_exact(peer, 1), b"\x02")
             wait_for(lambda: api("history?status=completed")[1]["total"] == 2)
+            for content, status in ((None, b"\x00"), (BODY, b"\x02")):
+                if content is not None:
+                    (self.destination / renamed_name).write_bytes(content)
+                with self.wire_session(receipts=True) as peer:
+                    self.offer(peer, renamed_name, renamed_id, resume=True)
+                    self.assertEqual(read_exact(peer, 1), status)
+            wait_for(lambda: api("history?status=completed")[1]["total"] == 3)
             self.assertEqual(api("history?status=interrupted")[1]["total"], 0)
-        self.assertEqual({item.name for item in self.destination.iterdir()}, {name, pending_name})
+        self.assertEqual(
+            {item.name for item in self.destination.iterdir()}, {name, pending_name, renamed_name}
+        )
         self.assertEqual(destination.read_bytes(), BODY)
 
     def test_real_transfer_resumes_after_restart_and_rejects_changed_source(self):
@@ -415,7 +433,7 @@ class ResumeTests(unittest.TestCase):
             self.start_receiver(api)
             name, transfer_id = "bound.bin", bytes([2]) * 16
             self.make_partial(api, name, transfer_id)
-            alternate = ssl.create_default_context(cafile=str(self.profile / "security" / "ca.pem"))
+            alternate = client_tls(self.profile)
             alternate.load_cert_chain(other.cert_path, other.key_path)
             with self.wire_session(context=alternate) as peer:
                 self.offer(peer, name, transfer_id, resume=True)

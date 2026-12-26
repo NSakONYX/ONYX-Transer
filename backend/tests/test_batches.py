@@ -136,7 +136,8 @@ class BatchTests(unittest.TestCase):
                     moved["saved_name"], f"{folder.name} (2)" if folders else None
                 )
                 self.accept(api, moved)
-                wait_for(lambda: len(self.finished(api, "receive")) == len(files or [0, 0]))
+                count = len(files or [0, 0])
+                wait_for(lambda count=count: len(self.finished(api, "receive")) == count)
             self.assertEqual(
                 {row["filename"] for row in self.finished(api, "receive")},
                 {path.name, f"{folder.name} (2)"},

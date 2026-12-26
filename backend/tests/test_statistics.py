@@ -91,6 +91,19 @@ class StatisticsTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 get_statistics(self.database, "custom", first, last)
 
+    def test_a_custom_period_ends_today_and_can_start_anywhere(self):
+        self.save(1, direction="send", total_bytes=5)
+        today = datetime.now().astimezone().date()
+        result = get_statistics(
+            self.database, "custom", today - timedelta(days=2), date(9999, 12, 31)
+        )
+        self.assertEqual((len(result["series"]), result["totals"]["sent"]), (3, 5))
+        later = today + timedelta(days=30)
+        result = get_statistics(self.database, "custom", later, later)
+        self.assertEqual(result["totals"]["sent"], 0)
+        with self.assertRaises(ValueError):
+            get_statistics(self.database, "custom", date(1, 1, 1), today)
+
     def test_history_filters_and_sorting(self):
         self.save(1, peer_id=PEER, total_bytes=5, filename="b.txt")
         self.save(2, peer_id=PEER, total_bytes=9, filename="A.txt", mode="update", file_count=2)
@@ -116,11 +129,12 @@ class StatisticsTests(unittest.TestCase):
         self.save(1, filename='=HYPERLINK("x"), \u017b\u00f3\u0142\u0107.txt', resume_key=KEY,
                   peer_id=PEER, error="first\nsecond")
         self.save(2, filename="+cmd")
+        self.save(3, filename="\uff1dcmd")
         profiles = {PEER: {"alias": "@Studio"}}
         for file_format in ("csv", "json"):
             target = check_target(str(self.root / f"history.{file_format}"), file_format)
             self.assertEqual(
-                write_history(self.database.read_history(), target, file_format, profiles), 2
+                write_history(self.database.read_history(), target, file_format, profiles), 3
             )
             text = target.read_text(encoding="utf-8")
             self.assertNotIn(KEY, text)
@@ -129,10 +143,11 @@ class StatisticsTests(unittest.TestCase):
             rows = list(csv.DictReader(file))
         rows.sort(key=lambda item: item["filename"])
         self.assertEqual(rows[0]["filename"], "'+cmd")
+        self.assertEqual(rows[2]["filename"], "'\uff1dcmd")
         self.assertEqual(rows[1]["filename"], '\'=HYPERLINK("x"), \u017b\u00f3\u0142\u0107.txt')
         self.assertEqual((rows[1]["device_alias"], rows[1]["error"]), ("'@Studio", "first\nsecond"))
         exported = json.loads((self.root / "history.json").read_text(encoding="utf-8"))
-        self.assertEqual(len(exported["transfers"]), 2)
+        self.assertEqual(len(exported["transfers"]), 3)
         self.assertEqual({path.name for path in self.root.glob("tmp*")}, set())
         for path in ("history.csv", str(self.root / "x.txt"), str(self.root / "none" / "x.csv")):
             with self.assertRaises(ValueError):

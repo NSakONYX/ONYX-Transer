@@ -14,7 +14,9 @@ from websockets.sync.client import connect
 from backend.config import ENGINE_PATH
 from backend.tests.test_desktop import (
     allow_incoming,
+    client_tls,
     desktop,
+    port_is_free,
     read_state,
     request,
     wait_for,
@@ -28,7 +30,7 @@ def tls_context(profile, *, server=False):
         context.verify_mode = ssl.CERT_REQUIRED
         context.load_verify_locations(cafile=str(security / "ca.pem"))
     else:
-        context = ssl.create_default_context(cafile=str(security / "ca.pem"))
+        context = client_tls(profile)
     context.load_cert_chain(security / "device.pem", security / "device.key")
     context.minimum_version = ssl.TLSVersion.TLSv1_3
     return context
@@ -72,11 +74,8 @@ class CancellationTests(unittest.TestCase):
                 yield api, websocket, port
 
     def start_receiver(self, api):
-        with socket.socket() as probe:
-            try:
-                probe.bind(("127.0.0.1", 7878))
-            except OSError:
-                self.skipTest("The receiver port is already in use")
+        if not port_is_free():
+            self.skipTest("The receiver port is already in use")
 
         destination = self.root / "received"
         self.assertEqual(api("settings", {
@@ -236,7 +235,7 @@ class CancellationTests(unittest.TestCase):
                         self.assertEqual(read_exact(peer, 1), b"\x01")
                         self.assertEqual(read_exact(peer, 1024), bytes(1024))
 
-                    transfer = wait_for(lambda: next((
+                    transfer = wait_for(lambda filename=filename, waiting=waiting: next((
                         item for item in api("transfers")[1] if item["filename"] == filename
                         and item["status"] == "active" and item["awaiting_receiver"] == waiting
                     ), None))
@@ -244,7 +243,7 @@ class CancellationTests(unittest.TestCase):
                         api(f"sessions/{transfer['session_id']}/cancel", method="POST")[0], 202
                     )
                     try:
-                        self.websocket_state(websocket, lambda state: any(
+                        self.websocket_state(websocket, lambda state, transfer=transfer: any(
                             item["id"] == transfer["id"] and item["status"] == "cancelled"
                             for item in state["transfers"]
                         ))
@@ -252,7 +251,7 @@ class CancellationTests(unittest.TestCase):
                         error.add_note(repr(api("state")[1]))
                         raise
                     # The peer never sends Complete; cancellation must unblock the engine.
-                    wait_for(lambda: any(
+                    wait_for(lambda response=response: any(
                         job["id"] == response["job_id"] and job["status"] == "cancelled"
                         for job in api("state")[1]["jobs"]
                     ))
