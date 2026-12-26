@@ -4,7 +4,7 @@ import { speedsOf } from "../services/speeds.ts";
 const WIDTH = 300;
 const HEIGHT = 44;
 
-/** The speed of the last minute. It only draws again with the numbers beside it. */
+/** The speed of the last three minutes. It only draws again with the numbers beside it. */
 export function SpeedChart({ id }: { id: string }) {
   const samples = speedsOf(id);
   if (samples.length < 3) return null;
@@ -15,7 +15,7 @@ export function SpeedChart({ id }: { id: string }) {
   });
   return (
     <figure className="speed-chart">
-      <figcaption><span>Speed of the last {samples.length} s</span><span>Highest {formatSpeed(highest)}</span></figcaption>
+      <figcaption><span>Speed of the last {samples.length < 90 ? `${samples.length} s` : `${Math.round(samples.length / 60)} min`}</span><span>Highest {formatSpeed(highest)}</span></figcaption>
       <svg viewBox={`0 0 ${WIDTH} ${HEIGHT}`} preserveAspectRatio="none" aria-hidden="true">
         <polygon points={`0,${HEIGHT} ${points.join(" ")} ${WIDTH},${HEIGHT}`} />
         <polyline points={points.join(" ")} vectorEffect="non-scaling-stroke" />

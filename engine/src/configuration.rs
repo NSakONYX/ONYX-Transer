@@ -17,6 +17,7 @@ static CURRENT: LazyLock<Mutex<Configuration>> = LazyLock::new(|| {
             .map_or_else(|| PathBuf::from("received"), PathBuf::from),
         // The first use of the limit reads it from the environment.
         bandwidth_limit: None,
+        opposite_limit: None,
     })
 });
 
@@ -27,6 +28,10 @@ pub struct Configuration {
     /// Bytes per second in the direction of this process.
     #[serde(default)]
     pub bandwidth_limit: Option<u64>,
+    /// For a process that can also do the opposite, like a speed test. Zero stands for no
+    /// limit, and a missing value for the limit above.
+    #[serde(default)]
+    pub opposite_limit: Option<u64>,
 }
 
 fn lock() -> MutexGuard<'static, Configuration> {
@@ -38,7 +43,11 @@ pub fn current() -> Configuration {
 }
 
 pub fn replace(configuration: Configuration) {
-    bandwidth::set_limit(configuration.bandwidth_limit);
+    // Only the receiver of the desktop gets settings while it runs and does both.
+    match configuration.opposite_limit {
+        Some(send) => bandwidth::set_limits(Some(send), configuration.bandwidth_limit),
+        None => bandwidth::set_limit(configuration.bandwidth_limit),
+    }
     *lock() = configuration;
 }
 

@@ -2,7 +2,7 @@ import { useId, useState } from "react";
 import { Users, X } from "lucide-react";
 import { useAction } from "../../hooks/useAction";
 import { backendApi } from "../../services/backend";
-import { formatProgress } from "../../services/format";
+import { formatFiles, formatProgress } from "../../services/format";
 import { isUnfinished, operationNote, queueNote, recipientProgress, transferStatus } from "../../services/transfers";
 import type { SpeedLog } from "../../services/speed";
 import type { Operation, OperationPart, Snapshot } from "../../types/backend";
@@ -90,6 +90,7 @@ export function OperationRow({ operation, snapshot, names, online, speeds }: {
                       </div>
                       {queued && <span className="field-note">{queueNote(queued)}</span>}
                       {part.error && <p className="error-text">{part.error}</p>}
+                      {part.skipped > 0 && <span className="field-note">{formatFiles(part.skipped)} not wanted by the receiver</span>}
                     </li>
                   ))}
               </ul>

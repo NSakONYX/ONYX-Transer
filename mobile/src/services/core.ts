@@ -1,5 +1,6 @@
 /** The interface of the Rust side. It does all the work, and the page only shows its state. */
 import { Channel, invoke } from "@tauri-apps/api/core";
+import type { Excluded, FileRequest, IntegrityReport, LinkState, Organize, Rules, Selected, Steps } from "../../../frontend/src/types/backend.ts";
 
 export type Theme = "onyx" | "dark" | "light";
 export type SaveTarget = { kind: "downloads" } | { kind: "folder"; uri: string; label: string };
@@ -17,6 +18,8 @@ export interface Settings {
   /** Bytes per second. */
   send_limit: number | null;
   receive_limit: number | null;
+  /** Subfolders for received files. */
+  organize: Organize;
 }
 
 /** What the user has decided about a paired device. */
@@ -27,6 +30,10 @@ export interface Profile {
   save_target: SaveTarget | null;
   auto_accept: boolean;
   auto_accept_limit: number;
+  /** "none" follows the settings, and "off" means no subfolders. */
+  organize: "off" | Organize;
+  /** Whether the device can run speed tests with this phone. */
+  link_tests: "ask" | "always" | "never";
 }
 
 export interface Device {
@@ -41,6 +48,8 @@ export interface Device {
   pairing_available: boolean | null;
   pairing_unconfirmed: boolean;
   address?: string;
+  /** When it has last proven its identity. */
+  last_contact?: string;
   /** Only paired devices have one. */
   profile?: Profile;
 }
@@ -83,6 +92,8 @@ export interface SelectedFolder {
   skipped: number;
   /** The first of them. */
   skipped_entries: { path: string; reason: string }[];
+  /** What the rules leave out. */
+  excluded?: Excluded;
   error?: string;
 }
 
@@ -93,14 +104,23 @@ export interface SelectedFile {
   folder?: SelectedFolder;
 }
 
+export interface OfferedFile {
+  name: string;
+  bytes: number;
+  /** Where it is saved below the target, or nothing. */
+  subfolder: string;
+}
+
 export interface IncomingRequest {
   id: number;
   peer_id: string;
   peer_name: string;
   /** Only the folder itself if it is one. */
-  files: { name: string; bytes: number }[];
+  files: OfferedFile[];
   folder?: { files: number; update: boolean };
   total_bytes: number;
+  /** The user can accept some of the files. */
+  selectable: boolean;
   resuming: boolean;
   expires_at: string;
   answered: boolean;
@@ -120,14 +140,27 @@ export interface TransferFile {
   name: string;
   bytes: number;
   transferred: number;
-  status: "pending" | "active" | "partial" | "received" | "unsaved" | "done" | "failed";
+  status: "pending" | "active" | "partial" | "received" | "unsaved" | "done" | "failed" | "skipped";
   sha256?: string;
   uri?: string;
-  folder?: { files: number; files_done: number; skipped: number; update: boolean; unchanged?: number };
+  folder?: {
+    files: number;
+    files_done: number;
+    skipped: number;
+    update: boolean;
+    unchanged?: number;
+    /** What the earlier copy already had. */
+    reused_bytes?: number;
+    rules?: Rules;
+    excluded_files?: number;
+    excluded_bytes?: number;
+  };
+  /** Where it is saved below the save location. */
+  subfolder?: string;
 }
 
 export interface Phase {
-  name: "analysing" | "copying" | "verifying" | "saving";
+  name: "hashing" | "analysing" | "copying" | "verifying" | "saving";
   done: number;
   /** Zero if it is not known. */
   total: number;
@@ -159,6 +192,42 @@ export interface Transfer {
   auto_accepted: boolean;
   /** Something about a completed transfer that the user should know. */
   notice?: string;
+  steps?: Steps;
+  saving_ms: number;
+  queued_ms: number;
+  /** How often it continued after an interruption. */
+  resumes: number;
+  /** Only a part of the files was accepted. */
+  selected?: Selected;
+  /** The last comparison with the digests of the transfer. */
+  integrity?: { checked_at: string; report: IntegrityReport };
+}
+
+export interface PresetSource {
+  name: string;
+  folder: boolean;
+}
+
+export type Preset = { id: string; name: string } & (
+  | { kind: "exclusions"; content: Rules }
+  | { kind: "transfer"; content: { recipients: string[]; sources: PresetSource[]; update: boolean; exclusions: Rules } }
+);
+
+/** What a preset could prepare. */
+export interface Prepared {
+  recipients: string[];
+  update: boolean;
+  /** The names of what the app cannot read any more. */
+  missing: string[];
+}
+
+/** What Android tells about the network. Unknown values are missing. */
+export interface NetworkInfo {
+  kind: "wifi" | "ethernet" | null;
+  megahertz: number | null;
+  /** The nominal speeds of the Wi-Fi in Mbit/s. */
+  send_mbps: number | null;
+  receive_mbps: number | null;
 }
 
 /** The part of a running transfer that changes all the time. */
@@ -202,9 +271,17 @@ export interface State {
   connection?: Connection;
   pairing: { sessions: PairingSession[]; results: PairingResult[] };
   selection: SelectedFile[];
+  /** What the selected folders leave out. */
+  exclusions: Rules;
   /** Files of another app that wait for a decision. */
   shared?: { count: number; name: string };
   requests: IncomingRequest[];
+  /** What paired devices ask for, and what this phone has asked for. */
+  file_requests: FileRequest[];
+  link: LinkState;
+  presets: Preset[];
+  /** Only while a comparison is running. */
+  integrity?: { transfer_id: string; done_bytes: number; total_bytes: number };
   transfers: Transfer[];
 }
 
@@ -212,7 +289,7 @@ export type Update =
   | { type: "state"; state: State }
   | { type: "progress"; transfers: Progress[] }
   | { type: "shared"; added: number; refused: number; denied: number }
-  /** A notification leads to this: `request:…`, `transfer:…`, `pairing` or `selection`. */
+  /** A notification leads to this: `request:…`, `transfer:…`, `link:…`, `file-request:…`, `pairing` or `selection`. */
   | { type: "open"; target: string }
   | { type: "broken"; message: string };
 
@@ -245,13 +322,37 @@ export const core = {
   pickSourceFolder: () => invoke<void>("pick_source_folder"),
   answerShare: (action: "add" | "replace" | "forget") => invoke<{ refused: number }>("answer_share", { action }),
   deselect: (id?: number) => invoke<void>("deselect", { id }),
-  send: (fingerprint: string, update: boolean) => invoke<void>("send", { fingerprint, update }),
+  setExclusions: (rules: Rules) => invoke<void>("set_exclusions", { rules }),
+  /** Every device gets a transfer of its own. */
+  send: (recipients: string[], update: boolean) => invoke<void>("send", { recipients, update }),
   resend: (id: string) => invoke<{ added: number; missing: string[] }>("resend", { id }),
   pause: (id: string) => invoke<void>("pause", { id }),
   resume: (id: string) => invoke<void>("resume", { id }),
   cancel: (id: string) => invoke<void>("cancel", { id }),
   saveAgain: (id: string) => invoke<void>("save_again", { id }),
-  answer: (id: number, accept: boolean) => invoke<void>("answer", { id, accept }),
+  /** Accept everything, or only the files with these positions. */
+  answer: (id: number, accept: boolean, files?: number[]) => invoke<void>("answer", { id, accept, files }),
+  saveExclusions: (name: string, rules: Rules) => invoke<void>("save_exclusions", { name, rules }),
+  saveTransfer: (name: string, recipients: string[], update: boolean) => invoke<void>("save_transfer", { name, recipients, update }),
+  renamePreset: (id: string, name: string) => invoke<void>("rename_preset", { id, name }),
+  deletePreset: (id: string) => invoke<void>("delete_preset", { id }),
+  usePreset: (id: string) => invoke<Prepared>("use_preset", { id }),
+  requestFiles: (fingerprint: string, text: string) => invoke<void>("request_files", { fingerprint, text }),
+  cancelFileRequest: (id: string) => invoke<void>("cancel_file_request", { id }),
+  declineFileRequest: (id: string) => invoke<void>("decline_file_request", { id }),
+  answerFileRequest: (id: string, update: boolean) => invoke<void>("answer_file_request", { id, update }),
+  dismissFileRequest: ({ direction, id }: FileRequest) => invoke<void>("dismiss_file_request", { direction, id }),
+  checkLink: (fingerprint: string, test: boolean) => invoke<void>("check_link", { fingerprint, test }),
+  cancelLinkCheck: () => invoke<void>("cancel_link_check"),
+  answerLinkRequest: (id: string, accept: boolean) => invoke<void>("answer_link_request", { id, accept }),
+  stopServing: () => invoke<void>("stop_serving"),
+  testStorage: () => invoke<void>("test_storage"),
+  cancelStorageTest: () => invoke<void>("cancel_storage_test"),
+  saveLinkReport: (fingerprint: string, json: boolean, anonymous: boolean) =>
+    invoke<{ uri: string; name: string }>("save_link_report", { fingerprint, json, anonymous }),
+  verify: (id: string) => invoke<void>("verify", { id }),
+  cancelVerify: () => invoke<void>("cancel_verify"),
+  network: () => invoke<NetworkInfo>("get_network"),
   pair: (fingerprint: string) => invoke<void>("pair", { fingerprint }),
   answerPairing: (id: string, action: PairingAction, code?: string) =>
     invoke<void>("answer_pairing", { id, action, code }),

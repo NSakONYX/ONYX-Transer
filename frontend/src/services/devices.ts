@@ -29,7 +29,7 @@ export function newProfile(fingerprint: string): DeviceProfile {
   return {
     fingerprint, alias: null, favorite: false, receive_directory: null, organize: "none",
     auto_accept: false, auto_accept_limit: null, priority: "normal",
-    address: null, last_seen: null, paired_at: null, folder_updates: null,
+    address: null, last_seen: null, paired_at: null, folder_updates: null, link_tests: "ask",
   };
 }
 

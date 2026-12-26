@@ -24,9 +24,13 @@ const HORIZON: Duration = Duration::from_secs(3);
 /// Bytes per second for sending and for receiving, or zero without a limit. A process of
 /// the desktop does only one of the two.
 static LIMITS: LazyLock<[AtomicU64; 2]> = LazyLock::new(|| {
-    let limit = std::env::var("ONYX_BANDWIDTH_LIMIT").ok();
-    let limit = limit.and_then(|limit| limit.parse().ok()).unwrap_or(0);
-    [AtomicU64::new(limit), AtomicU64::new(limit)]
+    let read = |name| std::env::var(name).ok().and_then(|limit| limit.parse().ok());
+    let limit = read("ONYX_BANDWIDTH_LIMIT").unwrap_or(0);
+    // Only processes that can do both need two values.
+    [
+        AtomicU64::new(read("ONYX_SEND_LIMIT").unwrap_or(limit)),
+        AtomicU64::new(read("ONYX_RECEIVE_LIMIT").unwrap_or(limit)),
+    ]
 });
 
 fn limit(direction: Direction) -> &'static AtomicU64 {
@@ -34,6 +38,14 @@ fn limit(direction: Direction) -> &'static AtomicU64 {
         Direction::Send => &LIMITS[0],
         Direction::Receive => &LIMITS[1],
     }
+}
+
+/// The limits for sending and for receiving, if there are any.
+pub fn limits() -> [Option<u64>; 2] {
+    [Direction::Send, Direction::Receive].map(|direction| {
+        let limit = limit(direction).load(Ordering::Relaxed);
+        (limit != 0).then_some(limit)
+    })
 }
 
 /// Active transfers follow a change within moments.

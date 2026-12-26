@@ -1,13 +1,16 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
-  BackendView, CancelReceipt, DeviceGroup, DeviceProfile, FolderVersion, GroupRequest, History, HistoryDevice,
-  HistoryFilter, HistoryPage, HistorySource, IdentityPreview, NotificationPermission, PairingAction, Peer, Priority,
-  ProfileChanges, SelectedFile, SendReceipt, SendRequest, Settings, SettingsResult, Statistics, StatisticsQuery,
+  BackendView, CancelReceipt, DeviceGroup, DeviceProfile, FileRequest, FolderVersion, GroupRequest, History, HistoryDevice,
+  HistoryFilter, HistoryPage, HistorySource, IdentityPreview, NotificationPermission, PairingAction, Peer, Preset,
+  PresetRequest, Priority, ProfileChanges, RequestedFiles, Rules, SelectedFile, SendReceipt, SendRequest, Settings,
+  SettingsResult, Statistics, StatisticsQuery,
 } from "../types/backend";
 
 export const backendApi = {
-  inspectFiles: (paths: string[]) => invoke<SelectedFile[]>("inspect_files", { paths }),
+  /** The rules only apply to folders. */
+  inspectFiles: (paths: string[], exclusions: Rules | null = null) =>
+    invoke<SelectedFile[]>("inspect_files", { paths, exclusions }),
   send: (request: SendRequest) => invoke<SendReceipt>("send_files", { request }),
   cancelSession: (id: string) => invoke<CancelReceipt>("cancel_session", { id }),
   pauseSession: (id: string) => invoke<void>("pause_session", { id }),
@@ -60,11 +63,33 @@ export const backendApi = {
   updateSettings: (settings: Settings) => invoke<SettingsResult>("update_settings", { settings }),
   restartReceiver: () => invoke<void>("restart_receiver"),
   discover: () => invoke<void>("discover_devices"),
-  /** The base is the local folder that a Smart Folder Update compares with. */
-  decide: (id: string, accept: boolean, base: string | null = null) =>
-    invoke<void>("decide_request", { id, accept, base }),
+  /** The base is the local folder that a Smart Folder Update compares with. The files are the
+   * numbers of the wanted ones, if the user does not want all of them. */
+  decide: (id: string, accept: boolean, base: string | null = null, files: number[] | null = null) =>
+    invoke<void>("decide_request", { id, accept, base, files }),
   folderVersions: (id: string) => invoke<FolderVersion[]>("get_folder_versions", { id }),
   changeLocation: (id: string, directory: string) => invoke<void>("change_request_location", { id, directory }),
+  /** The state reports the progress and the result. */
+  checkLink: (fingerprint: string, test: boolean) => invoke<void>("check_link", { fingerprint, test }),
+  cancelLink: (fingerprint: string) => invoke<void>("cancel_link", { fingerprint }),
+  /** Returns whether a file was written. */
+  exportLinkReport: (fingerprint: string, format: "txt" | "json", anonymous: boolean) =>
+    invoke<boolean>("export_link_report", { fingerprint, format, anonymous }),
+  decideLinkRequest: (id: string, accept: boolean) => invoke<void>("decide_link_request", { id, accept }),
+  stopLinkServing: () => invoke<void>("stop_link_serving"),
+  startLocalTest: () => invoke<void>("start_local_test"),
+  cancelLocalTest: () => invoke<void>("cancel_local_test"),
+  createFileRequest: (peerId: string, text: string) => invoke<void>("create_file_request", { peerId, text }),
+  cancelFileRequest: (id: string) => invoke<void>("cancel_file_request", { id }),
+  declineFileRequest: (id: string) => invoke<void>("decline_file_request", { id }),
+  sendForRequest: (id: string, files: RequestedFiles) => invoke<void>("send_for_request", { id, files }),
+  dismissFileRequest: ({ direction, id }: Pick<FileRequest, "direction" | "id">) =>
+    invoke<void>("dismiss_file_request", { direction, id }),
+  verifyTransfer: (id: string) => invoke<void>("verify_transfer", { id }),
+  cancelVerification: () => invoke<void>("cancel_verification"),
+  dismissVerification: () => invoke<void>("dismiss_verification"),
+  savePreset: (preset: PresetRequest) => invoke<Preset>("save_preset", { preset }),
+  deletePreset: (id: string) => invoke<void>("delete_preset", { id }),
   openLocation: (id: string) => invoke<"item" | "directory">("open_location", { id }),
 };
 

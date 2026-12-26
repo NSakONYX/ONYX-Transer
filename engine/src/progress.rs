@@ -146,7 +146,11 @@ impl<'a> PhaseProgress<'a> {
     }
 
     pub fn advance(&mut self, bytes: u64) {
+        // Parts are counted by their usual size, and the last one is smaller.
         self.done += bytes;
+        if self.total != 0 {
+            self.done = self.done.min(self.total);
+        }
         if self.last_update.elapsed() >= UPDATE_INTERVAL {
             self.display();
             self.last_update = Instant::now();

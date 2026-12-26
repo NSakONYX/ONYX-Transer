@@ -3,10 +3,11 @@
 Both run in network namespaces of their own, so they never meet an installed application and
 can use the usual ports. This needs root on Linux and:
 
-    interop.py <desktop repository> <engine> <console example> [work directory]
+    interop.py <desktop repository> <engine> <console example> [work directory] [--features]
 
 The desktop repository can be an exported release. The interpreter that runs this script also
-runs the desktop backend and needs its requirements.
+runs the desktop backend and needs its requirements. With `--features`, only connection
+checks, requests for files and the choice of files are tested.
 """
 
 import hashlib
@@ -26,6 +27,8 @@ PC, PHONE = "onyx-test-pc", "onyx-test-phone"
 PC_IP, PHONE_IP = "192.168.177.1", "192.168.177.2"
 TOKEN = "interop"
 MIB = 1024 * 1024
+# A device answers the next speed test of another one only after ten seconds.
+BREAK = 11
 
 
 def run(*command):
@@ -132,9 +135,9 @@ class Desktop:
         return wait("request on the desktop", lambda: next(
             (r for r in self.state()["pending_requests"] if r.get("status") != "responded"), None))
 
-    def answer(self, accept, base=None):
+    def answer(self, accept, base=None, files=None):
         request = self.request()
-        decision = {"accept": accept} | ({"base": str(base)} if base else {})
+        decision = {"accept": accept} | ({"base": str(base)} if base else {}) | ({"files": files} if files else {})
         self.call("POST", f"requests/{request['id']}/decision", decision)
         return request
 
@@ -206,10 +209,22 @@ class Phone:
         return wait("request on the phone", lambda: next(
             (r for r in self.state()["requests"] if not r["answered"]), None))
 
-    def answer(self, accept):
+    def answer(self, accept, files=None):
         request = self.request()
-        self.call("answer", id=request["id"], accept=accept)
+        self.call("answer", id=request["id"], accept=accept, files=files)
         return request
+
+    def checked(self, fingerprint, test):
+        """Check the connection and return the result."""
+        self.call("check_link", fingerprint=fingerprint, test=test)
+        return lambda: wait("link check on the phone", lambda: (link := self.state()["link"])
+            and not link["current"] and next(r for r in link["results"] if r["peer_id"] == fingerprint))
+
+    def verified(self, id):
+        """Compare a transfer of the history with its digests."""
+        self.call("verify", id=id)
+        wait("comparison", lambda: "integrity" not in self.state())
+        return next(t for t in self.call("history") if t["id"] == id)["integrity"]["report"]
 
     def finished(self, status):
         """Wait until nothing is left to do, and return the last finished transfer."""
@@ -256,9 +271,162 @@ def pair_from_desktop(desktop, phone):
     phone.pairing("success")
 
 
+def file_request(device, direction, status):
+    return wait(f"{direction} request {status}", lambda: next(
+        (r for r in device.state()["file_requests"] if (r["direction"], r["status"]) == (direction, status)), None))
+
+
+def older_desktop(desktop, phone, step, files):
+    """A desktop without the new protocols keeps everything that it had."""
+    step("a check recognizes the older desktop")
+    result = phone.checked(desktop.id, True)()
+    assert result["report"]["problem"]["code"] == "older_version" and result["speed"] is None, result
+
+    step("the older desktop cannot be asked for files")
+    phone.call("request_files", fingerprint=desktop.id, text="photos")
+    print("   ", file_request(phone, "outgoing", "failed")["error"])
+
+    step("several files of the older desktop come without a choice")
+    desktop.send(phone.id, *files)
+    request = phone.answer(True)
+    assert not request["selectable"] and len(request["files"]) == len(files), request
+    assert "selected" not in phone.finished("completed")
+
+
+def new_features(desktop, phone, step, files, folder):
+    received = sorted(path.name for path in phone.downloads.iterdir())
+    step("connection check, then a speed test that the desktop allows")
+    result = phone.checked(desktop.id, False)()
+    assert (result["report"]["problem"], result["report"]["remote"]["platform"]) == (None, "linux"), result
+    question = lambda device: wait("question about a test", lambda: next(iter(device.state()["link"]["requests"]), None))
+    allow = lambda accept: desktop.call("POST", f"link-requests/{question(desktop)['id']}/decision", {"accept": accept})
+    finish = phone.checked(desktop.id, True)
+    allow(True)
+    result = finish()
+    speed = result["speed"]
+    assert result["report"]["problem"] is None and speed["latency"]["median_ms"] > 0, result
+    for direction in ("upload", "download"):
+        assert 0 < speed[direction]["average_bps"] <= speed[direction]["peak_bps"], speed
+        print(f"    {direction} {speed[direction]['average_bps'] / MIB:.0f} MiB/s")
+
+    step("the desktop wants a break, then the phone cancels a test, and the desktop declines one")
+    refused = lambda: phone.checked(desktop.id, True)()["report"]["problem"]["code"]
+    assert refused() == "too_soon"
+    time.sleep(BREAK)
+    finish = phone.checked(desktop.id, True)
+    question(desktop)
+    phone.call("cancel_link")
+    assert finish()["report"]["problem"]["code"] == "cancelled"
+    wait("the question ends", lambda: not desktop.state()["link"]["requests"])
+    time.sleep(BREAK)
+    finish = phone.checked(desktop.id, True)
+    allow(False)
+    assert finish()["report"]["problem"]["code"] == "declined"
+
+    step("the desktop tests the phone, which then forbids it")
+    def checks():
+        return [r for r in desktop.state()["link"]["results"] if r["peer_id"] == phone.id]
+    def test_phone():
+        before = checks()
+        desktop.call("POST", f"peers/{phone.id}/link", {"test": True})
+        return lambda: wait("link check on the desktop", lambda: (after := checks()) != before and after)[0]
+    finish = test_phone()
+    phone.call("answer_link", id=question(phone)["id"], accept=True)
+    result = finish()
+    assert result["report"]["problem"] is None and result["speed"]["upload"]["average_bps"] > 0, result
+    profile = phone.device(desktop.id)["profile"]
+    phone.call("profile", fingerprint=desktop.id, profile=profile | {"link_tests": "never"})
+    time.sleep(BREAK)
+    assert test_phone()()["report"]["problem"]["code"] == "declined"
+    phone.call("profile", fingerprint=desktop.id, profile=profile)
+    # Test data is never saved.
+    assert sorted(path.name for path in phone.downloads.iterdir()) == received
+    assert not desktop.received.exists() or not list(desktop.received.iterdir())
+
+    step("phone asks for files, and the desktop sends one")
+    phone.call("request_files", fingerprint=desktop.id, text="The contract, please")
+    request = file_request(desktop, "incoming", "pending")
+    assert request["text"] == "The contract, please" and not phone.state()["requests"], request
+    desktop.call("POST", f"file-requests/{request['id']}/send", {"files": [str(files[0])], "folders": []})
+    phone.answer(True)
+    phone.finished("completed")
+    file_request(phone, "outgoing", "accepted")
+
+    step("desktop asks for files: declined, withdrawn, then answered")
+    ask = lambda: desktop.call("POST", "file-requests", {"peer_id": phone.id, "text": "Photos"})["id"]
+    pending = lambda: file_request(phone, "incoming", "pending")["id"]
+    ask()
+    phone.call("decline_request", id=pending())
+    file_request(desktop, "outgoing", "declined")
+    desktop.call("POST", f"file-requests/{ask()}/cancel")
+    file_request(phone, "incoming", "withdrawn")
+    ask()
+    phone.call("send", fingerprint=desktop.id, files=[str(files[1])], request=pending())
+    desktop.answer(True)
+    phone.finished("completed")
+    file_request(desktop, "outgoing", "accepted")
+    assert digest(desktop.received / files[1].name) == digest(files[1])
+    shutil.rmtree(desktop.received)
+
+    step("the phone accepts two of five files, sorted into subfolders")
+    settings = phone.state()["settings"]
+    phone.call("settings", settings=settings | {"organize": "device_day_type"})
+    desktop.send(phone.id, *files)
+    request = phone.answer(True, files=[0, 3])
+    assert request["selectable"], request
+    transfer = phone.finished("completed")
+    phone.call("settings", settings=settings)
+    assert transfer["selected"]["accepted_files"] == 2, transfer
+    # The receiver only keeps the files that it has chosen, and the sender marks the others.
+    chosen = [request["files"][0], request["files"][3]]
+    assert [file["name"] for file in transfer["files"]] == [file["name"] for file in chosen], transfer
+    for file, offered in zip(transfer["files"], chosen):
+        print("   ", file["subfolder"], "/", file["name"])
+        assert file["status"] == "done", file
+        assert file["subfolder"] == offered["subfolder"] and file["subfolder"].count("/") == 2, file
+        assert (phone.downloads / file["subfolder"] / file["name"]).is_file()
+    wait("the notice on the desktop", lambda: any(
+        (s["direction"], s["accepted_files"], s["offered_files"]) == ("send", 2, 5) for s in desktop.state()["selections"]))
+
+    step("received files are compared with their digests")
+    def verified(*expected):
+        report = phone.verified(transfer["id"])
+        assert tuple(report[key] for key in ("outcome", "matching", "modified", "missing")) == expected, report
+    verified("verified", 2, 0, 0)
+    paths = [phone.downloads / file["subfolder"] / file["name"] for file in transfer["files"]]
+    paths[0].write_bytes(paths[0].read_bytes() + b"x")
+    verified("modified", 1, 1, 0)
+    paths[0].unlink()
+    # As long as something is left, the contents have changed.
+    verified("modified", 1, 0, 1)
+    paths[1].unlink()
+    verified("missing", 0, 0, 2)
+
+    step("the desktop accepts two of five files")
+    phone.call("send", fingerprint=desktop.id, files=[str(path) for path in files])
+    names = [file["name"] for file in desktop.answer(True, files=[1, 4])["files"]]
+    sent = phone.finished("completed")
+    assert (sent["selected"]["accepted_files"], sent["selected"]["offered_files"]) == (2, 5), sent
+    assert [file["status"] for file in sent["files"]].count("skipped") == 3, sent
+    assert sorted(p.name for p in desktop.received.iterdir()) == sorted((names[1], names[4]))
+    shutil.rmtree(desktop.received)
+
+    step("phone leaves out a directory of a folder")
+    phone.call("send", fingerprint=desktop.id, folder=str(folder),
+               exclusions={"directories": ["many"], "files": [], "extensions": ["bin"], "patterns": []})
+    desktop.answer(True)
+    sent = phone.finished("completed")
+    assert sent["files"][0]["folder"]["rules"]["directories"] == ["many"], sent
+    copied = desktop.received / folder.name
+    assert not (copied / "many").exists() and not list(copied.rglob("*.bin")) and list(copied.rglob("*.jpg"))
+    shutil.rmtree(desktop.received)
+
+
 def main():
-    repository, engine, console = (Path(path).resolve() for path in sys.argv[1:4])
-    root = Path(sys.argv[4] if len(sys.argv) > 4 else tempfile.mkdtemp(prefix="onyx-interop-"))
+    features_only = "--features" in sys.argv
+    arguments = [argument for argument in sys.argv[1:] if argument != "--features"]
+    repository, engine, console = (Path(path).resolve() for path in arguments[:3])
+    root = Path(arguments[3] if len(arguments) > 3 else tempfile.mkdtemp(prefix="onyx-interop-"))
     shutil.rmtree(root, ignore_errors=True)
     files = root / "files"
     files.mkdir(parents=True)
@@ -295,6 +463,19 @@ def main():
         pair_from_phone(desktop, phone)
         phone.device(desktop.id, lambda d: d["paired"] and d["receiver_available"])
 
+        offered = []
+        for name in ("a.jpg", "b.txt", "c.mp4", "d.pdf", "e.dat"):
+            offered.append(files / name)
+            offered[-1].write_bytes(os.urandom(MIB // 4))
+        if "link" in desktop.state():
+            new_features(desktop, phone, step, offered, folder)
+        else:
+            older_desktop(desktop, phone, step, offered)
+        for path in offered:
+            (phone.downloads / path.name).unlink(missing_ok=True)
+        if features_only:
+            return step("done")
+
         step("phone sends one file")
         phone.call("send", fingerprint=desktop.id, files=[str(small)])
         assert desktop.answer(True)["filename"] == small.name
@@ -318,7 +499,7 @@ def main():
         step("desktop sends one file")
         desktop.send(phone.id, small)
         request = phone.answer(True)
-        assert request["files"] == [{"name": small.name, "bytes": small.stat().st_size}]
+        assert request["files"] == [{"name": small.name, "bytes": small.stat().st_size, "subfolder": ""}]
         phone.finished("completed")
         desktop.finished("completed", small.name)
         assert digest(small) == digest(phone.downloads / small.name)

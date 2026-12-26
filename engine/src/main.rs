@@ -7,7 +7,10 @@ use onyx_engine::discovery::Presence;
 use onyx_engine::events::{Event, emit};
 use onyx_engine::tls::Peer;
 use onyx_engine::transfer::describe;
-use onyx_engine::{approval, client, discovery, host, pairing, resume_store, server};
+use onyx_engine::{
+    approval, client, discovery, file_requests, folder, host, integrity, link, local_test, pairing,
+    resume_store, server,
+};
 
 fn main() -> ExitCode {
     match run() {
@@ -67,13 +70,31 @@ fn run() -> io::Result<()> {
             )
         }
 
-        "client-folder" if args.len() == 4 => {
-            client::send_folder(&args[2], &Peer::from_environment()?, &args[3], false)
+        "client-folder" | "client-folder-update" if matches!(args.len(), 4 | 5) => {
+            // The rules for what is left out, if there are any.
+            let exclusions: folder::exclusions::Rules = match args.get(4) {
+                Some(rules) => serde_json::from_str(rules)?,
+                None => Default::default(),
+            };
+            let update = command == "client-folder-update";
+            client::send_folder(
+                &args[2], &Peer::from_environment()?, &args[3], update, exclusions,
+            )
         }
 
-        "client-folder-update" if args.len() == 4 => {
-            client::send_folder(&args[2], &Peer::from_environment()?, &args[3], true)
+        "link" if args.len() == 4 && matches!(args[3].as_str(), "check" | "test") => {
+            link::check(&args[2], &Peer::from_environment()?, args[3] == "test").map(drop)
         }
+
+        "file-request" if args.len() == 4 => {
+            file_requests::main(&args[2], &Peer::from_environment()?, &args[3])
+        }
+
+        "local-test" if args.len() == 3 => {
+            local_test::main(std::path::Path::new(&args[2]), &mut || Ok(()))
+        }
+
+        "integrity" => integrity::run(&args[2..]),
 
         "resume" if args.len() == 4 => {
             client::resume(&args[2], &Peer::from_environment()?, &args[3])

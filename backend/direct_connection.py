@@ -27,7 +27,7 @@ PROBE_INTERVAL = 6
 FOLDER_UPDATES = "onyx-folder-update/1"
 FOLDERS = "onyx-folders/1"
 # The receiver answers with the newest protocol that both sides know.
-PROTOCOLS = [FOLDER_UPDATES, FOLDERS, "onyx-files/1", "onyx-receipts/1"]
+PROTOCOLS = [FOLDER_UPDATES, FOLDERS, "onyx-files/2", "onyx-files/1", "onyx-receipts/1"]
 INVALID_ADDRESS = "Enter a local IPv4 address, for example 192.168.1.20."
 UNAVAILABLE = (
     "No ONYX Transfer device answers at this address. Check that the app is open there, "

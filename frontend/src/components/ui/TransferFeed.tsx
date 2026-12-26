@@ -99,7 +99,7 @@ function Feed({ snapshot, online, speeds }: { snapshot: Snapshot; online: boolea
             </div>
             <div className="row-actions">
               <span className="field-note">
-                {session.awaiting_receiver ? "Waiting for receiver"
+                {session.awaiting_receiver ? "Waiting for approval"
                   : session.direction === "receive" ? "Waiting for data" : "Preparing transfer"}
               </span>
               <SessionControls session={session} online={online} />

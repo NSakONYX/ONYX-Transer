@@ -5,6 +5,7 @@ use std::time::Duration;
 use crate::events::{Direction, Event, emit};
 use crate::file_batch;
 use crate::file_limits::validate_filename;
+use crate::folder::exclusions::Rules;
 use crate::folder_transfer;
 use crate::protocol::{TransferStatus, Version, expect_status, send_session_header};
 use crate::resume_store::Store;
@@ -31,8 +32,11 @@ pub fn send_files(address: &str, peer: &Peer, mut sources: Vec<Source>) -> std::
         Selection::Files(&names),
         || Ok(()),
         |stream, session, version| {
-            if version == Version::V7 {
-                return file_batch::send(stream, session, &store, &peer.id, sources, &manifest);
+            if matches!(version, Version::V7 | Version::V9) {
+                let selectable = version == Version::V9;
+                return file_batch::send(
+                    stream, session, &store, &peer.id, sources, &manifest, selectable,
+                );
             }
             for (index, source) in sources.into_iter().enumerate() {
                 let last = index + 1 == names.len();
@@ -43,16 +47,28 @@ pub fn send_files(address: &str, peer: &Peer, mut sources: Vec<Source>) -> std::
     )
 }
 
-/// An update transfers only what an earlier version on the other device lacks.
-pub fn send_folder(address: &str, peer: &Peer, path: &str, update: bool) -> std::io::Result<()> {
+/// An update transfers only what an earlier version on the other device lacks. The rules
+/// name what is left out.
+pub fn send_folder(
+    address: &str,
+    peer: &Peer,
+    path: &str,
+    update: bool,
+    exclusions: Rules,
+) -> std::io::Result<()> {
     let store = Store::open()?;
+    exclusions
+        .compile()
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
     in_session(
         address,
         peer,
         if update { Selection::Update } else { Selection::Folder },
         || Ok(()),
         |stream, session, _| {
-            folder_transfer::send_new(stream, session, &store, &peer.id, Path::new(path), update)
+            folder_transfer::send_new(
+                stream, session, &store, &peer.id, Path::new(path), update, exclusions,
+            )
         },
     )
 }
@@ -121,10 +137,12 @@ impl Selection<'_> {
                 "The other device does not support Smart Folder Update. Update ONYX Transfer there, or send the whole folder."
                     .to_owned(),
             ),
-            Self::Files(names) if protocol == Some(tls::FILES_ALPN) => Ok(if names.len() > 1 {
-                Version::V7
-            } else {
+            Self::Files(names) if tls::has_portable_names(protocol) => Ok(if names.len() == 1 {
                 Version::V5
+            } else if protocol == Some(tls::SELECTION_ALPN) {
+                Version::V9
+            } else {
+                Version::V7
             }),
             Self::Files(names) => {
                 match names.iter().find(|name| validate_filename(name).is_err()) {
@@ -138,10 +156,34 @@ impl Selection<'_> {
     }
 }
 
+/// A connection that was never established.
+#[derive(Debug)]
+struct Unreachable {
+    message: String,
+    cause: std::io::ErrorKind,
+}
+
+impl std::fmt::Display for Unreachable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Unreachable {}
+
+/// The kind that the system has reported for a device that cannot be reached.
+pub fn cause(error: &std::io::Error) -> std::io::ErrorKind {
+    error
+        .get_ref()
+        .and_then(|error| error.downcast_ref::<Unreachable>())
+        .map_or(error.kind(), |error| error.cause)
+}
+
 /// Say what the user can do about a device that cannot be reached.
 fn unreachable(address: &str, error: std::io::Error) -> std::io::Error {
     use std::io::ErrorKind;
-    let message = match error.kind() {
+    let cause = error.kind();
+    let message = match cause {
         ErrorKind::ConnectionRefused => format!(
             "Nothing answers at {address}. Start ONYX Transfer on the other device and allow incoming transfers there."
         ),
@@ -155,7 +197,28 @@ fn unreachable(address: &str, error: std::io::Error) -> std::io::Error {
         _ => return error,
     };
     eprintln!("Connection error: {error}");
-    std::io::Error::other(message)
+    std::io::Error::other(Unreachable { message, cause })
+}
+
+/// Connect to a device. The app also learns from an event that nothing was sent.
+pub fn open(address: &str) -> std::io::Result<Transport> {
+    let connection = match address.parse::<SocketAddr>() {
+        Ok(address) => TcpStream::connect_timeout(&address, Duration::from_secs(5)),
+        Err(_) => TcpStream::connect(address),
+    }
+    .map_err(|error| unreachable(address, error))
+    .inspect_err(|error| {
+        // A queued transfer can safely wait for the device.
+        emit(Event::Error {
+            context: "connect",
+            message: &error.to_string(),
+        });
+    })?;
+    Transport::new(
+        connection,
+        Duration::from_secs(30),
+        Duration::from_secs(30),
+    )
 }
 
 fn in_session(
@@ -165,28 +228,12 @@ fn in_session(
     cancel_cleanup: impl FnOnce() -> std::io::Result<()>,
     send: impl FnOnce(&mut tls::ClientTls, &Session, Version) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    let (count, protocol) = match selection {
-        Selection::Files(names) => (names.len(), tls::FILES_ALPN),
-        Selection::Folder => (1, tls::FOLDER_ALPN),
-        Selection::Update => (1, tls::UPDATE_ALPN),
+    let (count, protocols) = match selection {
+        Selection::Files(names) => (names.len(), &[tls::SELECTION_ALPN, tls::FILES_ALPN][..]),
+        Selection::Folder => (1, &[tls::FOLDER_ALPN][..]),
+        Selection::Update => (1, &[tls::UPDATE_ALPN][..]),
     };
-    let connection = match address.parse::<SocketAddr>() {
-        Ok(address) => TcpStream::connect_timeout(&address, Duration::from_secs(5)),
-        Err(_) => TcpStream::connect(address),
-    }
-    .map_err(|error| unreachable(address, error))
-    .inspect_err(|error| {
-        // Nothing was sent, so a queued transfer can safely wait for the device.
-        emit(Event::Error {
-            context: "connect",
-            message: &error.to_string(),
-        });
-    })?;
-    let mut socket = Transport::new(
-        connection,
-        Duration::from_secs(30),
-        Duration::from_secs(30),
-    )?;
+    let mut socket = open(address)?;
 
     socket.enlarge_send_buffer();
 
@@ -195,7 +242,7 @@ fn in_session(
     session.execute(count, &peer, |session| {
         let result = (|| {
             let (mut stream, version) = (|| {
-                let mut stream = tls::connect(socket, protocol, device)?;
+                let mut stream = tls::connect(socket, protocols, device)?;
                 eprintln!("Encrypted connection established: {}", address);
 
                 let version = selection.version(stream.conn.alpn_protocol())?;

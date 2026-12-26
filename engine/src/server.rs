@@ -15,8 +15,10 @@ use crate::configuration;
 use crate::discovery::start_discovery_responder;
 use crate::events::{Direction, Event, emit};
 use crate::file_batch;
+use crate::file_requests;
 use crate::folder_transfer;
 use crate::host;
+use crate::link;
 use crate::readiness::wait_readable;
 
 use crate::protocol::{
@@ -30,7 +32,8 @@ use crate::session::{Session, Transport};
 use crate::resume_store::Store;
 use crate::resume_transfer::{self, NEGOTIATION_TIMEOUT};
 use crate::tls::{
-    FILES_ALPN, FOLDER_ALPN, ReceiverSecurity, ServerTls, UPDATE_ALPN, recognize_pause,
+    FILES_ALPN, FOLDER_ALPN, LINK_ALPN, REQUEST_ALPN, ReceiverSecurity, SELECTION_ALPN,
+    ServerTls, UPDATE_ALPN, recognize_pause,
 };
 use crate::transfer::receive_file;
 
@@ -205,6 +208,18 @@ fn handle_client(
 ) -> io::Result<()> {
     let (mut stream, peer_id) =
         security.accept(socket)?;
+    let protocol = stream.conn.alpn_protocol().map(<[u8]>::to_vec);
+    let protocol = protocol.as_deref();
+    if matches!(protocol, Some(LINK_ALPN | REQUEST_ALPN)) {
+        // These sessions have places of their own, so they never delay a transfer.
+        ticket.assisting()?;
+        security.require_trusted(&peer_id)?;
+        return if protocol == Some(LINK_ALPN) {
+            link::serve(stream, &peer_id, &|| ticket.transfers())
+        } else {
+            file_requests::receive(stream, &peer_id)
+        };
+    }
     ticket.authenticated()?;
 
     eprintln!("Authenticated peer: {}", peer_id);
@@ -215,6 +230,7 @@ fn handle_client(
             Version::V6 => FOLDER_ALPN,
             Version::V7 => FILES_ALPN,
             Version::V8 => UPDATE_ALPN,
+            Version::V9 => SELECTION_ALPN,
         };
         if stream.conn.alpn_protocol() != Some(required) {
             return Err(io::Error::new(
@@ -271,10 +287,11 @@ fn receive_session(
         );
     }
 
-    if version == Version::V7 {
+    if matches!(version, Version::V7 | Version::V9) {
         stream.sock.replace_read_timeout(NEGOTIATION_TIMEOUT);
         return file_batch::receive(
             stream, directory, peer_id, &Store::open()?, session, file_count,
+            version == Version::V9,
         );
     }
 

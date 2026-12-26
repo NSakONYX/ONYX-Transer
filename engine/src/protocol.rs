@@ -6,6 +6,7 @@ const RESUME_SESSION_MAGIC: &[u8; 4] = b"ONB5";
 const FOLDER_SESSION_MAGIC: &[u8; 4] = b"ONB6";
 const BATCH_SESSION_MAGIC: &[u8; 4] = b"ONB7";
 const UPDATE_SESSION_MAGIC: &[u8; 4] = b"ONB8";
+const SELECTION_SESSION_MAGIC: &[u8; 4] = b"ONB9";
 use crate::file_limits::MAX_FILENAME_LENGTH;
 const FILE_HEADER_SIZE: usize = 14;
 const MAX_FILES_PER_SESSION: usize = 256;
@@ -26,6 +27,8 @@ pub enum Version {
     V7,
     /// One folder of which the receiver can have an earlier version.
     V8,
+    /// Several files of which the receiver chooses some.
+    V9,
 }
 
 pub struct ResumeHeader {
@@ -210,7 +213,7 @@ pub enum TransferStatus {
     ResumeUnavailable = 4,
     InvalidPartial = 5,
     StorageLimit = 6,
-    // Only ONB6 and ONB7 receivers send these.
+    // Only receivers of ONB6 and later sessions send these.
     NameCollision = 7,
     DiskFull = 8,
     /// The receiver is still checking data. Another status follows.
@@ -320,6 +323,7 @@ pub fn send_session_header(
         Version::V6 => FOLDER_SESSION_MAGIC,
         Version::V7 => BATCH_SESSION_MAGIC,
         Version::V8 => UPDATE_SESSION_MAGIC,
+        Version::V9 => SELECTION_SESSION_MAGIC,
     });
     buffer[4..].copy_from_slice(&(file_count as u16).to_be_bytes());
 
@@ -340,6 +344,7 @@ pub fn receive_session_header(
         FOLDER_SESSION_MAGIC => Version::V6,
         BATCH_SESSION_MAGIC => Version::V7,
         UPDATE_SESSION_MAGIC => Version::V8,
+        SELECTION_SESSION_MAGIC => Version::V9,
         _ => return Err(io::Error::new(io::ErrorKind::Unsupported, "Incompatible transfer protocol version")),
     };
 
@@ -425,7 +430,7 @@ mod session_tests {
         assert_eq!(buffer, b"ONB8\0\x01");
         assert!(matches!(receive_session_header(&mut &buffer[..]), Ok((Version::V8, 1))));
         assert!(receive_session_header(&mut &b"ONB8\0\x02"[..]).is_err());
-        for signature in [b"ONB3", b"ONB9"] {
+        for signature in [b"ONB3", b"ONBA"] {
             let error = receive_session_header(&mut &signature[..]).err().unwrap();
             assert_eq!(error.kind(), io::ErrorKind::Unsupported);
         }

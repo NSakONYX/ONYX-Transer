@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Download, Link2, Monitor, Network, Pencil, Plus, Radio, RefreshCw, Send, Star, Upload, Users } from "lucide-react";
+import { Activity, Download, FileInput, Link2, Monitor, Network, Pencil, Plus, Radio, RefreshCw, Send, Star, Upload, Users } from "lucide-react";
 import { AvailabilityBadge } from "../components/ui/AvailabilityBadge";
 import { ConnectDialog } from "../components/ui/ConnectDialog";
 import { DeviceDialog } from "../components/ui/DeviceDialog";
@@ -8,7 +8,9 @@ import { DeviceProfileDialog } from "../components/ui/DeviceProfileDialog";
 import { EmptyState } from "../components/ui/EmptyState";
 import { Fingerprint } from "../components/ui/Fingerprint";
 import { GroupDialog } from "../components/ui/GroupDialog";
+import { LinkView } from "../components/ui/LinkView";
 import { ReceiverStatus } from "../components/ui/ReceiverStatus";
+import { RequestFilesDialog } from "../components/ui/RequestFilesDialog";
 import { useBackend } from "../context/BackendProvider";
 import { useAction } from "../hooks/useAction";
 import { useDevices } from "../hooks/useDevices";
@@ -22,14 +24,17 @@ import type { DeviceGroup, Peer } from "../types/backend";
 type OpenDialog =
   | { kind: "connect"; initial?: string; expected?: string }
   | { kind: "group"; group: DeviceGroup | null }
+  | { kind: "request"; device: PairedDevice }
   | DeviceDialogState;
 
-function DeviceRow({ device, over, disabled, onFavorite, onOpen, onSend }: {
+function DeviceRow({ device, over, disabled, onFavorite, onLink, onRequest, onOpen, onSend }: {
   device: PairedDevice;
   /** Files are dragged over the device. */
   over: boolean;
   disabled: boolean;
   onFavorite: () => void;
+  onLink: () => void;
+  onRequest: () => void;
   onOpen: () => void;
   onSend: () => void;
 }) {
@@ -48,6 +53,10 @@ function DeviceRow({ device, over, disabled, onFavorite, onOpen, onSend }: {
         {device.unconfirmed && <span>Mutual pairing unconfirmed</span>}
       </div>
       <div className="button-group">
+        <button className="icon-button" type="button" aria-label={`ONYX Link with ${name}`} title="ONYX Link: check the connection"
+          onClick={onLink}><Activity size={16} aria-hidden="true" /></button>
+        <button className="icon-button" type="button" aria-label={`Request files from ${name}`} title="Request files"
+          disabled={disabled} onClick={onRequest}><FileInput size={16} aria-hidden="true" /></button>
         <button className="button" type="button" aria-label={`Details of ${name} ${fingerprint.slice(0, 12)}`} onClick={onOpen}>Details</button>
         <button className="button" type="button" aria-label={`Send to ${name}`} onClick={onSend}>
           <Send size={14} aria-hidden="true" /> Send
@@ -57,11 +66,14 @@ function DeviceRow({ device, over, disabled, onFavorite, onOpen, onSend }: {
   );
 }
 
-export function DevicesPage({ dropTarget, profile, onProfile, onChoose }: {
+export function DevicesPage({ dropTarget, profile, onProfile, link, onLink, onChoose }: {
   dropTarget: string | null;
   /** The device whose profile is open. */
   profile: string | null;
   onProfile: (fingerprint: string | null) => void;
+  /** The device whose connection is shown instead of the list. */
+  link: string | null;
+  onLink: (fingerprint: string | null) => void;
   onChoose: (recipients: string[]) => void;
 }) {
   const { view, peers, busy, act, clearActionError } = useBackend();
@@ -131,12 +143,16 @@ export function DevicesPage({ dropTarget, profile, onProfile, onChoose }: {
             over={dropTarget === `device:${device.fingerprint}`}
             onFavorite={() => void run("favorite", () =>
               backendApi.changeProfile(device.fingerprint, { favorite: !device.profile.favorite }))}
+            onLink={() => onLink(device.fingerprint)} onRequest={() => show({ kind: "request", device })}
             onOpen={() => { setNotice(""); setError(""); onProfile(device.fingerprint); }}
             onSend={() => onChoose([device.fingerprint])} />
         ))}
       </ul>
     );
   }
+
+  const linked = devices.find((device) => device.fingerprint === link);
+  if (linked) return <LinkView key={linked.fingerprint} device={linked} onBack={() => onLink(null)} />;
 
   return (
     <>
@@ -265,10 +281,13 @@ export function DevicesPage({ dropTarget, profile, onProfile, onChoose }: {
       </section>
 
       {opened && !dialog && <DeviceProfileDialog key={opened.fingerprint} device={opened} onClose={() => onProfile(null)}
+        onLink={() => { onProfile(null); onLink(opened.fingerprint); }} onRequest={() => show({ kind: "request", device: opened })}
         onCheck={() => show({ kind: "connect", initial: opened.profile.address?.replace(/:7878$/, ""), expected: opened.fingerprint })}
         onRemove={() => show({ kind: "remove", identity: { name: opened.name, fingerprint: opened.fingerprint } })} />}
       {dialog?.kind === "connect" && <ConnectDialog initial={dialog.initial} expected={dialog.expected}
         onUse={(fingerprint) => onChoose([fingerprint])} onClose={() => setDialog(null)} />}
+      {dialog?.kind === "request" && <RequestFilesDialog device={dialog.device} onClose={() => setDialog(null)}
+        onDone={() => setDialog(null)} />}
       {dialog?.kind === "group" && <GroupDialog group={dialog.group} onClose={() => setDialog(null)} />}
       {(dialog?.kind === "pair" || dialog?.kind === "remove") && (
         <DeviceDialog key={`${dialog.kind}:${dialog.identity.fingerprint}`} state={dialog} onClose={() => setDialog(null)}

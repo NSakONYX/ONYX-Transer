@@ -34,14 +34,19 @@ Version 0.10.0-beta is a **public beta** for testing on real computers and netwo
 - Discover devices on the LAN or reach them with [Connect by IP](docs/usage.md#connect-by-ip), and pair them with a one-time eight-digit code.
 - Send files and whole folders to one or [several devices](docs/usage.md#send-to-several-devices) through the native pickers, drag and drop or **Send with ONYX** in Windows Explorer and Dolphin. The receiver sees every file and its size, and approves a set of files or a folder once.
 - Update a folder that was sent before with [Smart Folder Update](docs/usage.md#smart-folder-update). Only new and changed files cross the network, and the earlier version stays untouched.
+- Check the connection to a device with [ONYX Link](docs/usage.md#check-a-connection-with-onyx-link): response time, speed in both directions, possible causes of a problem and a report without personal data.
+- [Ask a paired device for files](docs/usage.md#ask-for-files). The person there chooses what to send.
+- [Accept only some files](docs/usage.md#receive-files) of a set, and [leave out files](docs/usage.md#leave-out-files) such as `node_modules` when you send a folder.
 - Run multiple outgoing sessions and queue further transfers with priorities. Pause, resume or cancel them, and resume eligible partial transfers after an interruption.
 - Keep favorites, local names and groups of devices. Choose a folder for each device, or let a trusted device send up to a size limit without a question with [Auto-Accept](docs/usage.md#accept-transfers-automatically), which is off by default.
 - Choose another folder for a single incoming transfer, and show received files in the file manager.
+- Save [presets](docs/usage.md#transfer-presets) of transfers that you repeat, and sort received files into [subfolders](docs/usage.md#sort-received-files-into-subfolders).
+- See the stages of a transfer with their times, and compare received files with their original checksums at any time.
 - Search, filter, sort and export the local history, send a file again, and see [statistics](docs/usage.md#statistics) that never leave the computer.
 - Keep receiving while the window is minimized to the system tray.
 - Configure the device name, receive folder, outgoing session limit, optional bandwidth limits, and ONYX, Dark, or Light theme.
 
-Version 0.10.0-beta contains all of these features. Folders and Smart Folder Update need version 0.10.0-beta or later on both devices. Files can still be exchanged with version 0.9.0.
+ONYX Link, requests for files, the choice of files, left out files, presets, subfolders by device and type, stages and integrity checks are in development and not part of version 0.10.0-beta. Transfers between both versions work as before. Folders and Smart Folder Update need version 0.10.0-beta or later on both devices. Files can still be exchanged with version 0.9.0.
 
 ## Installation
 

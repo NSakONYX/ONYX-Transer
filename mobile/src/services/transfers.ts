@@ -1,4 +1,5 @@
 import { formatBytes, formatEta, formatFiles, formatProgress, formatSpeed } from "../../../frontend/src/services/format.ts";
+import type { LiveStage } from "../../../frontend/src/services/steps.ts";
 import type { Device, SelectedFile, Transfer, TransferFile, TransferStatus } from "./core.ts";
 
 export function sum(values: number[]) {
@@ -12,14 +13,24 @@ export function describeFiles(files: { name: string }[]) {
   return more.length ? `${first.name} and ${more.length} more` : first.name;
 }
 
-export function progressOf({ files }: Transfer) {
+/** What is really transferred. The receiver may not have wanted all files. */
+export function wantedFiles({ files }: Transfer) {
+  const wanted = files.filter((file) => file.status !== "skipped");
+  return wanted.length ? wanted : files;
+}
+
+export const sizeOf = (transfer: Transfer) => sum(wantedFiles(transfer).map((file) => file.bytes));
+
+export function progressOf(transfer: Transfer) {
+  const files = wantedFiles(transfer);
   const total = sum(files.map((file) => file.bytes));
   const done = sum(files.map((file) => file.transferred));
   return { total, done, percentage: total ? (done / total) * 100 : 0 };
 }
 
 /** The file that is being transferred, for example "2 of 5". */
-export function currentFile({ files }: Transfer) {
+export function currentFile(transfer: Transfer) {
+  const files = wantedFiles(transfer);
   const index = files.findIndex((file) => file.status === "active");
   const file = files[index];
   if (file?.folder) return `${file.folder.files_done} of ${formatFiles(file.folder.files)}`;
@@ -48,7 +59,8 @@ export function describeSelected({ bytes, folder }: SelectedFile) {
 /** What has happened to a file or a folder of a transfer. */
 export function describeTransferred({ bytes, transferred, status, folder }: TransferFile) {
   const count = folder ? `${formatFiles(folder.files)} · ` : "";
-  if (status === "done") return `${count}${formatBytes(bytes)} · Verified`;
+  if (status === "done") return `${count}${formatBytes(bytes)} · Complete`;
+  if (status === "skipped") return `${formatBytes(bytes)} · Not accepted, not transferred`;
   if (transferred > 0 && transferred < bytes) return `${count}${formatBytes(transferred)} of ${formatBytes(bytes)}`;
   return `${count}${formatBytes(bytes)}`;
 }
@@ -61,7 +73,7 @@ export function timeLeft(transfer: Transfer) {
 }
 
 export function speedNote(transfer: Transfer) {
-  if (transfer.status !== "active" || transfer.speed <= 0) return null;
+  if (transfer.status !== "active" || transfer.phase || transfer.speed <= 0) return null;
   const left = timeLeft(transfer);
   return left ? `${formatSpeed(transfer.speed)} · ${left} left` : formatSpeed(transfer.speed);
 }
@@ -70,7 +82,7 @@ const statuses: Record<TransferStatus, string> = {
   queued: "Starting soon",
   preparing: "Preparing files",
   connecting: "Connecting",
-  waiting: "Waiting for the other device to accept",
+  waiting: "Waiting for approval",
   active: "Transferring",
   pausing: "Pausing",
   cancelling: "Cancelling",
@@ -85,6 +97,7 @@ const statuses: Record<TransferStatus, string> = {
 };
 
 const phases: Record<NonNullable<Transfer["phase"]>["name"], string> = {
+  hashing: "Calculating SHA-256",
   analysing: "Comparing with the earlier copy",
   copying: "Taking over unchanged files",
   verifying: "Verifying",
@@ -110,6 +123,21 @@ export function statusOf({ status, direction, files, wait, phase }: Transfer) {
     return direction === "send" ? "Sending" : "Receiving";
   }
   return statuses[status];
+}
+
+/** Where a running transfer is now. Only the stages that this transfer has are listed. */
+export function stagesNow(transfer: Transfer): LiveStage[] {
+  const { status, phase, direction, files } = transfer;
+  const sending = direction === "send";
+  const labels = [...(sending ? ["Preparing", "Waiting for approval"] : []), ...(files.some((file) => file.folder?.update) ? ["Comparing"] : []),
+    "Transferring", "Verifying", ...(sending ? [] : ["Saving"])];
+  const current = status === "waiting" ? "Waiting for approval"
+    : status === "saving" || phase?.name === "saving" ? "Saving"
+      : status === "preparing" || status === "connecting" || phase?.name === "hashing" ? "Preparing"
+        : phase?.name === "analysing" || phase?.name === "copying" ? "Comparing"
+          : phase?.name === "verifying" || progressOf(transfer).percentage >= 100 ? "Verifying" : "Transferring";
+  const position = labels.indexOf(current);
+  return labels.map((label, index) => ({ label, state: index < position ? "done" : index === position ? "current" : "next" }));
 }
 
 /** The colour of a status. */

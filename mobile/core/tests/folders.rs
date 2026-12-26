@@ -33,7 +33,7 @@ fn folders_arrive_complete_or_not_at_all() {
     // A folder with the same name is already there.
     fs::create_dir(phone.downloads.join("Wakacje 東京")).unwrap();
     fs::write(phone.downloads.join("Wakacje 東京/mine.txt"), b"mine").unwrap();
-    phone.core.send(&phone.id, false).unwrap();
+    phone.core.send(std::slice::from_ref(&phone.id), false).unwrap();
     let request = phone.wait("request", |snapshot| !snapshot.requests.is_empty()).requests;
     assert_eq!(request[0].folder.as_ref().unwrap().files, 203);
     assert_eq!(request[0].taken, ["Wakacje 東京"]);
@@ -54,7 +54,7 @@ fn folders_arrive_complete_or_not_at_all() {
     phone.select_folder(&folder);
     // A file in the same selection is a transfer of its own.
     phone.core.add_files(vec![phone.document("beside.txt", b"file")]);
-    assert_eq!(phone.core.send(&phone.id, false).unwrap().len(), 2);
+    assert_eq!(phone.core.send(std::slice::from_ref(&phone.id), false).unwrap().len(), 2);
     phone.answer(true);
     phone.answer(true);
     phone.wait("end", |snapshot| snapshot.transfers.is_empty());
@@ -71,7 +71,7 @@ fn folders_arrive_complete_or_not_at_all() {
     settings.send_limit = Some(8_000_000);
     phone.core.update_settings(settings.clone()).unwrap();
     phone.select_folder(&folder);
-    let id = phone.core.send(&phone.id, false).unwrap().remove(0);
+    let id = phone.core.send(std::slice::from_ref(&phone.id), false).unwrap().remove(0);
     phone.answer(true);
     phone.wait("progress", |snapshot| {
         snapshot
@@ -104,7 +104,7 @@ fn folders_arrive_complete_or_not_at_all() {
     settings.send_limit = Some(8_000_000);
     phone.core.update_settings(settings.clone()).unwrap();
     phone.select_folder(&folder);
-    let id = phone.core.send(&phone.id, false).unwrap().remove(0);
+    let id = phone.core.send(std::slice::from_ref(&phone.id), false).unwrap().remove(0);
     phone.answer(true);
     phone.wait("progress", |snapshot| {
         snapshot.transfers.iter().any(|transfer| {
@@ -124,7 +124,7 @@ fn folders_arrive_complete_or_not_at_all() {
     // What is verified stays inside the application until it could be saved.
     phone.save_to(&root.path().join("missing"));
     phone.select_folder(&folder);
-    phone.core.send(&phone.id, false).unwrap();
+    phone.core.send(std::slice::from_ref(&phone.id), false).unwrap();
     phone.answer(true);
     let unsaved = phone.wait("unsaved folder", |snapshot| {
         snapshot.transfers.len() == 1 && snapshot.transfers[0].status == Status::Unsaved
@@ -138,7 +138,7 @@ fn folders_arrive_complete_or_not_at_all() {
     // A folder that changes in the meantime is not mixed from two versions.
     phone.select_folder(&folder);
     fs::write(folder.join("empty"), b"not empty any more").unwrap();
-    let id = phone.core.send(&phone.id, false).unwrap().remove(0);
+    let id = phone.core.send(std::slice::from_ref(&phone.id), false).unwrap().remove(0);
     phone.answer(true);
     let failed = phone.wait_for_status(&id, Status::Failed);
     assert!(failed.message.unwrap().contains("changed"));

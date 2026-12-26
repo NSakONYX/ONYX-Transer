@@ -7,8 +7,13 @@ use std::{
 use serde::Serialize;
 
 use crate::{
+    backend::{api::ApiError, model::Rules},
     file_limits::validate_filesize,
-    folder::{check_root, scan},
+    folder::{
+        check_root,
+        exclusions::{self, Applied, Matcher},
+        scan,
+    },
 };
 
 /// The names of skipped entries that the interface can list.
@@ -30,9 +35,36 @@ pub struct SelectedFolder {
     skipped: usize,
     /// The first skipped entries.
     skipped_paths: Vec<String>,
+    excluded: Option<Excluded>,
 }
 
-pub fn inspect(path: String) -> SelectedFile {
+/// What the rules of the user leave out of a folder.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Excluded {
+    files: u64,
+    bytes: u64,
+    /// Whether everything could be counted in a short time.
+    complete: bool,
+    rules: Vec<Applied>,
+}
+
+/// Check rules before a folder is read. The error names the first unusable one.
+pub fn compile(rules: Rules) -> Result<Matcher, ApiError> {
+    exclusions::Rules {
+        directories: rules.directories,
+        files: rules.files,
+        extensions: rules.extensions,
+        patterns: rules.patterns,
+    }
+    .compile()
+    .map_err(|detail| {
+        let mut error = ApiError::new("exclusions", "An exclusion rule cannot be used.");
+        error.detail = Some(detail);
+        error
+    })
+}
+
+pub fn inspect(path: String, exclusions: &Matcher) -> SelectedFile {
     let source = Path::new(&path);
     let mut selected = SelectedFile {
         id: path.clone(),
@@ -46,13 +78,17 @@ pub fn inspect(path: String) -> SelectedFile {
         error: None,
         folder: None,
     };
-    if let Err(message) = read_metadata(source, &mut selected) {
+    if let Err(message) = read_metadata(source, exclusions, &mut selected) {
         selected.error = Some(message);
     }
     selected
 }
 
-fn read_metadata(source: &Path, selected: &mut SelectedFile) -> Result<(), String> {
+fn read_metadata(
+    source: &Path,
+    exclusions: &Matcher,
+    selected: &mut SelectedFile,
+) -> Result<(), String> {
     if !source.is_absolute() {
         return Err("An absolute path is required.".into());
     }
@@ -68,7 +104,7 @@ fn read_metadata(source: &Path, selected: &mut SelectedFile) -> Result<(), Strin
     selected.name = name.to_owned();
     let metadata = fs::metadata(&canonical).map_err(file_error)?;
     if metadata.is_dir() {
-        return read_folder(&canonical, selected);
+        return read_folder(&canonical, exclusions, selected);
     }
     if !metadata.is_file() {
         return Err("Select a regular file.".into());
@@ -79,8 +115,12 @@ fn read_metadata(source: &Path, selected: &mut SelectedFile) -> Result<(), Strin
     validate_filesize(metadata.len()).map_err(|error| error.to_string())
 }
 
-fn read_folder(path: &Path, selected: &mut SelectedFile) -> Result<(), String> {
-    let scan = scan::scan(path, || Ok(())).map_err(folder_error)?;
+fn read_folder(
+    path: &Path,
+    exclusions: &Matcher,
+    selected: &mut SelectedFile,
+) -> Result<(), String> {
+    let scan = scan::scan_selected(path, exclusions, true, || Ok(())).map_err(folder_error)?;
     let (skipped, problems): (Vec<_>, Vec<_>) = scan
         .issues
         .into_iter()
@@ -96,6 +136,12 @@ fn read_folder(path: &Path, selected: &mut SelectedFile) -> Result<(), String> {
             .take(LISTED_ENTRIES)
             .map(|issue| issue.path)
             .collect(),
+        excluded: (!exclusions.is_empty()).then(|| Excluded {
+            files: scan.excluded.files(),
+            bytes: scan.excluded.bytes(),
+            complete: scan.excluded.complete,
+            rules: scan.excluded.rules,
+        }),
     });
     if let Some(manifest) = scan.manifest {
         selected.bytes = Some(manifest.total_bytes());
@@ -146,6 +192,28 @@ fn file_error(error: io::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn inspect(path: String) -> SelectedFile {
+        super::inspect(path, &Matcher::default())
+    }
+
+    #[test]
+    fn exclusions_are_checked_and_counted() {
+        assert!(compile(Rules { patterns: vec!["../x".into()], ..Rules::default() }).is_err());
+        let matcher =
+            compile(Rules { directories: vec!["target".into()], ..Rules::default() }).unwrap();
+        let directory = env::temp_dir().join(format!("onyx-exclusions-{}", std::process::id()));
+        fs::create_dir_all(directory.join("target")).unwrap();
+        fs::write(directory.join("target/app"), b"12345").unwrap();
+        fs::write(directory.join("main.rs"), b"123").unwrap();
+        let selected = super::inspect(directory.to_str().unwrap().into(), &matcher);
+        fs::remove_dir_all(&directory).unwrap();
+        assert_eq!((selected.bytes, &selected.error), (Some(3), &None));
+        let excluded = selected.folder.unwrap().excluded.unwrap();
+        assert_eq!((excluded.files, excluded.bytes, excluded.complete), (1, 5, true));
+        assert_eq!(excluded.rules.len(), 1);
+    }
+
     use std::{
         env,
         time::{SystemTime, UNIX_EPOCH},
@@ -212,6 +280,7 @@ mod tests {
                 files: 1,
                 skipped: 0,
                 skipped_paths: Vec::new(),
+                excluded: None,
             })
         );
         // The verbatim path lets Windows create a name that it reserves.

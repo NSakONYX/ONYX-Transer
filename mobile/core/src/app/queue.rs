@@ -114,7 +114,7 @@ impl State {
                 (Wait::Connection, time, 0)
             }
         };
-        transfer.status = Status::Queued;
+        transfer.enter_queue();
         transfer.wait = Some(wait);
         let retry = Retry {
             after: Instant::now() + time,

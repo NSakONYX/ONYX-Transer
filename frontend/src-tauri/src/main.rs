@@ -97,6 +97,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::remove_operation,
             commands::resume_transfer,
             commands::discard_transfer,
+            commands::check_link,
+            commands::cancel_link,
+            export::export_link_report,
+            commands::decide_link_request,
+            commands::stop_link_serving,
+            commands::start_local_test,
+            commands::cancel_local_test,
+            commands::create_file_request,
+            commands::cancel_file_request,
+            commands::decline_file_request,
+            commands::send_for_request,
+            commands::dismiss_file_request,
+            commands::verify_transfer,
+            commands::cancel_verification,
+            commands::dismiss_verification,
+            commands::save_preset,
+            commands::delete_preset,
         ])
         .build(tauri::generate_context!())?;
 

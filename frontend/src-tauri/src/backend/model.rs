@@ -54,6 +54,15 @@ pub struct Snapshot {
     pub pending_requests: Vec<IncomingRequest>,
     #[serde(default)]
     pub request_results: Vec<RequestResult>,
+    #[serde(default)]
+    pub selections: Vec<PartialAcceptance>,
+    #[serde(default)]
+    pub link: LinkState,
+    #[serde(default)]
+    pub file_requests: Vec<FileRequest>,
+    pub integrity: Option<IntegrityCheck>,
+    #[serde(default)]
+    pub presets: Vec<Preset>,
 }
 
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
@@ -107,6 +116,9 @@ pub struct Settings {
     /// Limits in MiB/s for all transfers together. None stands for unlimited.
     pub send_limit: Option<u16>,
     pub receive_limit: Option<u16>,
+    /// Subfolders for received files.
+    #[serde(default)]
+    pub organize: Organize,
 }
 
 fn enabled() -> bool {
@@ -139,14 +151,33 @@ pub struct DeviceProfile {
     pub paired_at: Option<String>,
     /// Whether the device supports Smart Folder Update, if that is known.
     pub folder_updates: Option<bool>,
+    /// Whether the device can run speed tests with this one.
+    #[serde(default)]
+    pub link_tests: LinkTests,
 }
 
-#[derive(Clone, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkTests {
+    #[default]
+    Ask,
+    Always,
+    Never,
+}
+
+/// In a profile `None` stands for the choice in the settings, and `Off` for no subfolders.
+#[derive(Clone, Default, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Organize {
+    Off,
+    #[default]
     None,
     Day,
     Month,
+    Device,
+    Type,
+    DeviceDay,
+    DeviceDayType,
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
@@ -299,6 +330,67 @@ pub struct Transfer {
     pub peak_bps: Option<f64>,
     #[serde(default)]
     pub auto_accepted: bool,
+    /// How long each stage took. Missing for transfers from older versions.
+    pub steps: Option<Steps>,
+    pub queued_seconds: Option<f64>,
+    /// Set if the receiver has accepted only some of the files.
+    pub selection: Option<Selected>,
+    pub exclusions: Option<Rules>,
+}
+
+/// Stages that follow each other, in milliseconds. A stage that did not occur is missing.
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub struct Steps {
+    pub scan_ms: Option<u64>,
+    pub prepare_ms: Option<u64>,
+    pub hash_ms: Option<u64>,
+    pub wait_ms: Option<u64>,
+    pub compare_ms: Option<u64>,
+    pub transfer_ms: Option<u64>,
+    pub verify_ms: Option<u64>,
+    pub total_ms: u64,
+    #[serde(default)]
+    pub during: Activity,
+}
+
+/// What happened at the same time while the contents were transferred. These times overlap.
+#[derive(Clone, Default, Deserialize, PartialEq, Serialize)]
+pub struct Activity {
+    pub network_ms: Option<u64>,
+    pub limit_ms: Option<u64>,
+    pub read_ms: Option<u64>,
+    pub write_ms: Option<u64>,
+    pub hash_ms: Option<u64>,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub struct Selected {
+    pub offered_files: u32,
+    pub offered_bytes: u64,
+    pub accepted_files: u32,
+    pub accepted_bytes: u64,
+}
+
+/// A set of files of which the receiver wanted only a part.
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub struct PartialAcceptance {
+    pub id: String,
+    pub direction: Direction,
+    pub peer_id: Option<String>,
+    #[serde(flatten)]
+    pub selected: Selected,
+    pub skipped: Vec<String>,
+    pub selected_at: String,
+}
+
+/// What a folder transfer leaves out. The engine checks the rules.
+#[derive(Clone, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub struct Rules {
+    pub directories: Vec<String>,
+    pub files: Vec<String>,
+    pub extensions: Vec<String>,
+    pub patterns: Vec<String>,
 }
 
 /// How a folder is sent unless it is an ordinary transfer.
@@ -319,6 +411,7 @@ pub struct TransferPhase {
 #[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PhaseName {
+    Hashing,
     Analysing,
     Copying,
     Verifying,
@@ -460,6 +553,9 @@ pub struct OperationPart {
     pub filename: String,
     pub status: PartStatus,
     pub error: Option<String>,
+    /// How many files the receiver did not want.
+    #[serde(default)]
+    pub skipped: u32,
 }
 
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
@@ -517,6 +613,12 @@ pub struct IncomingRequest {
     pub saved_name: Option<String>,
     /// Lists several files that need only one decision.
     pub files: Option<Vec<OfferedFile>>,
+    /// The user can accept some of the files.
+    #[serde(default)]
+    pub selectable: bool,
+    /// The subfolder of every file if they are sorted by type.
+    #[serde(default)]
+    pub subfolders: Vec<String>,
     /// Existing files, which the transfer will not replace.
     #[serde(default)]
     pub taken_names: Vec<String>,
@@ -572,6 +674,282 @@ pub struct SendRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub priority: Option<Priority>,
     pub update: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exclusions: Option<Rules>,
+}
+
+/// What the user sends for a file request of another device.
+#[derive(Deserialize, Serialize)]
+pub struct RequestedFiles {
+    pub files: Vec<String>,
+    pub folders: Vec<String>,
+    pub update: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exclusions: Option<Rules>,
+}
+
+/// Connection checks, speed tests and the test of this computer.
+#[derive(Clone, Default, Deserialize, PartialEq, Serialize)]
+pub struct LinkState {
+    pub current: Option<LinkCheck>,
+    pub results: Vec<LinkResult>,
+    pub requests: Vec<LinkRequest>,
+    pub serving: Vec<LinkServing>,
+    pub local: Option<LocalTest>,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub struct LinkCheck {
+    pub peer_id: String,
+    pub test: bool,
+    pub started_at: String,
+    pub report: Option<LinkReport>,
+}
+
+/// The last check of a device, with its last speed test.
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub struct LinkResult {
+    pub peer_id: String,
+    pub checked_at: String,
+    pub report: LinkReport,
+    pub speed: Option<SpeedTest>,
+    pub last_contact: Option<String>,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub struct SpeedTest {
+    pub tested_at: String,
+    pub latency: Option<Latency>,
+    pub upload: Option<Measurement>,
+    pub download: Option<Measurement>,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub struct LinkReport {
+    pub stage: LinkStage,
+    pub problem: Option<LinkProblem>,
+    pub address: Option<String>,
+    pub local_address: Option<String>,
+    pub connect_ms: Option<f64>,
+    pub negotiated: Option<String>,
+    pub remote: Option<RemoteDevice>,
+    pub latency: Option<Latency>,
+    #[serde(default)]
+    pub tested: bool,
+    pub test_seconds: Option<u64>,
+    pub upload: Option<Measurement>,
+    pub download: Option<Measurement>,
+    pub current_bps: Option<f64>,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkStage {
+    Connecting,
+    Connected,
+    Waiting,
+    Upload,
+    Download,
+    Finished,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub struct LinkProblem {
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub struct RemoteDevice {
+    pub app: String,
+    pub platform: String,
+    pub protocols: Vec<String>,
+    pub active_transfers: u32,
+    pub transfer_slots: u32,
+    pub send_limit: Option<u64>,
+    pub receive_limit: Option<u64>,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub struct Latency {
+    pub median_ms: f64,
+    pub min_ms: f64,
+    pub max_ms: f64,
+    pub jitter_ms: f64,
+    pub samples: u32,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub struct Measurement {
+    pub bytes: u64,
+    pub ms: f64,
+    pub average_bps: f64,
+    pub peak_bps: f64,
+    pub stability: Option<f64>,
+    pub samples: Vec<f64>,
+}
+
+/// Another device waits for the permission to run a speed test.
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub struct LinkRequest {
+    pub id: String,
+    pub peer_id: String,
+    pub seconds: u64,
+    pub max_bytes: u64,
+    pub expires_at: String,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub struct LinkServing {
+    pub id: String,
+    pub peer_id: String,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub struct LocalTest {
+    pub active: bool,
+    pub report: Option<LocalReport>,
+    pub error: Option<String>,
+    pub finished_at: Option<String>,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub struct LocalReport {
+    pub stage: LocalStage,
+    pub test_bytes: u64,
+    pub write_bps: Option<f64>,
+    pub read_bps: Option<f64>,
+    #[serde(default)]
+    pub read_cached: bool,
+    pub hash_bps: Option<f64>,
+    pub free_bytes: Option<u64>,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalStage {
+    Writing,
+    Reading,
+    Hashing,
+    Finished,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportFormat {
+    Txt,
+    Json,
+}
+
+/// A paired device asks for files, or this one has asked. It never names any files.
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub struct FileRequest {
+    pub id: String,
+    pub direction: RequestDirection,
+    pub peer_id: String,
+    pub text: String,
+    pub created_at: String,
+    pub expires_at: String,
+    pub status: FileRequestStatus,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestDirection {
+    Incoming,
+    Outgoing,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileRequestStatus {
+    Sending,
+    Waiting,
+    Pending,
+    Accepted,
+    Declined,
+    Cancelled,
+    Withdrawn,
+    Expired,
+    Failed,
+}
+
+/// The comparison of a received transfer with its saved digests.
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub struct IntegrityCheck {
+    pub transfer_id: String,
+    pub filename: String,
+    pub active: bool,
+    pub done_bytes: u64,
+    pub total_bytes: u64,
+    pub report: Option<IntegrityReport>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub struct IntegrityReport {
+    pub outcome: IntegrityOutcome,
+    pub reason: Option<String>,
+    pub matching: u64,
+    pub modified: u64,
+    pub missing: u64,
+    pub unreadable: u64,
+    pub extra: Option<u64>,
+    #[serde(default)]
+    pub checked_bytes: u64,
+    #[serde(default)]
+    pub modified_names: Vec<String>,
+    #[serde(default)]
+    pub missing_names: Vec<String>,
+    #[serde(default)]
+    pub extra_names: Vec<String>,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntegrityOutcome {
+    Verified,
+    Modified,
+    Missing,
+    Unable,
+}
+
+/// The result of the last comparison of a history entry.
+#[derive(Deserialize, Serialize)]
+pub struct IntegrityResult {
+    pub outcome: IntegrityOutcome,
+    pub reason: Option<String>,
+    pub matching: Option<u64>,
+    pub modified: Option<u64>,
+    pub missing: Option<u64>,
+    pub unreadable: Option<u64>,
+    pub extra: Option<u64>,
+    pub checked_at: String,
+}
+
+/// Saved choices. The backend checks the content.
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub struct Preset {
+    pub id: String,
+    pub kind: PresetKind,
+    pub name: String,
+    pub content: Value,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PresetKind {
+    Exclusions,
+    Transfer,
+}
+
+#[derive(Deserialize)]
+pub struct PresetRequest {
+    pub id: Option<String>,
+    pub kind: PresetKind,
+    pub name: String,
+    pub content: Value,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -607,6 +985,7 @@ pub struct HistoryItem {
     /// How often the transfer was started. Resumed attempts are not listed twice.
     pub attempts: Option<u32>,
     pub average_bps: Option<f64>,
+    pub integrity: Option<IntegrityResult>,
 }
 
 /// Which entries the history lists or exports. Dates are local days.
@@ -678,6 +1057,7 @@ pub struct HistorySource {
     pub peer_id: Option<String>,
     pub total_bytes: u64,
     pub mode: Option<FolderMode>,
+    pub exclusions: Option<Rules>,
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
@@ -803,7 +1183,7 @@ mod tests {
                 "id": id, "created_at": "", "label": "Project", "items": 1, "recipients": [peer],
                 "update": true, "parts": [{
                     "id": id, "peer_id": peer, "kind": "folder", "mode": "update",
-                    "filename": "Project", "status": "interrupted", "error": "Lost"
+                    "filename": "Project", "status": "interrupted", "error": "Lost", "skipped": 3
                 }]
             }],
             "connection": {
@@ -821,11 +1201,54 @@ mod tests {
             "pending_requests": [{
                 "id": "job:2", "peer_id": peer, "filename": "Project", "total_bytes": 9,
                 "status": "preparing", "update": true, "notice": "Too large"
+            }],
+            "selections": [{
+                "id": "job:1", "direction": "send", "peer_id": peer, "offered_files": 25,
+                "offered_bytes": 90, "accepted_files": 8, "accepted_bytes": 30,
+                "skipped": ["a.jpg"], "selected_at": ""
+            }],
+            "link": {
+                "current": {
+                    "peer_id": peer, "test": true, "started_at": "",
+                    "report": { "stage": "upload", "address": "10.0.0.2:7878", "current_bps": 1.5 }
+                },
+                "results": [{
+                    "peer_id": peer, "checked_at": "", "last_contact": null, "speed": null,
+                    "report": {
+                        "stage": "finished", "problem": { "code": "refused", "message": "Off" }
+                    }
+                }],
+                "requests": [{
+                    "id": "job:4", "peer_id": peer, "seconds": 5, "max_bytes": 9, "expires_at": ""
+                }],
+                "serving": [{ "id": "job:5", "peer_id": peer }],
+                "local": {
+                    "active": false, "error": null, "finished_at": "",
+                    "report": { "stage": "finished", "test_bytes": 9, "write_bps": 1.0 }
+                }
+            },
+            "file_requests": [{
+                "id": id, "direction": "incoming", "peer_id": peer, "text": "Photos",
+                "created_at": "", "expires_at": "", "status": "pending", "error": null
+            }],
+            "integrity": {
+                "transfer_id": "job:1", "filename": "a", "active": false, "done_bytes": 1,
+                "total_bytes": 1, "error": null, "report": {
+                    "outcome": "unable", "reason": "Unknown", "matching": 0, "modified": 0,
+                    "missing": 0, "unreadable": 0, "extra": null
+                }
+            },
+            "presets": [{
+                "id": id, "kind": "exclusions", "name": "Rust",
+                "content": { "directories": ["target"] }
             }]
         });
         let snapshot: Snapshot = serde_json::from_value(state.clone()).unwrap();
         let shown = serde_json::to_value(&snapshot).unwrap();
-        for field in ["connection", "operations", "device_groups", "auto_accepted"] {
+        for field in [
+            "connection", "operations", "device_groups", "auto_accepted", "selections",
+            "file_requests", "presets",
+        ] {
             let (shown, state) = (&shown[field], &state[field]);
             let (shown, state) = if shown.is_array() { (&shown[0], &state[0]) } else { (shown, state) };
             for (key, value) in state.as_object().unwrap() {
@@ -833,5 +1256,9 @@ mod tests {
             }
         }
         assert!(snapshot.settings.minimize_to_tray && snapshot.settings.incoming_transfers);
+        assert!(snapshot.settings.organize == Organize::None);
+        assert!(snapshot.link.results[0].report.problem.is_some());
+        assert_eq!(shown["link"]["current"]["report"]["stage"], "upload");
+        assert!(snapshot.integrity.unwrap().report.unwrap().extra.is_none());
     }
 }

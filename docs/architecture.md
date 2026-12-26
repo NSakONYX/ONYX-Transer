@@ -22,6 +22,22 @@ If startup fails in development, check the selected interpreter, its dependencie
 
 Development builds can use an absolute `ONYX_BACKEND_EXECUTABLE` for testing the managed backend. The installed desktop locates the packaged backend relative to Tauri's resource directory. The backend resolves the engine beside its own executable.
 
+## Protocol versions
+
+The TLS handshake selects what a connection is for. The client offers the application protocols that it needs, and the server picks the first one that it knows. All of them use the same port, TLS 1.3 and the certificates of both devices.
+
+| Application protocol | Format | Purpose |
+| --- | --- | --- |
+| `onyx-folder-update/1` | `ONB8` | Smart Folder Update |
+| `onyx-folders/1` | `ONB6` | Folders |
+| `onyx-files/2` | `ONB9`, `ONB5` | Several files, of which the receiver can choose some |
+| `onyx-files/1` | `ONB7`, `ONB5` | Several files with one approval |
+| `onyx-link/1` | messages | [Connection checks and speed tests](#onyx-link) |
+| `onyx-requests/1` | messages | [Requests for files](#requests-for-files) |
+| `onyx-receipts/1` | `ONB4`, `ONB5` | Single files, known to all versions since 0.9.0 |
+
+`onyx-files/2`, `onyx-link/1` and `onyx-requests/1` are not part of 0.10.0-beta. A client always offers `onyx-receipts/1` as well. An older device selects that one, and the newer device then either uses the older format or stops before it sends anything and says what the other device lacks. No existing format has changed.
+
 ## Folder transfers
 
 A folder uses an `ONB6` session, which the engine negotiates through the TLS application protocol `onyx-folders/1`. A sender that finds no folder support on the other device stops before it sends anything.
@@ -33,6 +49,14 @@ The receiver puts the folder together in a private `.onyx-*.part` directory insi
 The resume store treats a folder as one transfer with the usual limits, locks, receipts and expiry. Its state is bound to the peer's certificate fingerprint, the transfer ID and the manifest digest. When a transfer is resumed, the receiver checks the complete files and the saved part of the next one, and continues at the first file that is missing or damaged. If the final confirmation is lost, the receipt answers the next attempt without another copy.
 
 Deleting the data of a large folder can take longer than the API waits. `resume-discard` therefore only marks it, and the backend runs the engine's `resume-clean` command in the background after a discard, at startup and every 15 minutes.
+
+### Exclusions
+
+`exclusions` in `POST /api/transfers/send` holds rules for `directories`, `files`, `extensions` and `patterns`, up to 200 together. The scan applies them while it lists the folder, so a left out file never enters the manifest, and everything after it, including a Smart Folder Update and the digests, only knows the selected files. The receiver learns nothing about the rules.
+
+Rules compare names below the source folder without letter case. The source folder is the root of every rule, also of one that begins with `/`. `..`, drive letters and control characters are refused, so a rule cannot refer to anything outside. The comparison has no recursion and no regular expressions. Without a rule nothing is left out.
+
+The rules are saved with the queued task, the operation, the history record and the resume entry. A resumed transfer scans the folder with the same rules and continues only if the manifest is the same. The scan reports `excluded_files`, `excluded_bytes` and the share of each rule. A left out directory is walked only to count it, within the limits of a scan, and the interface shows if the count is not complete.
 
 `POST /api/transfers/send` accepts `files` and `folders`. It creates one task for the files and one for every folder. Tasks above the session limit wait in the [queue](#transfer-queue). Transfers, requests, partial transfers and history records of a folder carry `file_count`, and those with progress `files_done`. Both are `null` for a file.
 
@@ -59,6 +83,12 @@ Both engines report the steps as `phase` with `analysing`, `copying` or `verifyi
 A sender of files offers the application protocols `onyx-receipts/1` and `onyx-files/1`. A receiver that knows `onyx-files/1` selects it. Older receivers select `onyx-receipts/1` and get an unchanged `ONB5` session with a request for every file.
 
 With `onyx-files/1`, two or more files use an `ONB7` session. The sender first transmits a list in the format of a folder manifest that contains only files. The receiver checks the names and the number of files, asks the user once and makes sure that every name is free. Each file then follows exactly as in an `ONB5` session, with its own checksum, resume entry, receipt and history record, but without another question. The receiver refuses a file whose name or size differs from the accepted list. Single files and resumed transfers use `ONB5`. The formats of `ONB4`, `ONB5` and `ONB6` have not changed.
+
+### Accepting some of the files
+
+With `onyx-files/2`, an `ONB9` session begins like `ONB7`. After the approval the receiver sends the digest of the list and the numbers of the files that its user has chosen. The sender refuses a different digest, unknown or repeated numbers and an empty choice, and then transmits only these files. Each of them follows as before, with its own checksum, resume entry, receipt and history record. The names that are free, the space and the limits are checked for the chosen files only.
+
+`POST /api/requests/{id}/decision` takes the choice as `files`. The backend accepts it only if the request has `selectable`. The sender reports `files_selected` with the names that were not wanted. They get neither a session nor a history record, so they never count as transferred, and they are not sent again when the transfer is resumed. A folder is still accepted as a whole, because its manifest and its digests describe all of it.
 
 A file is received into a private `.onyx-*.part` file in the receive directory. When its checksum has been verified, the engine gives it the final name with a hard link, which cannot replace an existing file, and removes the private name after the receipt is saved. On volumes without hard links, such as exFAT, FAT32 and some network shares, it moves the file to a name that is still free instead.
 
@@ -127,7 +157,61 @@ The rules of a device are applied in the backend before a request is shown. The 
 
 Decisions are made one after another under the backend lock, so simultaneous requests cannot share the same allowance. A failed condition turns the request into an ordinary one, and `notice` explains why. The engine validates an automatically accepted transfer exactly like any other: the admission limits, names, paths, manifest, free space, digests and the rule never to replace a file are not part of the approval. `auto_accepted` in the state messages lists the latest 16 decisions, and the history marks them.
 
+## ONYX Link
+
+`onyx-link/1` checks the connection between two paired devices. [`link.rs`](../engine/src/link.rs) contains both sides and is the same code on the desktop and on the phone.
+
+1. Both devices send their version, platform, protocols, bandwidth limits and the number of active transfers.
+2. The client measures the round trip of twelve small messages.
+3. It can ask for a speed test. After the consent of the other device, random data travels to it for five seconds and then back.
+
+The data uses the connection of a transfer with its encryption and its bandwidth limits, and the side that receives it counts and discards it. The result is therefore what ONYX Transfer reaches without storage. It is neither the speed of the internet nor the nominal speed of the network card.
+
+A paired device gets no additional rights through this:
+
+- The profile of a device has `link_tests` with `ask`, `always` or `never`. The default is `ask`, and a question expires after 45 seconds. A device whose pairing was not confirmed is always refused.
+- The other device limits a test to 10 seconds and 1 GiB in each direction, whatever it is asked for. This version asks for 5 seconds and 512 MiB. A device that sends more is disconnected.
+- Only one test runs at a time, and none begins while a transfer is active on either device.
+- After a test a device has to wait 10 seconds, and 60 seconds after a refusal.
+- The check before the test ends after 15 seconds. Both sides can cancel at any time.
+
+`POST /api/peers/{fingerprint}/link` starts a check, with `test` for a speed test. The state messages carry `link`, with the last result of each device, the running check, questions and tests that others run here. The last result of each device is saved in SQLite and deleted together with the trust in it.
+
+If a check fails, the engine reports a code for what it has observed, such as `refused`, `timeout`, `identity` or `incompatible`. The interface turns it into possible explanations. A connection without an answer looks the same whether a device is off or a firewall discards the packets, so the app never names one of them as the cause.
+
+`POST /api/local-test` measures this computer: it writes up to 256 MiB of random data to a new file in the receive directory for at most three seconds, reads it back and hashes data in memory. The file has no name that a user could have chosen, and the operating system deletes it when the engine closes it or ends. On Windows and Linux the test bypasses the cache where the file system allows it. If the test cannot, it says so.
+
+`POST /api/peers/{fingerprint}/link/report` writes a report as text or JSON to a file that the user has chosen. By default names, addresses, identities and paths are removed, also from error messages. Keys, tokens and codes are not available to the module that writes it.
+
+## Requests for files
+
+`onyx-requests/1` carries a short message about files that one user would like to have. A request consists of an ID, up to 500 characters of text and the time for which it is valid, which is at most 24 hours. It cannot name files, and no answer says anything about the files of the other device.
+
+The other user chooses files and folders in the usual form. `POST /api/file-requests/{id}/send` then starts an ordinary transfer, which the first device still has to approve. The messages `cancel`, `decline` and `accept` only update the state of a request. They are sent once. If one is lost, the request ends with its validity.
+
+- Only paired devices with a confirmed pairing can ask. A device can have five open requests, and the engine accepts six new ones and 60 messages from it within ten minutes.
+- A closed request stays known for two days, so that nobody can deliver it a second time.
+- Open requests are saved and continue after a restart. Removing trust ends them.
+
+## Integrity check
+
+The history keeps the SHA-256 digest of every received file. For a folder the engine saves the manifest and the digests of its files in the `integrity` directory of the profile when the folder arrives. `POST /api/history/{id}/verify` compares the saved files with them and reports `verified`, `modified`, `missing` or `unable`. For a folder it counts matching, changed, missing and additional files and lists up to 50 names of each kind.
+
+The check only reads, uses one buffer of a fixed size and does not follow links. Without the digests from the transfer the result is `unable`. The app never computes a new digest and presents it as a confirmation. Records without a history entry are deleted.
+
+## Presets
+
+A preset holds rules for exclusions or a prepared transfer with its sources, recipients, priority and mode. It is saved in SQLite, up to 64 of each kind, and belongs to this device only. Using one fills in the form on the Transfer page after a check of the sources, the devices and their protocols. The user starts the transfer, and the receiver approves it as always. A preset cannot contain a directory of the receiver.
+
+## Steps and speeds of a transfer
+
+At the end of a transfer the engine reports `transfer_steps` with the time of each step: preparing, scanning, hashing, waiting for the approval, comparing, transferring and finishing. The steps follow each other, and one that did not happen is missing. Reading, hashing, network and writing overlap within a step. They are reported separately as `during` and are never added up. The backend adds the time in the queue. SQLite stores these totals.
+
+The interface keeps the speed of the last two minutes, or three on the phone, in memory while a transfer is listed. These samples are not written to the database.
+
 ## Receive location
+
+`organize` in the settings and in the profile of a device puts received files into subfolders by `day`, `month`, `device`, `type`, `device_day` or `device_day_type`. The default is `none`. The backend builds the path from its own date and from a cleaned name of the device, in which everything except letters, digits and a few signs becomes a hyphen. A name that is empty or reserved on Windows becomes `Device-` with the start of the fingerprint. The type comes from the file name, never from the contents. The sender has no influence on the choice, and the request shows the resulting folder before the approval. Files that are already there stay where they are.
 
 `POST /api/requests/{id}/location` with a `receive_directory` changes where one pending transfer is saved. The backend prepares the directory like the one in the settings and refuses directories inside the profile. The engine then repeats the request with the new directory, the existing files in `taken_names` and, for a folder, the name it will get. It checks the free names and the space again after the approval.
 
@@ -149,7 +233,7 @@ An authenticated peer takes a transfer slot. If all 4 are in use, its connection
 
 ## Request notifications
 
-The desktop shows a system notification when a transfer or pairing request arrives while its window is minimized or unfocused. The text is fixed and contains no file or device name. Clicking it opens the window and focuses the request. The notification has no action that answers the request. It is withdrawn when the request is answered or expires, when the window gains focus and when the `notifications` setting is turned off.
+The desktop shows a system notification when a transfer, a pairing request, a request for files or the question about a speed test arrives while its window is minimized or unfocused. The text is fixed and contains no file or device name. Clicking it opens the window and focuses the request. The notification has no action that answers the request. It is withdrawn when the request is answered or expires, when the window gains focus and when the `notifications` setting is turned off.
 
 Windows uses toast notifications, macOS the UserNotifications framework and Linux the `org.freedesktop.Notifications` service. The settings page shows a note if the system blocks them. Windows needs the Start menu shortcut that the installer creates, and macOS needs the application bundle. A Wayland compositor may highlight the window instead of raising it.
 

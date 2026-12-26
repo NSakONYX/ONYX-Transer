@@ -1,9 +1,20 @@
 //! What the user has decided about a paired device. Nobody else learns any of it.
 use serde::{Deserialize, Serialize};
 
+use crate::organize::Organize;
 use crate::platform::SaveTarget;
 
 const MAX_ALIAS: usize = 64;
+
+/// Whether a device can run speed tests with this phone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkTests {
+    #[default]
+    Ask,
+    Always,
+    Never,
+}
 
 /// Belongs to the cryptographic identity of a device and ends with the trust in it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,6 +29,9 @@ pub struct Profile {
     pub auto_accept: bool,
     /// The most bytes that are accepted this way at the same time.
     pub auto_accept_limit: u64,
+    /// Subfolders for its files.
+    pub organize: Organize,
+    pub link_tests: LinkTests,
 }
 
 impl Default for Profile {
@@ -28,6 +42,8 @@ impl Default for Profile {
             save_target: None,
             auto_accept: false,
             auto_accept_limit: 1 << 30,
+            organize: Organize::None,
+            link_tests: LinkTests::Ask,
         }
     }
 }

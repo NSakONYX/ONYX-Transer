@@ -1,41 +1,88 @@
 import { useState } from "react";
-import { Files, Folder, Images, Inbox, Link2, LoaderCircle, Send, WifiOff, X } from "lucide-react";
-import { formatBytes } from "../../../frontend/src/services/format.ts";
+import { Bookmark, Check, ChevronRight, FileInput, Files, FilterX, Folder, Images, Inbox, Link2, LoaderCircle, Send, WifiOff, X } from "lucide-react";
+import { countRules, ruleSummary, wholeFolder } from "../../../frontend/src/services/exclusions.ts";
+import { formatBytes, formatFiles } from "../../../frontend/src/services/format.ts";
+import type { FileRequest } from "../../../frontend/src/types/backend.ts";
 import { PageHeader } from "../components/Brand.tsx";
 import { Switch } from "../components/Controls.tsx";
 import { DeviceRow } from "../components/DeviceRow.tsx";
+import { ExclusionsSheet } from "../components/ExclusionsSheet.tsx";
 import { FileList } from "../components/FileList.tsx";
 import { HistoryList } from "../components/HistoryList.tsx";
+import { PeerRequests, useNames } from "../components/PeerRequests.tsx";
+import { PresetList, SavePresetSheet, UsePresetSheet } from "../components/PresetSheets.tsx";
 import { PickButtons, SkippedSheet } from "../components/SelectionSheets.tsx";
 import { Sheet } from "../components/Sheet.tsx";
 import { TransferCard } from "../components/TransferCard.tsx";
 import { useCore, usePick } from "../hooks/useCore.tsx";
-import { core, type Transfer } from "../services/core.ts";
+import { core, type Prepared, type SelectedFile, type Transfer } from "../services/core.ts";
 import { countItems, describeFiles, describeSelected, isMoving, sum } from "../services/transfers.ts";
 
 /** Finished transfers that are useful here. The history has all of them. */
 const RECENT = 3;
 
+/** How much the rules leave out of all selected folders. */
+function savingsOf(selection: SelectedFile[]) {
+  const folders = selection.flatMap(({ bytes, folder }) => (folder?.excluded ? { bytes: bytes ?? 0, files: folder.files, excluded: folder.excluded } : []));
+  return {
+    files: sum(folders.map(({ excluded }) => excluded.files)),
+    bytes: sum(folders.map(({ excluded }) => excluded.bytes)),
+    complete: folders.every(({ excluded }) => excluded.complete),
+    whole: sum(folders.map((item) => wholeFolder(item.bytes, item.files, item.excluded).bytes)),
+    rules: folders.flatMap(({ excluded }) => excluded.rules),
+  };
+}
+
+/** What the rules do to the selected folders. */
+function Savings({ selection }: { selection: SelectedFile[] }) {
+  const { files, bytes, complete, whole, rules } = savingsOf(selection);
+  if (!files) return <p className="note">The rules match nothing in {selection.filter((item) => item.folder).length === 1 ? "this folder" : "these folders"}.</p>;
+  const least = complete ? "" : "at least ";
+  return (
+    <details className="savings">
+      <summary>Leaves out {least}{formatFiles(files)} and {least}{formatBytes(bytes)} of {formatBytes(whole)}</summary>
+      <ul>{rules.map(({ rule, files, bytes }, index) => <li key={index}><code>{rule}</code> {formatFiles(files)}, {formatBytes(bytes)}</li>)}</ul>
+    </details>
+  );
+}
+
 interface TransferPageProps {
   history: Transfer[] | undefined;
-  recipient: string | undefined;
-  onRecipient: (fingerprint: string) => void;
+  recipients: string[];
+  onRecipients: (fingerprints: string[]) => void;
+  /** The request for files that this transfer answers. */
+  answering: FileRequest | undefined;
+  onStopAnswering: () => void;
+  onShow: (target: string) => void;
+  onPrepared: (prepared: Prepared) => void;
   onRequest: (id: number) => void;
   onPair: () => void;
   onHistory: () => void;
   onResend: (transfer: Transfer) => void;
 }
 
-export function TransferPage({ history, recipient, onRecipient, onRequest, onPair, onHistory, onResend }: TransferPageProps) {
+export function TransferPage({
+  history, recipients, onRecipients, answering, onStopAnswering, onShow, onPrepared, onRequest, onPair, onHistory, onResend,
+}: TransferPageProps) {
   const { state, act } = useCore();
   const pick = usePick();
   const [reviewing, setReviewing] = useState(false);
   const [sending, setSending] = useState(false);
   const [update, setUpdate] = useState(false);
   const [explained, setExplained] = useState<number>();
-  const { selection, requests, transfers } = state;
+  const [excluding, setExcluding] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [preset, setPreset] = useState<string>();
+  const nameOf = useNames();
+  const { selection, requests, transfers, exclusions } = state;
+  const presets = state.presets.filter((preset) => preset.kind === "transfer");
+  const shownPreset = presets.find(({ id }) => id === preset);
+  const rules = countRules(exclusions);
   const paired = state.devices.filter((device) => device.paired);
-  const chosen = paired.find((device) => device.fingerprint === recipient) ?? (paired.length === 1 ? paired[0] : undefined);
+  const wanted = answering ? [answering.peer_id] : recipients;
+  const listed = paired.filter((device) => wanted.includes(device.fingerprint));
+  const chosen = listed.length || answering ? listed : paired.length === 1 ? paired : [];
+  const names = chosen.map(({ name }) => name).join(", ");
   const known = selection.every((file) => file.bytes !== null);
   const bytes = sum(selection.map((file) => file.bytes ?? 0));
   const size = known ? formatBytes(bytes) : bytes ? `at least ${formatBytes(bytes)}` : "unknown size";
@@ -48,11 +95,13 @@ export function TransferPage({ history, recipient, onRecipient, onRequest, onPai
   const moving = transfers.filter(isMoving).length - waiting;
 
   async function send() {
-    if (!chosen || sending) return;
+    if (!chosen.length || sending) return;
     setSending(true);
-    if (await act(core.send(chosen.fingerprint, update && folders.length > 0))) {
+    const changes = update && folders.length > 0;
+    if (await act(answering ? core.answerFileRequest(answering.id, changes) : core.send(chosen.map(({ fingerprint }) => fingerprint), changes))) {
       setReviewing(false);
       setUpdate(false);
+      if (answering) onStopAnswering();
       core.haptic("confirm");
       void core.requestNotifications().catch(() => false);
     }
@@ -85,9 +134,19 @@ export function TransferPage({ history, recipient, onRecipient, onRequest, onPai
         </section>
       )}
 
+      <PeerRequests all={false} answering={answering?.id} onShow={onShow} />
+
+      {answering && (
+        <section className="card banner answering" role="status">
+          <FileInput size={20} aria-hidden="true" />
+          <p><strong>Files for {nameOf(answering.peer_id)}</strong>{answering.text && <><br /><span className="message">{answering.text}</span></>}</p>
+          <button className="icon-button" type="button" aria-label="Answer later" onClick={onStopAnswering}><X size={18} aria-hidden="true" /></button>
+        </section>
+      )}
+
       {selection.length === 0 ? (
         <section className="card picker">
-          <h2>Send files</h2>
+          <h2>{answering ? "Choose what to send" : "Send files"}</h2>
           <PickButtons primary />
         </section>
       ) : (
@@ -115,16 +174,31 @@ export function TransferPage({ history, recipient, onRecipient, onRequest, onPai
                 <button className="text-button" type="button" onClick={() => void pick("folder")}><Folder size={17} aria-hidden="true" />Folder</button>
               </div>
             </div>
+            {folders.length > 0 && (
+              <button className="row card exclusions" type="button" onClick={() => setExcluding(true)}>
+                <span className="row-icon"><FilterX size={20} aria-hidden="true" /></span>
+                <span className="row-text"><strong>Leave out files</strong><small>{rules ? ruleSummary(exclusions) : "Such as target/ or node_modules/. Nothing is left out now."}</small></span>
+                <ChevronRight className="muted" size={20} aria-hidden="true" />
+              </button>
+            )}
+            {rules > 0 && folders.length > 0 && !reading && <Savings selection={selection} />}
           </section>
           <section>
-            <div className="section-heading"><h2 id="recipients">Send to</h2></div>
+            <div className="section-heading">
+              <h2 id="recipients">Send to</h2>
+              {!answering && paired.length > 1 && <small>{chosen.length > 1 ? `${chosen.length} devices` : "One or more devices"}</small>}
+            </div>
             {paired.length > 0 ? (
-              <div className="card list" role="radiogroup" aria-labelledby="recipients">
-                {paired.map((device) => (
-                  <DeviceRow key={device.fingerprint} device={device} checked={device === chosen} onPress={() => onRecipient(device.fingerprint)}>
-                    <span className="radio" aria-hidden="true" />
-                  </DeviceRow>
-                ))}
+              <div className="card list" role="group" aria-labelledby="recipients">
+                {(answering ? chosen : paired).map((device) => {
+                  const checked = chosen.includes(device);
+                  return (
+                    <DeviceRow key={device.fingerprint} device={device} checked={checked} fixed={Boolean(answering)}
+                      onPress={() => onRecipients(checked ? wanted.filter((id) => id !== device.fingerprint) : [...chosen.map(({ fingerprint }) => fingerprint), device.fingerprint])}>
+                      <span className="check" aria-hidden="true">{checked && <Check size={15} strokeWidth={3} />}</span>
+                    </DeviceRow>
+                  );
+                })}
               </div>
             ) : (
               <div className="card">
@@ -136,11 +210,18 @@ export function TransferPage({ history, recipient, onRecipient, onRequest, onPai
             )}
           </section>
           {paired.length > 0 && (
-            <button className="button primary large" type="button" disabled={!chosen || reading || broken} onClick={() => setReviewing(true)}>
-              <Send size={18} aria-hidden="true" />{broken ? "Remove the unreadable folder" : reading ? "Reading the folder…" : chosen ? "Continue" : "Choose a device"}
+            <button className="button primary large" type="button" disabled={!chosen.length || reading || broken} onClick={() => setReviewing(true)}>
+              <Send size={18} aria-hidden="true" />{broken ? "Remove the unreadable folder" : reading ? "Reading the folder…" : chosen.length ? "Continue" : "Choose a device"}
             </button>
           )}
         </>
+      )}
+
+      {selection.length === 0 && !answering && presets.length > 0 && (
+        <section>
+          <div className="section-heading"><h2>Presets</h2></div>
+          <PresetList presets={presets} onShow={setPreset} />
+        </section>
       )}
 
       {transfers.length > 0 && (
@@ -165,25 +246,31 @@ export function TransferPage({ history, recipient, onRecipient, onRequest, onPai
         </section>
       )}
 
-      {reviewing && chosen && selection.length > 0 && (
-        <Sheet title={`Send to ${chosen.name}?`} onClose={() => setReviewing(false)} actions={<>
+      {reviewing && chosen.length > 0 && selection.length > 0 && (saving
+        ? <SavePresetSheet recipients={chosen.map(({ fingerprint }) => fingerprint)} update={update && folders.length > 0} onClose={() => setSaving(false)} />
+        : <Sheet title={chosen.length > 1 ? `Send to ${chosen.length} devices?` : `Send to ${names}?`} onClose={() => setReviewing(false)} actions={<>
           <button className="button" type="button" onClick={() => setReviewing(false)}>Back</button>
           <button className="button primary" type="button" disabled={sending || reading || broken} onClick={() => void send()}>
             <Send size={18} aria-hidden="true" />Send
           </button>
         </>}>
-          <p className="lead">{countItems(selection)}, {size}</p>
+          <p className="lead">{countItems(selection)}, {size}{chosen.length > 1 && ` to each of ${names}`}</p>
           <FileList files={selection} note={describeSelected} />
           {skipped > 0 && <p className="note">{skipped === 1 ? "One item in the folder" : `${skipped} items in the folders`} cannot be sent and will be missing.</p>}
+          {rules > 0 && folders.length > 0 && <div><p className="note">Left out: {ruleSummary(exclusions)}</p><Savings selection={selection} /></div>}
           {folders.length > 0 && (
             <div className="card list">
               <Switch label="Only send changes" checked={update} onChange={setUpdate}
                 note="Compares the folder with an earlier copy on the computer, which is chosen there. Unchanged files are not sent again." />
             </div>
           )}
-          <p className="note">{folders.length > 0 && selection.length > 1 ? "Every folder is a transfer of its own, and someone has to accept each of them" : "Someone has to accept this"} on {chosen.name}, unless Auto-Accept is turned on there. The connection is encrypted, and every file is verified.</p>
+          <p className="note">{folders.length > 0 && selection.length > 1 ? "Every folder is a transfer of its own, and someone has to accept each of them" : "Someone has to accept this"} on {chosen.length > 1 ? "every device" : names}, unless Auto-Accept is turned on there. The connection is encrypted, and every file is verified.</p>
+          {!answering && <button className="text-button" type="button" onClick={() => setSaving(true)}><Bookmark size={16} aria-hidden="true" />Save as preset</button>}
         </Sheet>
       )}
+      {excluding && <ExclusionsSheet onClose={() => setExcluding(false)} />}
+      {shownPreset && <UsePresetSheet preset={shownPreset} onClose={() => setPreset(undefined)}
+        onUse={(prepared) => { setPreset(undefined); setUpdate(prepared.update); onPrepared(prepared); }} />}
       {explainedItem && <SkippedSheet item={explainedItem} onClose={() => setExplained(undefined)} />}
     </>
   );

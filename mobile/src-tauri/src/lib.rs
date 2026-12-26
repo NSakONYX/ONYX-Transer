@@ -44,6 +44,18 @@ pub struct Background {
     pub unrestricted: bool,
 }
 
+/// What the system tells about the local network. It does not know everything on every device.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NetworkInfo {
+    /// `wifi` or `ethernet`.
+    pub kind: Option<String>,
+    pub megahertz: Option<u32>,
+    /// The nominal speeds of the Wi-Fi, which no transfer reaches.
+    pub send_mbps: Option<u32>,
+    pub receive_mbps: Option<u32>,
+}
+
 /// What the user interface receives.
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -183,6 +195,8 @@ impl App {
                 Config {
                     data: info.data_directory,
                     device_name: info.device_name,
+                    app_version: env!("CARGO_PKG_VERSION").to_owned(),
+                    system: info.system,
                     local: system::PORTS,
                     remote: system::PORTS,
                 },
@@ -260,6 +274,7 @@ pub fn run() {
             commands::pick_source_folder,
             commands::answer_share,
             commands::deselect,
+            commands::set_exclusions,
             commands::send,
             commands::pause,
             commands::resume,
@@ -267,6 +282,25 @@ pub fn run() {
             commands::cancel,
             commands::save_again,
             commands::answer,
+            commands::save_exclusions,
+            commands::save_transfer,
+            commands::rename_preset,
+            commands::delete_preset,
+            commands::use_preset,
+            commands::request_files,
+            commands::cancel_file_request,
+            commands::decline_file_request,
+            commands::answer_file_request,
+            commands::dismiss_file_request,
+            commands::check_link,
+            commands::cancel_link_check,
+            commands::answer_link_request,
+            commands::stop_serving,
+            commands::test_storage,
+            commands::cancel_storage_test,
+            commands::save_link_report,
+            commands::verify,
+            commands::cancel_verify,
             commands::pair,
             commands::answer_pairing,
             commands::get_pairing_code,
@@ -285,6 +319,7 @@ pub fn run() {
             commands::show_saved,
             commands::request_notifications,
             commands::get_background,
+            commands::get_network,
             commands::open_system_settings,
             commands::haptic,
         ])

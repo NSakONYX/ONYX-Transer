@@ -109,7 +109,7 @@ class ProfileTests(unittest.IsolatedAsyncioTestCase):
         await manager.handle_event("server", event)
         await self.settle()
         if manager.bridge.relocate.await_count:
-            _, _, directory = manager.bridge.relocate.await_args.args
+            _, _, directory, _ = manager.bridge.relocate.await_args.args
             manager.bridge.relocate.reset_mock()
             await manager.handle_event("server", event | {"receive_directory": directory})
             await self.settle()

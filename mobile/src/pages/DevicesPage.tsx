@@ -5,10 +5,18 @@ import { ConnectSheet } from "../components/ConnectSheet.tsx";
 import { Badge, DeviceRow } from "../components/DeviceRow.tsx";
 import { DeviceSheet } from "../components/DeviceSheet.tsx";
 import { Fingerprint } from "../components/Fingerprint.tsx";
+import { PeerRequests } from "../components/PeerRequests.tsx";
 import { useCore } from "../hooks/useCore.tsx";
 import { core } from "../services/core.ts";
 
-export function DevicesPage({ onSend }: { onSend: (fingerprint: string) => void }) {
+interface DevicesPageProps {
+  onSend: (fingerprint: string) => void;
+  onLink: (fingerprint: string) => void;
+  /** Show a request of a device. */
+  onShow: (target: string) => void;
+}
+
+export function DevicesPage({ onSend, onLink, onShow }: DevicesPageProps) {
   const { state, act } = useCore();
   const [shown, setShown] = useState<string>();
   const [connecting, setConnecting] = useState(false);
@@ -27,6 +35,7 @@ export function DevicesPage({ onSend }: { onSend: (fingerprint: string) => void 
   return (
     <>
       <PageHeader title="Devices" />
+      <PeerRequests all onShow={onShow} />
       <section>
         <div className="section-heading"><h2>Paired</h2></div>
         {paired.length ? (
@@ -89,7 +98,8 @@ export function DevicesPage({ onSend }: { onSend: (fingerprint: string) => void 
       </section>
 
       {details?.profile && <DeviceSheet device={details} profile={details.profile} onClose={() => setShown(undefined)}
-        onSend={() => { setShown(undefined); onSend(details.fingerprint); }} />}
+        onSend={() => { setShown(undefined); onSend(details.fingerprint); }}
+        onLink={() => onLink(details.fingerprint)} />}
       {connecting && <ConnectSheet onClose={() => setConnecting(false)} onChoose={onSend} />}
     </>
   );

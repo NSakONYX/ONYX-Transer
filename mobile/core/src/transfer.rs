@@ -2,7 +2,9 @@
 use std::path::{Path, PathBuf};
 
 use onyx_engine::folder::check_root;
+use onyx_engine::folder::exclusions::Rules;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::network::now;
 use crate::platform::{Notice, NoticeKind, SaveTarget};
@@ -74,6 +76,8 @@ pub enum FileStatus {
     Unsaved,
     Done,
     Failed,
+    /// The other device did not want this file.
+    Skipped,
 }
 
 /// Why a queued transfer has not started.
@@ -105,12 +109,40 @@ pub struct Folder {
     /// How many files the earlier copy already had.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unchanged: Option<u32>,
+    /// What of them did not have to be sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reused_bytes: Option<u64>,
+    /// What the user leaves out. Continuing and updating use the same rules.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rules: Option<Rules>,
+    /// How much that is, as far as it was counted before sending.
+    pub excluded_files: u64,
+    pub excluded_bytes: u64,
+}
+
+/// A part of the offered files was accepted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Selected {
+    pub offered_files: u32,
+    pub offered_bytes: u64,
+    pub accepted_files: u32,
+    pub accepted_bytes: u64,
+}
+
+/// The last comparison of received files with their digests.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Integrity {
+    pub checked_at: String,
+    /// A report of the engine.
+    pub report: Value,
 }
 
 /// A long step in which no data crosses the network.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PhaseName {
+    /// Reading files for their checksums before they are offered.
+    Hashing,
     /// Comparing with an earlier copy.
     Analysing,
     /// Taking files from an earlier copy.
@@ -177,6 +209,9 @@ pub struct TransferFile {
     pub export: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<Folder>,
+    /// The folder below the save target in which it is saved.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub subfolder: String,
 }
 
 impl TransferFile {
@@ -194,6 +229,7 @@ impl TransferFile {
             directory: None,
             export: None,
             folder: None,
+            subfolder: String::new(),
         }
     }
 }
@@ -236,6 +272,24 @@ pub struct Transfer {
     /// Something about a completed transfer that the user should know.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<String>,
+    /// How long its steps took, in the form of the engine. Several files add up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<Value>,
+    /// Milliseconds for writing received files to the place that the user has chosen.
+    #[serde(default)]
+    pub saving_ms: u64,
+    #[serde(default)]
+    pub queued_ms: u64,
+    /// Since when it waits, in milliseconds since the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_since: Option<i64>,
+    /// How often it continued after an interruption.
+    #[serde(default)]
+    pub resumes: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<Selected>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrity: Option<Integrity>,
 }
 
 impl Transfer {
@@ -265,24 +319,55 @@ impl Transfer {
             auto_accepted: false,
             target: None,
             notice: None,
+            steps: None,
+            saving_ms: 0,
+            queued_ms: 0,
+            queued_since: None,
+            resumes: 0,
+            selected: None,
+            integrity: None,
+        }
+    }
+
+    /// The files that both users want to transfer.
+    pub fn wanted(&self) -> impl Iterator<Item = &TransferFile> {
+        self.files.iter().filter(|file| file.status != FileStatus::Skipped)
+    }
+
+    pub fn enter_queue(&mut self) {
+        self.status = Status::Queued;
+        self.queued_since = Some(milliseconds());
+    }
+
+    pub fn leave_queue(&mut self) {
+        if let Some(since) = self.queued_since.take() {
+            self.queued_ms += milliseconds().saturating_sub(since).max(0) as u64;
+        }
+    }
+
+    /// Add how long the steps for one file took.
+    pub fn add_steps(&mut self, steps: Value) {
+        match &mut self.steps {
+            Some(sum) => add_numbers(sum, steps),
+            None => self.steps = Some(steps),
         }
     }
 
     /// The space on this phone that a running transfer will still take: the rest of the data,
     /// and a copy for other applications beside the private one.
     pub fn space_left(&self) -> u64 {
-        let open = || self.files.iter().filter(|file| file.status != FileStatus::Done);
+        let open = || self.wanted().filter(|file| file.status != FileStatus::Done);
         let rest: u64 = open().map(|file| file.bytes.saturating_sub(file.transferred)).sum();
         // Files are saved one after the other.
         rest + open().map(|file| file.bytes).max().unwrap_or(0)
     }
 
     pub fn total_bytes(&self) -> u64 {
-        self.files.iter().map(|file| file.bytes).sum()
+        self.wanted().map(|file| file.bytes).sum()
     }
 
     pub fn transferred_bytes(&self) -> u64 {
-        self.files.iter().map(|file| file.transferred).sum()
+        self.wanted().map(|file| file.transferred).sum()
     }
 
     pub fn percent(&self) -> u8 {
@@ -298,12 +383,12 @@ impl Transfer {
     }
 
     pub fn is_complete(&self) -> bool {
-        self.files.iter().all(|file| file.status == FileStatus::Done)
+        self.wanted().all(|file| file.status == FileStatus::Done)
     }
 
     /// A short name for all files together.
     pub fn title(&self) -> String {
-        describe_files(self.files.iter().map(|file| file.name.as_str()))
+        describe_files(self.wanted().map(|file| file.name.as_str()))
     }
 
     /// Find a file by what the engine reports about it.
@@ -373,6 +458,31 @@ impl Transfer {
         } else {
             self.outcome.unwrap_or(Status::Failed)
         };
+    }
+}
+
+fn milliseconds() -> i64 {
+    (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
+}
+
+/// Add all numbers in a tree of objects to those of another one.
+fn add_numbers(sum: &mut Value, more: Value) {
+    match (sum, more) {
+        (Value::Object(sum), Value::Object(more)) => {
+            for (key, value) in more {
+                match sum.get_mut(&key) {
+                    Some(old) => add_numbers(old, value),
+                    None => {
+                        sum.insert(key, value);
+                    }
+                }
+            }
+        }
+        (sum, more) => {
+            if let (Some(a), Some(b)) = (sum.as_f64(), more.as_f64()) {
+                *sum = (a + b).into();
+            }
+        }
     }
 }
 
@@ -454,6 +564,22 @@ mod tests {
         assert_eq!((transfer.measured, transfer.attempts, transfer.wait), (None, 0, None));
         // Six bytes are missing, and saving needs a second copy.
         assert_eq!(transfer.space_left(), 16);
+    }
+
+    #[test]
+    fn a_file_that_nobody_wanted_is_never_a_completed_one() {
+        let files = vec![TransferFile::new("a", 1), TransferFile::new("b", 2)];
+        let mut transfer = Transfer::new(String::new(), Direction::Send, "", "", files);
+        transfer.files[0].status = FileStatus::Skipped;
+        assert_eq!((transfer.total_bytes(), transfer.title().as_str()), (2, "b"));
+        assert!(!transfer.is_complete());
+        transfer.files[1].status = FileStatus::Done;
+        assert!(transfer.is_complete());
+        for steps in [r#"{"total_ms":1.5,"during":{"read_ms":1}}"#, r#"{"wait_ms":2,"total_ms":2}"#] {
+            transfer.add_steps(serde_json::from_str(steps).unwrap());
+        }
+        let expected = r#"{"during":{"read_ms":1},"total_ms":3.5,"wait_ms":2}"#;
+        assert_eq!(transfer.steps.unwrap(), serde_json::from_str::<Value>(expected).unwrap());
     }
 
     #[test]

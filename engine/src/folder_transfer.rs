@@ -21,14 +21,16 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 
 use crate::approval::{self, Contents, Offer};
-use crate::diagnostics::{self, Recording};
+use crate::diagnostics::{self, Recording, Step, within};
 use crate::events::{Direction, Event, TransferInfo, emit};
+use crate::folder::exclusions::Rules;
 use crate::folder::{self, MAX_MANIFEST_SIZE, Manifest, scan};
 use crate::folder_staging::{
     Failure, Staging, available_name, native, recover_publication, require_space,
 };
 use crate::folder_update::{ordered, read_reused, receive_hashes, report, send_hashes};
 use crate::host;
+use crate::integrity;
 use crate::progress::{PhaseProgress, TransferProgress};
 use crate::protocol::{
     ResumeHeader, TransferStatus, expect_status, folder_confirmed, receive_position,
@@ -58,8 +60,9 @@ pub fn send_new(
     peer_id: &str,
     path: &Path,
     update: bool,
+    exclusions: Rules,
 ) -> io::Result<()> {
-    let (location, manifest) = read_source(path, session)?;
+    let (location, manifest) = read_source(path, &exclusions, session)?;
     let (key, entry) = new_entry(store)?;
     let mut metadata = Metadata::new(
         key,
@@ -70,7 +73,10 @@ pub fn send_new(
         location,
         Some(stream.sock.peer_addr()?.to_string()),
     );
-    metadata.folder = Some(new_state(&manifest, update));
+    metadata.folder = Some(FolderState {
+        exclusions: (!exclusions.is_empty()).then_some(exclusions),
+        ..new_state(&manifest, update)
+    });
     send(stream, session, &entry, metadata, Some(manifest))
 }
 
@@ -117,7 +123,7 @@ fn send(
         emit(Event::TransferAwaitingReceiver { transfer: &info });
 
         let mut confirmed = |stream: &mut ClientTls| {
-            folder_confirmed(stream).inspect_err(|error| {
+            within(Step::Wait, || folder_confirmed(stream)).inspect_err(|error| {
                 unavailable = resume
                     && matches!(
                         error.kind(),
@@ -145,11 +151,14 @@ fn send(
             stream.read_exact(&mut based)?;
             found.based = based[0] == 1;
             if found.based {
-                let hashes = send_hashes(stream, session, &metadata.location, &files, &info)?;
-                PhaseProgress::new(&info, "copying", 0);
-                if confirmed(stream)? {
-                    return Err(refusal(TransferStatus::Complete as u8));
-                }
+                let hashes = within(Step::Compare, || {
+                    let hashes = send_hashes(stream, session, &metadata.location, &files, &info)?;
+                    PhaseProgress::new(&info, "copying", 0);
+                    if folder_confirmed(stream)? {
+                        return Err(refusal(TransferStatus::Complete as u8));
+                    }
+                    Ok(hashes)
+                })?;
                 let reused = read_reused(stream, files.len())?;
                 files = ordered(&files, &reused);
                 announced = Some(ordered(&hashes, &reused));
@@ -355,11 +364,26 @@ fn new_state(manifest: &Manifest, update: bool) -> FolderState {
     }
 }
 
-fn read_source(path: &Path, session: &Session) -> io::Result<(PathBuf, Manifest)> {
-    if let Some(manifest) = host::read_folder(path, &mut || session.check()) {
+fn read_source(
+    path: &Path,
+    exclusions: &Rules,
+    session: &Session,
+) -> io::Result<(PathBuf, Manifest)> {
+    within(Step::Scan, || list_source(path, exclusions, session))
+}
+
+fn list_source(
+    path: &Path,
+    exclusions: &Rules,
+    session: &Session,
+) -> io::Result<(PathBuf, Manifest)> {
+    let exclusions = exclusions
+        .compile()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    if let Some(manifest) = host::read_folder(path, &exclusions, &mut || session.check()) {
         return Ok((path.to_owned(), manifest?));
     }
-    let scan = scan::scan(path, || session.check())?;
+    let scan = scan::scan_selected(path, &exclusions, false, || session.check())?;
     if let Some(manifest) = scan.manifest {
         return Ok((scan.location, manifest));
     }
@@ -381,7 +405,9 @@ fn read_source(path: &Path, session: &Session) -> io::Result<(PathBuf, Manifest)
 }
 
 fn read_same_source(metadata: &Metadata, session: &Session) -> io::Result<Manifest> {
-    let (_, manifest) = read_source(&metadata.location, session)?;
+    // The same rules apply for the whole life of a transfer.
+    let exclusions = metadata.folder.as_ref().and_then(|folder| folder.exclusions.clone());
+    let (_, manifest) = read_source(&metadata.location, &exclusions.unwrap_or_default(), session)?;
     if Sha256::digest(manifest.encode())[..] != metadata.sha256 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -495,6 +521,7 @@ pub fn receive_folder(
     let entry = store.wait_for_entry(&key).inspect_err(|_| {
         let _ = send_status(stream, TransferStatus::Rejected);
     })?;
+    let record_key = key.clone();
     let peer = stream.sock.peer_addr()?.to_string();
     // Drop the entry before replying with a terminal status so an immediate retry can lock it.
     let saved = match find_saved(&entry, &offer, peer_id, session, update) {
@@ -541,12 +568,14 @@ pub fn receive_folder(
         }
     };
     let mut info = transfer_info(session.id, &metadata, Direction::Receive, &peer);
+    let recorded = info.clone();
+    // The user must see the times whatever becomes of the folder.
+    let _recording = Recording::start(&recorded);
     let mut approved = false;
     let mut stored = resuming;
     let mut started = resuming;
     let mut published = false;
     let result = (|| -> Result<(), Failure> {
-        let _recording = Recording::start(&info);
         require_space(&metadata.location, &manifest, metadata.offset)?;
         let approval = approval::request(
             session,
@@ -566,10 +595,11 @@ pub fn receive_folder(
         )?;
         approved = true;
         session.check()?;
-        if approval.directory != metadata.location {
-            require_space(&approval.directory, &manifest, 0)?;
-            metadata.filename = available_name(&approval.directory, manifest.root())?;
-            metadata.location = approval.directory;
+        let directory = approval.place.directory;
+        if directory != metadata.location {
+            require_space(&directory, &manifest, 0)?;
+            metadata.filename = available_name(&directory, manifest.root())?;
+            metadata.location = directory;
         }
         let info = &TransferInfo {
             filename: metadata.filename.clone(),
@@ -589,7 +619,9 @@ pub fn receive_folder(
             stream.flush()?;
             if based {
                 stream.sock.replace_read_timeout(DATA_TIMEOUT);
-                announced = Some(receive_hashes(stream, session, &manifest, info)?);
+                announced = Some(within(Step::Compare, || {
+                    receive_hashes(stream, session, &manifest, info)
+                })?);
             }
         }
 
@@ -617,7 +649,9 @@ pub fn receive_folder(
             let mut staging = Staging::create(&entry, &manifest, &mut metadata, &mut beat)?;
             if let (Some(base), Some(announced)) = (&approval.base, &announced) {
                 let mut phase = PhaseProgress::new(info, "copying", info.total_bytes);
-                staging.reuse(base, announced, &mut phase, &mut beat)?;
+                within(Step::Compare, || {
+                    staging.reuse(base, announced, &mut phase, &mut beat)
+                })?;
             }
             staging
         };
@@ -664,6 +698,7 @@ pub fn receive_folder(
         PhaseProgress::new(info, "verifying", 0);
         let digests = staging.verify(&mut beat)?;
         host::folder_verified(staging.directory(), &manifest, &digests)?;
+        integrity::record(&record_key, &manifest, &digests);
         staging.publish(session, &mut beat, &mut published)
     })();
 

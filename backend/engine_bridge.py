@@ -80,20 +80,23 @@ class EngineBridge:
         return events
 
     @staticmethod
-    async def send_decision(process, request_id, accept, base=None):
+    async def send_decision(process, request_id, accept, base=None, files=None, busy=False):
         await EngineBridge.send_command(
             process, {"request_id": request_id, "accept": accept}
             | ({"base": base} if base is not None else {})
+            | ({"files": files} if files is not None else {})
+            | ({"busy": True} if busy else {})
         )
 
     @staticmethod
-    async def relocate(process, request_id, receive_directory):
+    async def relocate(process, request_id, receive_directory, by_type=False):
         await EngineBridge.send_command(
             process,
             {
                 "command": "relocate",
                 "request_id": request_id,
                 "receive_directory": receive_directory,
+                "by_type": by_type,
             },
         )
 
@@ -104,7 +107,9 @@ class EngineBridge:
         )
 
     @staticmethod
-    async def configure(process, device_name, receive_directory, bandwidth_limit):
+    async def configure(
+        process, device_name, receive_directory, bandwidth_limit, opposite_limit=None
+    ):
         await EngineBridge.send_command(
             process,
             {
@@ -112,6 +117,7 @@ class EngineBridge:
                 "device_name": device_name,
                 "receive_directory": receive_directory,
                 "bandwidth_limit": bandwidth_limit,
+                "opposite_limit": opposite_limit,
             },
         )
 

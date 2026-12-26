@@ -8,13 +8,17 @@ from pathlib import Path
 from uuid import uuid4
 
 from .config import DATA_DIRECTORY, validate_address
+from .device_link import DeviceLink
 from .device_profiles import DeviceProfiles
 from .direct_connection import DirectConnection
 from .discovery import Discovery
 from .engine_bridge import EngineBridge
+from .file_requests import FileRequests
 from .incoming import Incoming
+from .integrity import Integrity
 from .operations import RETRYABLE, UNFINISHED, Operations
 from .pairing import Pairing
+from .presets import Presets
 from .receiver import Receiver
 from .transfer_manager import TransferManager, source_details
 from .transfer_queue import TransferQueue
@@ -32,6 +36,8 @@ class EngineManager:
 
         self.pending_requests = {}
         self.request_results = deque(maxlen=8)
+        # Sets of which the receiver has accepted only a part.
+        self.selections = deque(maxlen=16)
         self.sessions = {}
         self.cancelled_sessions = deque(maxlen=64)
         self.resume_directory = (database.path.parent if database else DATA_DIRECTORY) / "resume"
@@ -53,6 +59,11 @@ class EngineManager:
         self.direct = DirectConnection(self)
         self.operations = Operations(self)
         self.incoming = Incoming(self)
+        self.link = DeviceLink(self)
+        self.file_requests = FileRequests(self)
+        self.integrity = Integrity(self)
+        self.presets = Presets(self)
+        self.background_tasks = set()
         self.trust_revision = 0
         self.history_revision = 0
 
@@ -70,12 +81,22 @@ class EngineManager:
         """Load what the last run has left, and start the background services."""
         await self.profiles.load()
         await self.operations.load()
+        await self.presets.load()
+        await self.link.load()
+        await self.file_requests.load()
         await self.pairing.configure()
         self.receiver.start()
         await self.queue.start()
         await self.operations.review()
         self.discovery.start(self.discovery_configuration)
         self.direct.start_monitor()
+        self.background(self.integrity.clean())
+
+    def background(self, operation):
+        """Run something that nobody waits for."""
+        task = asyncio.get_running_loop().create_task(operation)
+        self.background_tasks.add(task)
+        task.add_done_callback(self.background_tasks.discard)
 
     async def start_job(self, kind, arguments, peer_id=None):
         async with self.lock:
@@ -116,7 +137,7 @@ class EngineManager:
             self.jobs[job_id].update(
                 address=arguments[1],
                 peer_id=peer_id,
-                filename=task["filename"] if len(arguments) == 3 else None,
+                filename=task["filename"] if len(task["paths"]) == 1 else None,
                 operation_id=task["operation_id"],
                 priority=task["priority"],
                 mode=task["mode"],
@@ -181,6 +202,12 @@ class EngineManager:
 
         if kind == "server":
             environment.update(self.security.server_environment())
+            environment.update(self.integrity.environment())
+            # The opposite direction of a speed test.
+            environment["ONYX_SEND_LIMIT"] = str(self.bandwidth_limit("send_limit") or 0)
+        elif kind == "link":
+            environment.update(self.security.client_environment(peer_id))
+            environment["ONYX_RECEIVE_LIMIT"] = str(self.bandwidth_limit("receive_limit") or 0)
         elif kind == "send":
             environment.update(self.security.client_environment(peer_id))
 
@@ -188,6 +215,10 @@ class EngineManager:
         environment["ONYX_BANDWIDTH_LIMIT"] = str(limit or 0)
 
         return environment
+
+    def link_environment(self, peer_id):
+        """Return what the engine needs for a session without files."""
+        return self._job_environment("link", peer_id)
 
     async def watch_process(self, job_id, process):
         job = self.jobs[job_id]
@@ -262,6 +293,7 @@ class EngineManager:
 
             for key in expired_requests:
                 self.close_request(key, "interrupted")
+            self.link.job_ended(job_id)
 
             for key, session in list(self.sessions.items()):
                 if session["job_id"] == job_id:
@@ -330,10 +362,13 @@ class EngineManager:
             if task is None:
                 return None
             paths = [path for path in task["paths"] if Path(path).name == info["filename"]]
+            session = self.sessions.get(f"{job['id']}:{info.get('session_id')}")
             return {
                 "operation_id": task["operation_id"],
                 "mode": task["mode"],
-            } | (await asyncio.to_thread(source_details, paths[0]) if paths else {})
+                "exclusions": task["exclusions"],
+                "queued_seconds": task["queued_seconds"],
+            } | (session["context"] if session else {}) | (await asyncio.to_thread(source_details, paths[0]) if paths else {})
         session = self.sessions.get(f"{job['id']}:{info.get('session_id')}")
         return session["context"].copy() if session else None
 
@@ -388,6 +423,23 @@ class EngineManager:
                 session = self.sessions.get(f"{job_id}:{event['session_id']}")
                 if session is not None:
                     session["awaiting_receiver"] = event["awaiting"]
+
+            case "files_selected":
+                session = self.sessions.get(f"{job_id}:{event['session_id']}")
+                if session is not None:
+                    self.files_selected(job, session, event)
+
+            case "link_request":
+                # Reading the trust store must not delay other events.
+                self.background(self.link.requested(job_id, event))
+                return
+
+            case "link_serving":
+                self.link.served(job_id, event)
+
+            case "file_request":
+                self.background(self.file_requests.received(job_id, event))
+                return
 
             case "transfer_started" if job["kind"] == "send":
                 session = self.sessions.get(f"{job_id}:{event['transfer'].get('session_id')}")
@@ -459,7 +511,11 @@ class EngineManager:
                     "resuming": event["resuming"],
                     "receive_directory": event["receive_directory"],
                     "files": event.get("files"),
+                    # Whether the user can accept some of the files.
+                    "selectable": event.get("selectable", False),
                     "taken_names": event["taken_names"],
+                    # Every file goes to the subfolder for its type.
+                    "subfolders": event.get("subfolders", []),
                     "file_count": None,
                     "saved_name": None,
                     # A Smart Folder Update lets the user choose an earlier version.
@@ -472,6 +528,7 @@ class EngineManager:
                 request["status"] = self.incoming.arrived(request, previous)
                 session = self.sessions.get(request["session_id"])
                 if session is not None:
+                    session["peer_id"] = event["peer_id"]
                     session["context"] = {
                         "offered_name": (
                             event["filename"] if request["file_count"] is not None else None
@@ -483,6 +540,7 @@ class EngineManager:
                 request_key = f"{job_id}:{event['request_id']}"
 
                 self.close_request(request_key, event["decision"])
+                self.link.closed(request_key)
 
             case "error":
                 if event["context"] in ("connect", "busy"):
@@ -508,6 +566,26 @@ class EngineManager:
         self.notify()
         if event_type == "session_finished" and job["kind"] == "server":
             await self.refresh_resume_entries()
+
+    def files_selected(self, job, session, event):
+        """Remember that the receiver of several files has accepted only some of them."""
+        counts = {
+            key: event[key]
+            for key in ("offered_files", "offered_bytes", "accepted_files", "accepted_bytes")
+        }
+        session["context"]["selection"] = counts
+        session["file_count"] = event["accepted_files"]
+        skipped = [file["name"] for file in event["skipped"]]
+        if job["kind"] == "send":
+            self.queue.files_skipped(job["id"], skipped)
+            self.operations.files_skipped(self.queue.running.get(job["id"]), skipped)
+        self.selections.append(counts | {
+            "id": session["id"],
+            "direction": session["direction"],
+            "peer_id": job.get("peer_id") or session.get("peer_id"),
+            "skipped": skipped,
+            "selected_at": datetime.now(UTC).isoformat(),
+        })
 
     def close_request(self, request_key, decision):
         request = self.pending_requests.pop(request_key, None)
@@ -626,7 +704,7 @@ class EngineManager:
 
         return await asyncio.to_thread(check) | {
             "peer_id": entry["peer_id"], "total_bytes": entry["total_bytes"],
-            "mode": entry["mode"],
+            "mode": entry["mode"], "exclusions": entry["exclusions"],
         }
 
     async def delete_history_entry(self, transfer_id):
@@ -638,6 +716,8 @@ class EngineManager:
             raise RuntimeError("Discard the saved data of this transfer first.")
         if not await asyncio.to_thread(self.database.delete_transfer, transfer_id):
             raise RuntimeError("This transfer has not finished yet.")
+        if entry["direction"] == "receive" and entry["file_count"] is not None:
+            await self.integrity.forget(entry["resume_key"])
         self.history_revision += 1
         self.notify()
 
@@ -709,6 +789,8 @@ class EngineManager:
             "device_name": self.settings["device_name"],
             "receive_directory": self.settings["receive_directory"],
             "bandwidth_limit": self.bandwidth_limit("receive_limit"),
+            # Zero stands for no limit.
+            "opposite_limit": self.bandwidth_limit("send_limit") or 0,
         }
 
     async def configure_receiver(self, job):
@@ -761,17 +843,22 @@ class EngineManager:
         receiver_available = job is not None and job["ready"]
         return self.settings["device_name"], receiver_available, self.pairing.available
 
-    def new_tasks(self, address, files, folders, peer, *, folder_mode=None, **details):
+    def new_tasks(
+        self, address, files, folders, peer, *, folder_mode=None, exclusions=None, **details
+    ):
         """Send the files in one session and every folder in its own."""
         new_task = self.queue.new_task
         tasks = [new_task("files", address, peer, files, **details)] if files else []
         return tasks + [
-            new_task("folder", address, peer, [folder], mode=folder_mode, **details)
+            new_task(
+                "folder", address, peer, [folder], mode=folder_mode, exclusions=exclusions,
+                **details,
+            )
             for folder in folders
         ]
 
     async def send_files(
-        self, address, files, folders, peer_id, *, priority=None, update=False
+        self, address, files, folders, peer_id, *, priority=None, update=False, exclusions=None
     ):
         """Send to a device at a certain address. Sessions above the limit wait."""
         async with self.lock:
@@ -779,7 +866,7 @@ class EngineManager:
             tasks = self.new_tasks(
                 address, files, folders, peer,
                 priority=priority or self.profiles.get(peer_id)["priority"],
-                folder_mode="update" if update else None,
+                folder_mode="update" if update else None, exclusions=exclusions,
             )
             return await self._finish_operation(self.queue.add(tasks))
 
@@ -796,7 +883,9 @@ class EngineManager:
                 continue
         return None
 
-    async def send(self, recipients, files, folders, *, priority=None, update=False):
+    async def send(
+        self, recipients, files, folders, *, priority=None, update=False, exclusions=None
+    ):
         """Send one selection to every recipient. They do not depend on each other.
 
         A device that is away keeps its transfers in the queue. Returns the job IDs and
@@ -815,7 +904,7 @@ class EngineManager:
                 tasks += self.new_tasks(
                     address, files, folders, peer,
                     priority=priority or self.profiles.get(peer_id)["priority"],
-                    folder_mode="update" if update else None,
+                    folder_mode="update" if update else None, exclusions=exclusions,
                 )
 
             async def start():
@@ -1125,6 +1214,7 @@ class EngineManager:
                     [path for path in paths if path not in folders], folders, peer,
                     priority=self.profiles.get(peer_id)["priority"],
                     operation_id=operation_id, folder_mode=part["mode"],
+                    exclusions=part.get("exclusions"),
                 )
                 planned.append((task_id, keys, tasks))
 
@@ -1267,6 +1357,8 @@ class EngineManager:
                     await self.drop_queued(fingerprint.lower())
                     # Its permissions, alias and groups must not outlive the trust.
                     self.direct.verified.pop(fingerprint.lower(), None)
+                    await self.link.forget(fingerprint.lower())
+                    await self.file_requests.forget(fingerprint.lower())
                     await self.profiles.forget(fingerprint.lower())
                 else:
                     await self.profiles.paired(result["fingerprint"], result["name"])
@@ -1338,7 +1430,7 @@ class EngineManager:
             "sessions": [
                 {
                     key: value for key, value in session.items()
-                    if key not in ("cancelled_transfer", "paused_transfer", "context")
+                    if key not in ("cancelled_transfer", "paused_transfer", "context", "peer_id")
                 }
                 for session in self.sessions.values()
             ],
@@ -1346,6 +1438,11 @@ class EngineManager:
             "operations": self.operations.snapshot(),
             "connection": self.direct.snapshot(),
             "auto_accepted": deepcopy(list(self.incoming.accepted)),
+            "selections": deepcopy(list(self.selections)),
+            "link": self.link.snapshot(),
+            "file_requests": self.file_requests.snapshot(),
+            "integrity": self.integrity.snapshot(),
+            "presets": self.presets.snapshot(),
             **self.profiles.snapshot(),
             "resume_entries": [
                 {
@@ -1410,6 +1507,9 @@ class EngineManager:
             ]
 
         await asyncio.gather(
+            self.link.close(),
+            self.integrity.cancel(),
+            self.file_requests.close(),
             self.discovery.close(),
             self.direct.close(),
             self.pairing.close(),
@@ -1420,6 +1520,7 @@ class EngineManager:
         )
         await self.queue.close()
         await self.profiles.close()
+        await asyncio.gather(*self.background_tasks, return_exceptions=True)
         if self.cleaning is not None:
             await asyncio.gather(self.cleaning, return_exceptions=True)
 
@@ -1518,20 +1619,31 @@ class EngineManager:
         request, _ = self._open_request(request_key)
         return await self.incoming.folder_versions(request) if request["update"] else []
 
-    async def approve_request(self, request_key, accept, base=None):
-        """Answer a request. A Smart Folder Update can use a local folder as its base."""
+    async def approve_request(self, request_key, accept, base=None, files=None):
+        """Answer a request. A Smart Folder Update can use a local folder as its base.
+
+        If the sender supports it, several files can be accepted in part.
+        """
         async with self.lock:
             request, process = self._open_request(request_key)
             if base is not None and not request["update"]:
                 raise RuntimeError("Only a Smart Folder Update can use an earlier version")
+            if files is not None:
+                if not accept or not request["selectable"]:
+                    raise RuntimeError("This transfer can only be accepted as a whole")
+                files = sorted(set(files))
+                if not files or files[0] < 0 or files[-1] >= len(request["files"]):
+                    raise RuntimeError("The selected files do not belong to this transfer")
 
             request["status"] = "responded"
             if accept:
                 # The session can already end while the answer is written.
-                self.incoming.reserve(request)
+                self.incoming.reserve(request, files=files)
 
             try:
-                await self.bridge.send_decision(process, request["request_id"], accept, base)
+                await self.bridge.send_decision(
+                    process, request["request_id"], accept, base, files
+                )
 
             except (OSError, RuntimeError):
                 self.incoming.withdraw(request)

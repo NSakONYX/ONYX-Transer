@@ -55,6 +55,23 @@
     "allow-move-queued",
     "allow-cancel-operation",
     "allow-retry-operation",
-    "allow-remove-operation"
+    "allow-remove-operation",
+    "allow-check-link",
+    "allow-cancel-link",
+    "allow-export-link-report",
+    "allow-decide-link-request",
+    "allow-stop-link-serving",
+    "allow-start-local-test",
+    "allow-cancel-local-test",
+    "allow-create-file-request",
+    "allow-cancel-file-request",
+    "allow-decline-file-request",
+    "allow-send-for-request",
+    "allow-dismiss-file-request",
+    "allow-verify-transfer",
+    "allow-cancel-verification",
+    "allow-dismiss-verification",
+    "allow-save-preset",
+    "allow-delete-preset"
   ]
 }

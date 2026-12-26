@@ -116,6 +116,7 @@ pub(super) fn supervise(inner: Arc<Inner>) {
             inner.check_conditions();
             conditions_checked = Some(Instant::now());
         }
+        inner.review_requests();
         inner.run_queue();
 
         let now = inner.state().foreground;
@@ -300,6 +301,28 @@ impl Inner {
                 format!("{} wants to send something.", request.peer_name),
             ));
         }
+        let link = &state.link;
+        if let Some(request) = link.requests.first() {
+            return Some(busy(
+                "Waiting for your answer".to_owned(),
+                format!("{} wants to test the connection.", state.peer_name(&request.peer_id)),
+            ));
+        }
+        if running.is_empty() && (link.is_active() || state.integrity.is_some()) {
+            let (title, action) = if link.is_active() {
+                ("Testing the connection", "cancel_link")
+            } else {
+                ("Checking received files", "cancel_verify")
+            };
+            let percent = state.integrity.as_ref().map(|check| {
+                (check.done_bytes as f64 / check.total_bytes.max(1) as f64 * 100.0).min(100.0) as u8
+            });
+            return Some(Activity {
+                percent: percent.filter(|_| !link.is_active()),
+                actions: vec![Action::new(action.to_owned(), "Cancel")],
+                ..busy(title.to_owned(), "ONYX Transfer is working.".to_owned())
+            });
+        }
         match running[..] {
             [] if pairing => Some(busy(
                 "Pairing devices".to_owned(),
@@ -347,7 +370,8 @@ fn transfer_activity(transfer: &Transfer) -> Activity {
     let sending = transfer.direction == Direction::Send;
     let mut actions = Vec::new();
     if matches!(transfer.status, Status::Connecting | Status::Waiting | Status::Active) {
-        if sending {
+        // Before the other user has answered, there is nothing to pause.
+        if sending && transfer.status == Status::Active {
             // What has arrived stays there, so this is the button that costs nothing.
             actions.push(Action::new(format!("pause:{}", transfer.id), "Pause"));
         }

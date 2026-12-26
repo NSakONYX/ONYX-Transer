@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use crate::events::Direction;
 use crate::file_limits::validate_filesize;
 use crate::folder::check_root;
+use crate::folder::exclusions::Rules;
 use crate::host;
 use crate::resume_transfer::FileId;
 
@@ -72,6 +73,9 @@ pub struct FolderState {
     /// Only for a Smart Folder Update.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update: Option<UpdateState>,
+    /// What the sender leaves out of its folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclusions: Option<Rules>,
 }
 
 /// What the receiver has found in an earlier version of the folder. The identical files

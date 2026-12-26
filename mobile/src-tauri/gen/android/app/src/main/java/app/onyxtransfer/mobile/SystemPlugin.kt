@@ -87,14 +87,21 @@ class SaveTargetArgs {
 @InvokeArg
 class ExportArgs {
   lateinit var target: SaveTargetArgs
+  /** Subfolders below the target, separated by slashes. */
+  var folder = ""
   lateinit var name: String
   var uri: String? = null
+
+  fun place() = Place(target, folder)
 }
 
 @InvokeArg
 class NamesArgs {
   lateinit var target: SaveTargetArgs
+  var folder = ""
   lateinit var names: List<String>
+
+  fun place() = Place(target, folder)
 }
 
 @InvokeArg
@@ -186,7 +193,8 @@ class SystemPlugin(private var activity: Activity) : Plugin(activity) {
   }
 
   private fun fail(invoke: Invoke, error: Throwable) {
-    invoke.reject(error.message ?: "Android refused this action.")
+    val code = if (error is MissingException) "missing" else null
+    invoke.reject(error.message ?: "Android refused this action.", code)
   }
 
   /** Run something that must not block the user interface. */
@@ -207,6 +215,7 @@ class SystemPlugin(private var activity: Activity) : Plugin(activity) {
       // This directory is private and never part of a backup.
       put("dataDirectory", context.noBackupFilesDir.resolve("onyx").path)
       put("deviceName", name?.takeIf { it.isNotBlank() } ?: Build.MODEL)
+      put("system", "Android ${Build.VERSION.RELEASE}")
     })
   }
 
@@ -388,7 +397,7 @@ class SystemPlugin(private var activity: Activity) : Plugin(activity) {
   fun beginExport(invoke: Invoke) {
     val args = invoke.parseArgs(ExportArgs::class.java)
     work(invoke) {
-      val (uri, descriptor) = documents.beginExport(args.target, args.name)
+      val (uri, descriptor) = documents.beginExport(args.place(), args.name)
       openedFile(uri, descriptor)
     }
   }
@@ -397,7 +406,7 @@ class SystemPlugin(private var activity: Activity) : Plugin(activity) {
   fun finishExport(invoke: Invoke) {
     val args = invoke.parseArgs(ExportArgs::class.java)
     work(invoke) {
-      val (uri, name) = documents.finishExport(args.target, Uri.parse(args.uri), args.name)
+      val (uri, name) = documents.finishExport(args.place(), Uri.parse(args.uri), args.name)
       JSObject().apply {
         put("uri", uri.toString())
         put("name", name)
@@ -432,7 +441,7 @@ class SystemPlugin(private var activity: Activity) : Plugin(activity) {
   @Command
   fun beginFolder(invoke: Invoke) {
     val args = invoke.parseArgs(ExportArgs::class.java)
-    work(invoke) { documents.beginFolder(args.target, args.name) }
+    work(invoke) { documents.beginFolder(args.place(), args.name) }
   }
 
   @Command
@@ -457,7 +466,7 @@ class SystemPlugin(private var activity: Activity) : Plugin(activity) {
   fun finishFolder(invoke: Invoke) {
     val args = invoke.parseArgs(ExportArgs::class.java)
     work(invoke) {
-      val (uri, name) = documents.finishFolder(args.target, Uri.parse(args.uri), args.name)
+      val (uri, name) = documents.finishFolder(args.place(), Uri.parse(args.uri), args.name)
       JSObject().apply {
         put("uri", uri.toString())
         put("name", name)
@@ -477,7 +486,7 @@ class SystemPlugin(private var activity: Activity) : Plugin(activity) {
   @Command
   fun takenNames(invoke: Invoke) {
     val args = invoke.parseArgs(NamesArgs::class.java)
-    work(invoke) { JSObject().put("names", JSArray(documents.takenNames(args.target, args.names))) }
+    work(invoke) { JSObject().put("names", JSArray(documents.takenNames(args.place(), args.names))) }
   }
 
   // Other apps
@@ -616,6 +625,9 @@ class SystemPlugin(private var activity: Activity) : Plugin(activity) {
       put("savesPower", power.isPowerSaveMode)
     })
   }
+
+  @Command
+  fun network(invoke: Invoke) = invoke.resolve(network.describe())
 
   /** What decides whether the app works in the background. */
   @Command

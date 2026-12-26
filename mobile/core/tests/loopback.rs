@@ -158,5 +158,5 @@ fn files_travel_from_a_document_to_the_downloads() {
     // Without trust, the device can neither send nor receive.
     phone.core.remove_device(&phone.id).unwrap();
     phone.core.add_files(vec![phone.document("secret", b"data")]);
-    assert!(phone.core.send(&phone.id, false).is_err());
+    assert!(phone.core.send(std::slice::from_ref(&phone.id), false).is_err());
 }

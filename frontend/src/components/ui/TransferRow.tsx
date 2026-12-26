@@ -4,10 +4,13 @@ import { OpenLocation } from "./OpenLocation";
 import { SavedTransferControls } from "./SavedTransferControls";
 import { SessionControls } from "./SessionControls";
 import { SpeedChart } from "./SpeedChart";
+import { LiveStages, StageBar } from "./StageBar";
 import { UpdateDetails } from "./UpdateDetails";
 import {
   formatBytes, formatDuration, formatEta, formatFiles, formatFilesDone, formatProgress, formatSpeed, progressValue,
 } from "../../services/format";
+import { ruleSummary } from "../../services/exclusions";
+import { selectionNote } from "../../services/requests";
 import { isMoving, stepProgress, transferStatus } from "../../services/transfers";
 import type { SpeedSample } from "../../services/speed";
 import type { ResumeEntry, Transfer, TransferSession } from "../../types/backend";
@@ -90,6 +93,7 @@ export const TransferRow = memo(function TransferRow({ transfer, name, session, 
         {entry && <SavedTransferControls item={entry} online={online} unsent={unsent} />}
       </div>
       {open && <div className="transfer-details" id={details}>
+        {active && <LiveStages transfer={transfer} />}
         <dl className="detail-list">
           <dt>{receiving ? "From" : "To"}</dt><dd>{name}{name !== transfer.peer && ` · ${transfer.peer}`}</dd>
           {moving && <><dt>Speed</dt><dd>{formatSpeed(transfer.speed_bps)}</dd>
@@ -98,11 +102,17 @@ export const TransferRow = memo(function TransferRow({ transfer, name, session, 
           {transfer.file_count !== null && <><dt>Files</dt><dd>{formatFilesDone(transfer.files_done, transfer.file_count)}</dd></>}
           {Number.isFinite(ended - started) && <><dt>Duration</dt><dd>{formatDuration((ended - started) / 1000)}{active && " so far"}</dd></>}
           {transfer.peak_bps !== null && <><dt>Highest speed</dt><dd>{formatSpeed(transfer.peak_bps)}</dd></>}
+          {!active && transfer.active_seconds && transfer.network_bytes !== null ? <><dt>Average speed</dt>
+            <dd>{formatSpeed(transfer.network_bytes / transfer.active_seconds)}</dd></> : null}
+          {!active && transfer.network_bytes !== null && <><dt>Network data</dt><dd>{formatBytes(transfer.network_bytes)}</dd></>}
+          {transfer.selection && <><dt>Chosen files</dt><dd>{selectionNote(transfer.selection, transfer.direction)}</dd></>}
+          {transfer.exclusions && <><dt>Left out</dt><dd>{ruleSummary(transfer.exclusions)}</dd></>}
           {transfer.auto_accepted && <><dt>Approval</dt><dd>Accepted automatically</dd></>}
           {transfer.mode === "update" && <UpdateDetails summary={transfer.update_summary} total={transfer.total_bytes} />}
           {transfer.location && <><dt>Saved to</dt><dd>{transfer.location}</dd></>}
         </dl>
-        {active && <SpeedChart samples={samples} />}
+        <SpeedChart samples={samples} />
+        {transfer.steps && <StageBar steps={transfer.steps} queued={transfer.queued_seconds} />}
       </div>}
     </li>
   );

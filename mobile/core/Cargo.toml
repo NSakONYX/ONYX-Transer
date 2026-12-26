@@ -1,6 +1,6 @@
 [package]
 name = "onyx-mobile-core"
-version = "0.2.0"
+version = "0.3.0"
 description = "Identity, pairing and transfers of ONYX Transfer on mobile devices"
 edition = "2024"
 

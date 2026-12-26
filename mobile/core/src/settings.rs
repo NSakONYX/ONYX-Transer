@@ -1,6 +1,7 @@
 //! What the user can change.
 use serde::{Deserialize, Serialize};
 
+use crate::organize::Organize;
 use crate::platform::SaveTarget;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,6 +31,8 @@ pub struct Settings {
     /// Bytes per second. Nothing means that there is no limit.
     pub send_limit: Option<u64>,
     pub receive_limit: Option<u64>,
+    /// Subfolders for received files.
+    pub organize: Organize,
 }
 
 impl Settings {
@@ -40,6 +43,9 @@ impl Settings {
         let limits = [self.send_limit, self.receive_limit];
         if limits.into_iter().flatten().any(|limit| limit < Self::MIN_LIMIT) {
             return Err("A speed limit must be at least 64 KiB per second.");
+        }
+        if self.organize == Organize::Off {
+            return Err("This choice is only for single devices.");
         }
         Ok(())
     }
@@ -58,6 +64,7 @@ impl Default for Settings {
             keep_receiver: false,
             send_limit: None,
             receive_limit: None,
+            organize: Organize::None,
         }
     }
 }

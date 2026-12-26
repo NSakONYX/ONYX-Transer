@@ -9,7 +9,7 @@ use std::time::UNIX_EPOCH;
 use zeroize::Zeroizing;
 
 use crate::platform::{
-    Activity, Conditions, Export, FolderExport, Node, Notice, Platform, SaveTarget, Saved,
+    Activity, Conditions, Export, FolderExport, Node, Notice, Place, Platform, SaveTarget, Saved,
 };
 
 pub struct TestPlatform {
@@ -59,11 +59,20 @@ impl TestPlatform {
         }
     }
 
-    fn directory(&self, target: &SaveTarget) -> PathBuf {
+    fn root(&self, target: &SaveTarget) -> PathBuf {
         match target {
             SaveTarget::Downloads => self.downloads.clone(),
             SaveTarget::Folder { uri, .. } => PathBuf::from(uri),
         }
+    }
+
+    fn directory(&self, place: &Place) -> io::Result<PathBuf> {
+        let root = self.root(&place.target);
+        // The target itself is never created.
+        fs::read_dir(&root)?;
+        let directory = root.join(&place.folder);
+        fs::create_dir_all(&directory)?;
+        Ok(directory)
     }
 }
 
@@ -123,8 +132,8 @@ impl Platform for TestPlatform {
         if cfg!(unix) && id.ends_with(STREAM_FILE) { stream(Path::new(id)) } else { File::open(id) }
     }
 
-    fn begin_export(&self, target: &SaveTarget, name: &str) -> io::Result<Export> {
-        let path = self.directory(target).join(format!("{name}.pending"));
+    fn begin_export(&self, place: &Place, name: &str) -> io::Result<Export> {
+        let path = self.directory(place)?.join(format!("{name}.pending"));
         let file = OpenOptions::new().write(true).create_new(true).open(&path)?;
         Ok(Export {
             uri: path.to_string_lossy().into_owned(),
@@ -132,9 +141,10 @@ impl Platform for TestPlatform {
         })
     }
 
-    fn finish_export(&self, target: &SaveTarget, uri: &str, name: &str) -> io::Result<Saved> {
-        let free = free_name(&self.directory(target), name);
-        let path = self.directory(target).join(&free);
+    fn finish_export(&self, place: &Place, uri: &str, name: &str) -> io::Result<Saved> {
+        let directory = self.directory(place)?;
+        let free = free_name(&directory, name);
+        let path = directory.join(&free);
         fs::rename(uri, &path)?;
         Ok(Saved {
             uri: path.to_string_lossy().into_owned(),
@@ -147,12 +157,12 @@ impl Platform for TestPlatform {
     }
 
     /// The downloads stand for a place with paths, all others for one without them.
-    fn begin_folder(&self, target: &SaveTarget, name: &str) -> io::Result<FolderExport> {
-        let path = self.directory(target).join(format!("{name}.pending"));
+    fn begin_folder(&self, place: &Place, name: &str) -> io::Result<FolderExport> {
+        let path = self.directory(place)?.join(format!("{name}.pending"));
         fs::create_dir(&path)?;
         Ok(FolderExport {
             uri: path.to_string_lossy().into_owned(),
-            path: (*target == SaveTarget::Downloads).then_some(path),
+            path: (place.target == SaveTarget::Downloads).then_some(path),
             atomic: true,
         })
     }
@@ -165,17 +175,22 @@ impl Platform for TestPlatform {
         File::create_new(Path::new(folder).join(path))
     }
 
-    fn finish_folder(&self, target: &SaveTarget, uri: &str, name: &str) -> io::Result<Saved> {
-        self.finish_export(target, uri, name)
+    fn finish_folder(&self, place: &Place, uri: &str, name: &str) -> io::Result<Saved> {
+        self.finish_export(place, uri, name)
     }
 
     fn discard_folder(&self, uri: &str) {
         let _ = fs::remove_dir_all(uri);
     }
 
-    fn taken_names(&self, target: &SaveTarget, names: &[&str]) -> io::Result<Vec<String>> {
-        let directory = self.directory(target);
-        fs::read_dir(&directory)?;
+    fn saved_path(&self, uri: &str) -> Option<PathBuf> {
+        Path::new(uri).starts_with(&self.downloads).then(|| PathBuf::from(uri))
+    }
+
+    fn taken_names(&self, place: &Place, names: &[&str]) -> io::Result<Vec<String>> {
+        let root = self.root(&place.target);
+        fs::read_dir(&root)?;
+        let directory = root.join(&place.folder);
         let taken = names.iter().filter(|name| directory.join(name).exists());
         Ok(taken.map(|name| (*name).to_owned()).collect())
     }

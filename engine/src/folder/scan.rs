@@ -3,8 +3,9 @@ use std::fmt;
 use std::fs::{self, Metadata};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use super::exclusions::{Applied, Matcher};
 use super::{Entry, Kind, MAX_ENTRIES, Manifest, check_path, check_root, too_many_entries};
 use crate::file_limits::validate_filesize;
 
@@ -55,10 +56,45 @@ pub struct Scan {
     pub manifest: Option<Manifest>,
     /// Everything that was skipped or prevents sending, sorted by path.
     pub issues: Vec<Issue>,
+    pub excluded: Excluded,
 }
 
-/// The check runs before every entry. Its error ends the scan.
-pub fn scan(path: &Path, mut check: impl FnMut() -> io::Result<()>) -> io::Result<Scan> {
+/// What the rules of the user have left out.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Excluded {
+    /// Every rule that applied, in the order of the rules.
+    pub rules: Vec<Applied>,
+    /// Whether the numbers include everything inside the folders that were left out.
+    pub complete: bool,
+}
+
+impl Excluded {
+    pub fn files(&self) -> u64 {
+        self.rules.iter().map(|rule| rule.files).sum()
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.rules.iter().map(|rule| rule.bytes).sum()
+    }
+}
+
+/// How long a preview can look into folders that are left out, and at how many entries.
+const MEASURE_TIME: Duration = Duration::from_secs(3);
+const MEASURE_ENTRIES: usize = 300_000;
+
+/// List a whole folder. The check runs before every entry. Its error ends the scan.
+pub fn scan(path: &Path, check: impl FnMut() -> io::Result<()>) -> io::Result<Scan> {
+    scan_selected(path, &Matcher::default(), false, check)
+}
+
+/// List a folder without what the rules leave out. Measuring also looks into the folders
+/// that are left out, in order to tell how much that saves.
+pub fn scan_selected(
+    path: &Path,
+    exclusions: &Matcher,
+    measure: bool,
+    mut check: impl FnMut() -> io::Result<()>,
+) -> io::Result<Scan> {
     let location = path.canonicalize()?;
     if !location.is_dir() {
         return Err(io::Error::new(
@@ -82,6 +118,12 @@ pub fn scan(path: &Path, mut check: impl FnMut() -> io::Result<()>) -> io::Resul
         });
     }
 
+    let mut applied: Vec<Option<Applied>> = vec![None; exclusions.len()];
+    let mut measuring = Measuring {
+        deadline: Instant::now() + MEASURE_TIME,
+        entries: MEASURE_ENTRIES,
+        complete: true,
+    };
     let mut visited = 0;
     let mut pending = vec![(location.clone(), String::new())];
     while let Some((directory, parent)) = pending.pop() {
@@ -121,6 +163,22 @@ pub fn scan(path: &Path, mut check: impl FnMut() -> io::Result<()>) -> io::Resul
                     continue;
                 }
             };
+            if let Some(rule) = exclusions.find(&path, metadata.is_dir()) {
+                let applied = applied[rule].get_or_insert_with(|| Applied {
+                    rule: exclusions.label(rule).to_owned(),
+                    files: 0,
+                    bytes: 0,
+                });
+                if metadata.is_file() {
+                    applied.files += 1;
+                    applied.bytes += metadata.len();
+                } else if metadata.is_dir() && measure {
+                    measuring.add(item.path(), applied, &mut check)?;
+                } else if metadata.is_dir() {
+                    measuring.complete = false;
+                }
+                continue;
+            }
             let supported = name.to_str().ok_or(ENCODING).and(check_path(&path));
             let kind = match classify(&metadata, supported) {
                 Ok(kind) => kind,
@@ -147,7 +205,62 @@ pub fn scan(path: &Path, mut check: impl FnMut() -> io::Result<()>) -> io::Resul
         location,
         manifest,
         issues,
+        excluded: Excluded {
+            rules: applied.into_iter().flatten().collect(),
+            complete: measuring.complete,
+        },
     })
+}
+
+/// Counts the contents of folders that are left out, up to a common limit.
+struct Measuring {
+    deadline: Instant,
+    entries: usize,
+    complete: bool,
+}
+
+impl Measuring {
+    /// What cannot be read is not sent either, so it only makes the numbers incomplete.
+    fn add(
+        &mut self,
+        directory: PathBuf,
+        applied: &mut Applied,
+        check: &mut impl FnMut() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut pending = vec![directory];
+        while let Some(directory) = pending.pop() {
+            let Ok(items) = fs::read_dir(&directory) else {
+                self.complete = false;
+                continue;
+            };
+            for item in items {
+                check()?;
+                if self.entries == 0 || Instant::now() >= self.deadline {
+                    self.complete = false;
+                    return Ok(());
+                }
+                self.entries -= 1;
+                // This does not follow links.
+                let Some(metadata) = item.ok().and_then(|item| {
+                    let metadata = item.metadata().ok()?;
+                    Some((item.path(), metadata))
+                }) else {
+                    self.complete = false;
+                    continue;
+                };
+                match metadata {
+                    (_, metadata) if metadata.is_symlink() => {}
+                    (path, metadata) if metadata.is_dir() => pending.push(path),
+                    (_, metadata) if metadata.is_file() => {
+                        applied.files += 1;
+                        applied.bytes += metadata.len();
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A link is skipped whatever its name is, because the name is never sent.
@@ -348,6 +461,46 @@ mod tests {
             reported,
             [("a/nul", false), ("con.txt", false), (&too_deep, false)]
         );
+    }
+
+    #[test]
+    fn exclusions_shape_the_manifest_and_are_measured() {
+        use super::super::exclusions::Rules;
+        let (temporary, root) = folder();
+        fs::create_dir_all(root.join("src/target/deep")).unwrap();
+        fs::create_dir_all(root.join("target")).unwrap();
+        fs::write(root.join("src/main.rs"), b"1234").unwrap();
+        fs::write(root.join("src/target/deep/a.bin"), b"12").unwrap();
+        fs::write(root.join("target/b.bin"), b"123").unwrap();
+        fs::write(root.join("debug.log"), b"12345").unwrap();
+        // The contents of a link belong to another place.
+        fs::write(temporary.0.join("outside.bin"), b"outside").unwrap();
+        link_directory(&temporary.0, &root.join("target/link"));
+
+        let rules = Rules {
+            directories: vec!["target".into(), "missing".into()],
+            extensions: vec!["log".into()],
+            ..Rules::default()
+        };
+        let matcher = rules.compile().unwrap();
+        let measured = scan_selected(&root, &matcher, true, || Ok(())).unwrap();
+        let manifest = measured.manifest.unwrap();
+        assert_eq!(paths(&manifest), ["src", "src/main.rs"]);
+        assert!(measured.excluded.complete);
+        assert_eq!((measured.excluded.files(), measured.excluded.bytes()), (3, 10));
+        let applied: Vec<_> = measured
+            .excluded
+            .rules
+            .iter()
+            .map(|applied| (applied.rule.as_str(), applied.files, applied.bytes))
+            .collect();
+        assert_eq!(applied, [("target/", 2, 5), ("*.log", 1, 5)]);
+
+        // The transfer lists the same files without looking into the others.
+        let sent = scan_selected(&root, &matcher, false, || Ok(())).unwrap();
+        assert_eq!(sent.manifest.unwrap(), manifest);
+        assert!(!sent.excluded.complete);
+        assert!(root.join("target/b.bin").is_file());
     }
 
     #[test]

@@ -29,6 +29,7 @@ class TransferManager:
             "transfer_cancelled",
             "transfer_paused",
             "transfer_phase",
+            "transfer_steps",
             "folder_compared",
         ):
             return None
@@ -80,8 +81,15 @@ class TransferManager:
                 "active_seconds": None,
                 "peak_bps": None,
                 "auto_accepted": False,
-                # What a Smart Folder Update does while no data crosses the network.
+                # What a long step does while no data crosses the network.
                 "phase": None,
+                # How long the steps took, known when the transfer ends.
+                "steps": None,
+                "queued_seconds": None,
+                # How many of the offered files the receiver has accepted.
+                "selection": None,
+                # What the sender left out of a folder.
+                "exclusions": None,
             } | (context or {})
 
         transfer = self.transfers[transfer_id]
@@ -110,6 +118,9 @@ class TransferManager:
                     "done_bytes": event["done_bytes"],
                     "total_bytes": event["total_bytes"],
                 }
+
+            case "transfer_steps":
+                transfer["steps"] = event["steps"]
 
             case "folder_compared":
                 transfer["update_summary"] = event["summary"]

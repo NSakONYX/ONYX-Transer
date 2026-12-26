@@ -41,6 +41,13 @@ pub const FOLDER_ALPN: &[u8] = b"onyx-folders/1";
 pub const FILES_ALPN: &[u8] = b"onyx-files/1";
 // ONB8 sessions, which reuse the files of an earlier version of a folder.
 pub const UPDATE_ALPN: &[u8] = b"onyx-folder-update/1";
+// ONB9 sessions. The receiver can choose some of the offered files. Otherwise they are
+// like those above.
+pub const SELECTION_ALPN: &[u8] = b"onyx-files/2";
+// Connection checks and speed tests, which transfer no files.
+pub const LINK_ALPN: &[u8] = b"onyx-link/1";
+// Messages about files that one user asks another one for.
+pub const REQUEST_ALPN: &[u8] = b"onyx-requests/1";
 /// How long a paused sender waits until its last data has arrived.
 const PAUSE_DEADLINE: Duration = Duration::from_secs(30);
 
@@ -75,7 +82,12 @@ pub fn recognize_pause(stream: &mut ServerTls, error: io::Error) -> io::Error {
 
 /// Whether the peer can answer a resume offer with Complete.
 pub fn has_receipts(protocol: Option<&[u8]>) -> bool {
-    matches!(protocol, Some(RECEIPT_ALPN | FILES_ALPN))
+    matches!(protocol, Some(RECEIPT_ALPN | FILES_ALPN | SELECTION_ALPN))
+}
+
+/// Whether single files can have all names that are valid on every system.
+pub fn has_portable_names(protocol: Option<&[u8]>) -> bool {
+    matches!(protocol, Some(FILES_ALPN | SELECTION_ALPN))
 }
 
 pub fn tls_provider() -> Arc<CryptoProvider> {
@@ -87,39 +99,76 @@ pub fn tls_provider() -> Arc<CryptoProvider> {
 
 const OTHER_DEVICE: &str = "Another device answers at this address, or ONYX Transfer was set up again there. Nothing was sent. If it is the right device, remove its trust and pair both devices again.";
 
-/// Say what a failed handshake means for the user of the sending device.
-pub fn explain(error: io::Error) -> io::Error {
+/// What a failed handshake says about the two devices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    Clock,
+    NotTrusted,
+    OtherIdentity,
+    NoCommonProtocol,
+    NotOnyx,
+}
+
+/// Nothing if the handshake did not fail because of a decision of either side.
+pub fn refusal(error: &io::Error) -> Option<Refusal> {
     use rustls::{AlertDescription as Alert, CertificateError as Certificate, Error as Tls};
-    let Some(cause) = error.get_ref().and_then(|cause| cause.downcast_ref::<Tls>()) else {
-        return error;
-    };
-    let message = match cause {
+    let cause = error.get_ref()?;
+    if cause.is::<WrongIdentity>() {
+        return Some(Refusal::OtherIdentity);
+    }
+    Some(match cause.downcast_ref::<Tls>()? {
         Tls::AlertReceived(Alert::CertificateExpired)
         | Tls::InvalidCertificate(
             Certificate::Expired
             | Certificate::ExpiredContext { .. }
             | Certificate::NotValidYet
             | Certificate::NotValidYetContext { .. },
-        ) => "The identity of a device is not valid at this time. Check the date and the time on both devices.",
+        ) => Refusal::Clock,
         Tls::AlertReceived(
             Alert::UnknownCA
             | Alert::AccessDenied
             | Alert::BadCertificate
             | Alert::CertificateUnknown
             | Alert::CertificateRequired,
-        ) => "The other device does not trust this one any more. Nothing was sent. Remove the trust on both devices and pair them again.",
-        Tls::InvalidCertificate(_) => OTHER_DEVICE,
+        ) => Refusal::NotTrusted,
+        Tls::InvalidCertificate(_) => Refusal::OtherIdentity,
         Tls::AlertReceived(
             Alert::ProtocolVersion | Alert::HandshakeFailure | Alert::NoApplicationProtocol,
         )
         | Tls::PeerIncompatible(_)
-        | Tls::NoApplicationProtocol => "The devices have no secure protocol in common. Update ONYX Transfer on both.",
-        Tls::InvalidMessage(_) => "The program at this address is not ONYX Transfer.",
-        _ => return error,
+        | Tls::NoApplicationProtocol => Refusal::NoCommonProtocol,
+        Tls::InvalidMessage(_) => Refusal::NotOnyx,
+        _ => return None,
+    })
+}
+
+/// Say what a failed handshake means for the user of the sending device.
+pub fn explain(error: io::Error) -> io::Error {
+    let Some(refusal) = refusal(&error) else {
+        return error;
     };
-    eprintln!("TLS error: {cause}");
+    let message = match refusal {
+        Refusal::Clock => "The identity of a device is not valid at this time. Check the date and the time on both devices.",
+        Refusal::NotTrusted => "The other device does not trust this one any more. Nothing was sent. Remove the trust on both devices and pair them again.",
+        Refusal::OtherIdentity => OTHER_DEVICE,
+        Refusal::NoCommonProtocol => "The devices have no secure protocol in common. Update ONYX Transfer on both.",
+        Refusal::NotOnyx => "The program at this address is not ONYX Transfer.",
+    };
+    eprintln!("TLS error: {error}");
     io::Error::new(io::ErrorKind::PermissionDenied, message)
 }
+
+/// The certificate is valid, but it belongs to another paired device.
+#[derive(Debug)]
+struct WrongIdentity;
+
+impl std::fmt::Display for WrongIdentity {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(OTHER_DEVICE)
+    }
+}
+
+impl std::error::Error for WrongIdentity {}
 
 fn tls_error(error: impl std::fmt::Display) -> io::Error {
     io::Error::other(error.to_string())
@@ -347,9 +396,9 @@ impl ServerSecurity {
     }
 }
 
-/// Offer the protocol that a session needs. An older receiver selects the one for
+/// Offer the protocols that a session can use. An older receiver selects the one for
 /// receipts instead.
-pub fn connect(socket: Transport, protocol: &[u8], peer: &Peer) -> io::Result<ClientTls> {
+pub fn connect(socket: Transport, protocols: &[&[u8]], peer: &Peer) -> io::Result<ClientTls> {
     let mut config = ClientConfig::builder_with_provider(tls_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(tls_error)?
@@ -359,7 +408,11 @@ pub fn connect(socket: Transport, protocol: &[u8], peer: &Peer) -> io::Result<Cl
             load_private_key()?,
         )
         .map_err(tls_error)?;
-    config.alpn_protocols = vec![RECEIPT_ALPN.to_vec(), protocol.to_vec()];
+    config.alpn_protocols = [RECEIPT_ALPN]
+        .iter()
+        .chain(protocols)
+        .map(|protocol| protocol.to_vec())
+        .collect();
 
     let server_name = ServerName::try_from(TLS_NAME)
         .map_err(tls_error)?
@@ -385,10 +438,7 @@ pub fn connect(socket: Transport, protocol: &[u8], peer: &Peer) -> io::Result<Cl
     )?;
 
     if fingerprint != peer.id {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            OTHER_DEVICE,
-        ));
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, WrongIdentity));
     }
 
     Ok(stream)

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use polling::{Event as Interest, Events, Poller};
 
 use crate::bandwidth::Share;
-use crate::diagnostics::{Stage, timed};
+use crate::diagnostics::{self, Stage, timed};
 use crate::events::{Direction, Event, emit, next_id};
 use crate::tcp_info::{self, TcpInfo};
 
@@ -117,6 +117,7 @@ impl Session {
             peer,
         });
 
+        diagnostics::begin();
         let result = operation(&self);
         let cancelled = self.finish();
         let paused = !cancelled && result.as_ref().is_err_and(is_pause);
@@ -281,6 +282,15 @@ impl Transport {
 
     pub fn peer_addr(&self) -> io::Result<SocketAddr> {
         self.socket.peer_addr()
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.socket.local_addr()
+    }
+
+    /// Apply the bandwidth limit of the other direction from now on.
+    pub fn set_direction(&mut self, direction: Direction) {
+        self.share = Some(Share::new(direction));
     }
 
     pub fn tcp_info(&self) -> Option<TcpInfo> {

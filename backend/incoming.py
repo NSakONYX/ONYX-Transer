@@ -46,11 +46,18 @@ class Incoming:
         profile = self.manager.profiles.get(request["peer_id"])
         if request["resuming"] or not (
             profile["auto_accept"] or profile["receive_directory"]
-            or profile["organize"] != "none"
+            or self.organize(profile) != "none"
         ):
             return "pending"
         self.prepare(request["id"])
         return "preparing"
+
+    def organize(self, profile):
+        """Return the kind of subfolders for the files of a device."""
+        chosen = profile["organize"]
+        if chosen == "off":
+            return "none"
+        return self.manager.settings["organize"] if chosen == "none" else chosen
 
     def prepare(self, key):
         task = asyncio.get_running_loop().create_task(self.run(key))
@@ -78,23 +85,31 @@ class Incoming:
         process = manager.processes.get(request["job_id"])
         if process is None:
             return False
-        own_folder = profile["receive_directory"] or profile["organize"] != "none"
+        organize = self.organize(profile)
+        own_folder = profile["receive_directory"] or organize != "none"
         if own_folder and not request["relocated"]:
             request["relocated"] = True
             try:
                 async with asyncio.timeout(STORAGE_SECONDS):
-                    directory = await asyncio.to_thread(
+                    directory, by_type = await asyncio.to_thread(
                         prepare_device_directory,
                         profile["receive_directory"] or manager.settings["receive_directory"],
-                        profile["organize"],
+                        organize,
+                        manager.profiles.label(request["peer_id"]),
+                        request["peer_id"],
                     )
             except (ValueError, OSError):
                 request["notice"] = FOLDER_UNAVAILABLE
                 return False
             if not self.preparing(request):
                 return False
-            if directory != request["receive_directory"]:
-                await manager.bridge.relocate(process, request["request_id"], directory)
+            if by_type and request["file_count"] is not None:
+                # Folders keep their files together.
+                directory, by_type = str(Path(directory) / "Folders"), False
+            if directory != request["receive_directory"] or by_type:
+                await manager.bridge.relocate(
+                    process, request["request_id"], directory, by_type
+                )
                 asyncio.get_running_loop().call_later(
                     RELOCATION_SECONDS, self.release, request["id"]
                 )
@@ -184,11 +199,14 @@ class Incoming:
             return "There is not enough free disk space."
         return None
 
-    def reserve(self, request, automatic=False):
+    def reserve(self, request, automatic=False, files=None):
+        total = request["total_bytes"] if files is None else sum(
+            request["files"][number]["bytes"] for number in files
+        )
         self.reserved[request["id"]] = {
             "session_id": request["session_id"],
             "peer_id": request["peer_id"],
-            "total_bytes": request["total_bytes"],
+            "total_bytes": total,
             "directory": request["receive_directory"],
             "automatic": automatic,
         }

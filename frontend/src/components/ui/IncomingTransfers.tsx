@@ -91,6 +91,8 @@ export function IncomingTransfers() {
   const [decisions, setDecisions] = useState<Record<string, Decision>>({});
   const [dismissed, setDismissed] = useState<string[]>([]);
   const [bases, setBases] = useState<Record<string, Base>>({});
+  // The numbers of the files that the user does not want, by request.
+  const [unwanted, setUnwanted] = useState<Record<string, number[]>>({});
   const locked = useRef(new Set<string>());
 
   useEffect(() => {
@@ -103,13 +105,19 @@ export function IncomingTransfers() {
     });
   }, [requests, view.status, decisions]);
 
+  const wantedFiles = ({ id, files, selectable }: IncomingRequest) => files && selectable
+    ? files.map((_, index) => index).filter((index) => !unwanted[id]?.includes(index)) : null;
+
   async function decide(id: string, accept: boolean) {
     if (locked.current.has(id) || view.status !== "connected"
       || !requests.some((request) => request.id === id && request.status === "pending")) return;
     locked.current.add(id);
     setDecisions((current) => ({ ...current, [id]: { state: "sending" } }));
     try {
-      await backendApi.decide(id, accept, accept ? bases[id] ?? null : null);
+      const request = requests.find((item) => item.id === id);
+      const wanted = accept && request ? wantedFiles(request) : null;
+      const part = wanted && wanted.length < (request?.files?.length ?? 0) ? wanted : null;
+      await backendApi.decide(id, accept, accept ? bases[id] ?? null : null, part);
       setDecisions((current) => ({ ...current, [id]: { state: "submitted" } }));
     } catch (error) {
       const closed = typeof error === "object" && error !== null && "code" in error
@@ -165,7 +173,12 @@ export function IncomingTransfers() {
             const unavailable = view.status !== "connected" || session?.cancel_requested
               || (decision !== undefined && decision.state !== "failed");
             const title = request.files ? formatFiles(request.files.length) : request.filename;
-            const taken = takenNote(request);
+            const wanted = wantedFiles(request);
+            const chosen = wanted ? wanted.map((index) => request.files?.[index]).filter((file) => file !== undefined) : null;
+            const partly = wanted !== null && wanted.length < (request.files?.length ?? 0);
+            // A name that is taken only matters for a file that the user wants.
+            const taken = takenNote(chosen ? { ...request,
+              taken_names: request.taken_names.filter((name) => chosen.some((file) => file.name === name)) } : request);
             return (
               <li className="live-row" key={request.id} id={requestElementId(request.id)} tabIndex={-1}>
                 <div className="file-details">
@@ -175,16 +188,39 @@ export function IncomingTransfers() {
                   <span title={request.peer_id}>{names.get(request.peer_id) ?? identity} · Verified TLS identity</span>
                   <span>{request.file_count !== null && `Folder with ${formatFiles(request.file_count)} · `}{formatBytes(request.total_bytes)}</span>
                   {request.notice && <span className="request-notice">{request.notice}</span>}
+                  {chosen && !submitted && <div className="selection-bar">
+                    <span role="status">{chosen.length} of {formatFiles(request.files?.length ?? 0)} selected · {
+                      formatBytes(chosen.reduce((sum, file) => sum + file.bytes, 0))}</span>
+                    <span>
+                      <button className="text-button" type="button" disabled={Boolean(unavailable) || !partly}
+                        onClick={() => setUnwanted((current) => ({ ...current, [request.id]: [] }))}>Select all</button>
+                      <button className="text-button" type="button" disabled={Boolean(unavailable) || !chosen.length}
+                        onClick={() => setUnwanted((current) => ({ ...current, [request.id]: request.files?.map((_, index) => index) ?? [] }))}>
+                        Deselect all</button>
+                    </span>
+                  </div>}
                   {request.files && <ul className="offered-files" aria-label="Files in this transfer" tabIndex={0}>
-                    {request.files.map((file) => (
+                    {request.files.map((file, index) => (
                       <li key={file.name}>
-                        <span title={file.name}>{file.name}</span>
-                        <span>{formatBytes(file.bytes)}</span>
+                        {wanted ? <label className="offered-choice">
+                          <input type="checkbox" checked={wanted.includes(index)} disabled={Boolean(unavailable) || submitted}
+                            onChange={(event) => {
+                              const others = (unwanted[request.id] ?? []).filter((number) => number !== index);
+                              setUnwanted((current) => ({ ...current, [request.id]: event.target.checked ? others : [...others, index] }));
+                            }} />
+                          <span title={file.name}>{file.name}</span>
+                          <span>{request.subfolders[index] && `${request.subfolders[index]} · `}{formatBytes(file.bytes)}</span>
+                        </label> : <>
+                          <span title={file.name}>{file.name}</span>
+                          <span>{request.subfolders[index] && `${request.subfolders[index]} · `}{formatBytes(file.bytes)}</span>
+                        </>}
                       </li>
                     ))}
                   </ul>}
                   {request.receive_directory && <div className="save-location">
-                    <span title={request.receive_directory}>Save to {request.receive_directory}</span>
+                    <span title={request.receive_directory}>Save to {request.receive_directory}{
+                      !request.files && request.subfolders[0] ? ` in ${request.subfolders[0]}`
+                        : request.subfolders.length > 0 && " in a folder for each file type"}</span>
                     {!request.resuming && !submitted && (
                       <button className="text-button" type="button" aria-label={`Change folder for ${title}`}
                         disabled={unavailable} onClick={() => void changeFolder(request)}>Change folder</button>
@@ -204,11 +240,11 @@ export function IncomingTransfers() {
                       disabled={unavailable}
                       onClick={() => void decide(request.id, false)}>{request.files ? "Decline all" : "Decline"}</button>
                     <button className="button primary-button" type="button" aria-label={`Accept ${title}`}
-                      disabled={unavailable || taken !== null || (request.update && bases[request.id] === undefined)}
+                      disabled={unavailable || taken !== null || chosen?.length === 0 || (request.update && bases[request.id] === undefined)}
                       onClick={(event) => {
                           // The next request can move under the pointer during a double click.
                           if (event.detail < 2) void decide(request.id, true);
-                        }}>{request.files ? "Accept all" : "Accept"}</button>
+                        }}>{partly ? "Accept selected" : request.files ? "Accept all" : "Accept"}</button>
                   </>}
                   {session && session.file_count > 1 && !request.files && <SessionControls session={session} online={view.status === "connected"} />}
                 </div>

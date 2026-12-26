@@ -7,12 +7,13 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 
 use crate::approval::{self, Contents, Offer};
-use crate::diagnostics::{self, Recording, Stage, timed};
+use crate::diagnostics::{self, Recording, Stage, Step, timed, within};
 use crate::events::{Direction, Event, TransferInfo, emit, plain_path};
 use crate::file_limits::{validate_filename, validate_filesize};
 use crate::folder::{self, check_root};
 use crate::folder_staging::{rename_new, require_bytes};
 use crate::host;
+use crate::progress::PhaseProgress;
 use crate::protocol::{
     FileHeader, ResumeHeader, TransferStatus, expect_status, receive_header, receive_offset,
     receive_resume_header, resume_confirmed, send_header, send_offset, send_resume_header,
@@ -21,7 +22,7 @@ use crate::protocol::{
 use crate::resume_store::{Entry, Metadata, Store, hex, sync_directory, wire_id};
 use crate::session::{Session, is_pause};
 use crate::tls::{
-    ClientTls, FILES_ALPN, ServerTls, has_receipts, recognize_pause, settle_pause,
+    ClientTls, ServerTls, has_portable_names, has_receipts, recognize_pause, settle_pause,
 };
 use crate::transfer::{BUFFER_SIZE, copy_range, emit_failure, hash_to_hex, is_interruption};
 
@@ -31,6 +32,8 @@ pub const CHECKPOINT_INTERVAL: u64 = 8 * 1024 * 1024;
 /// The most data that may follow a checkpoint before it has been saved.
 const CHECKPOINT_LIMIT: u64 = 64 * 1024 * 1024;
 const FAST_CHECKPOINT: Duration = Duration::from_secs(1);
+/// Hashing a smaller file ends before anyone could read a message about it.
+const LONG_STEP: u64 = 64 * 1024 * 1024;
 
 /// A file that the user has selected for sending.
 pub struct Source {
@@ -129,7 +132,8 @@ pub fn send_file(
         let source = if recover && metadata.awaiting_receipt {
             None
         } else {
-            let (file, hash) = open_source(&metadata, session, resume)?;
+            let (file, hash) =
+                within(Step::Hash, || open_source(&metadata, session, resume, Some(&info)))?;
             metadata.sha256 = hash;
             Some(file)
         };
@@ -152,7 +156,7 @@ pub fn send_file(
         )?;
         emit(Event::TransferAwaitingReceiver { transfer: &info });
 
-        let confirmed = resume_confirmed(stream, recover).inspect_err(|error| {
+        let confirmed = within(Step::Wait, || resume_confirmed(stream, recover)).inspect_err(|error| {
             unavailable = resume
                 && matches!(
                     error.kind(),
@@ -166,7 +170,7 @@ pub fn send_file(
         let (offset, prefix) = receive_offset(stream, metadata.total_bytes, resume)?;
         let mut file = match source {
             Some(file) => file,
-            None => open_source(&metadata, session, true)?.0,
+            None => open_source(&metadata, session, true, None)?.0,
         };
         let mut hasher = hash_source_prefix(&mut file, offset, session)?;
         if digest(&hasher) != prefix {
@@ -202,6 +206,10 @@ pub fn send_file(
             entry.save(&metadata)?;
         }
         stream.write_all(&actual)?;
+        if metadata.total_bytes >= LONG_STEP {
+            // The receiver reads the whole file again and does not tell how far it is.
+            PhaseProgress::new(&info, "verifying", 0);
+        }
         expect_status(stream, TransferStatus::Complete)?;
         session.commit(last, || Ok(()))?;
         Ok(())
@@ -257,6 +265,7 @@ fn open_source(
     metadata: &Metadata,
     session: &Session,
     resume: bool,
+    announced: Option<&TransferInfo>,
 ) -> io::Result<(File, [u8; 32])> {
     let mut file = host::open_source(&metadata.location).map_err(|error| {
         io::Error::new(error.kind(), format!("Cannot open source file: {error}"))
@@ -265,11 +274,19 @@ fn open_source(
     if !properties.is_file() || properties.len() != metadata.total_bytes {
         return Err(source_changed());
     }
-    let actual = digest(&hash_source_prefix(
+    let mut progress = announced
+        .filter(|_| metadata.total_bytes >= LONG_STEP)
+        .map(|info| PhaseProgress::new(info, "hashing", metadata.total_bytes));
+    let actual = digest(&changed_if_short(hash_prefix(
         &mut file,
         metadata.total_bytes,
-        session,
-    )?);
+        || {
+            if let Some(progress) = &mut progress {
+                progress.advance(BUFFER_SIZE as u64);
+            }
+            session.check()
+        },
+    ))?);
     if file.read(&mut [0_u8; 1])? != 0 || (resume && actual != metadata.sha256) {
         return Err(source_changed());
     }
@@ -289,7 +306,7 @@ pub fn receive_file(
     accepted: Option<&folder::File<'_>>,
 ) -> io::Result<()> {
     let header = receive_header(stream)?;
-    if stream.conn.alpn_protocol() == Some(FILES_ALPN) {
+    if has_portable_names(stream.conn.alpn_protocol()) {
         check_root(&header.filename)
             .map_err(|reason| io::Error::new(io::ErrorKind::InvalidData, reason))?;
     } else {
@@ -432,7 +449,8 @@ pub fn receive_file(
                     contents: Contents::File,
                 },
             )?
-            .directory
+            .place
+            .of_file(&header.filename)
         };
         approved = true;
         session.check()?;
@@ -547,10 +565,18 @@ pub fn receive_file(
                 "SHA-256 integrity verification failed",
             ));
         }
+        let mut progress = (metadata.total_bytes >= LONG_STEP)
+            .then(|| PhaseProgress::new(&info, "verifying", metadata.total_bytes));
         timed(Stage::DataSync, || file.sync_all())?;
         file.rewind()?;
         let verified =
-            hash_prefix(&mut file, metadata.total_bytes, || session.check()).map_err(|error| {
+            hash_prefix(&mut file, metadata.total_bytes, || {
+                if let Some(progress) = &mut progress {
+                    progress.advance(BUFFER_SIZE as u64);
+                }
+                session.check()
+            })
+            .map_err(|error| {
                 if error.kind() == io::ErrorKind::UnexpectedEof {
                     failure_status = TransferStatus::InvalidPartial;
                     invalid_partial()
@@ -927,7 +953,11 @@ pub fn hash_prefix(
 }
 
 fn hash_source_prefix(file: &mut File, size: u64, session: &Session) -> io::Result<Sha256> {
-    hash_prefix(file, size, || session.check()).map_err(|error| {
+    changed_if_short(hash_prefix(file, size, || session.check()))
+}
+
+fn changed_if_short(hashed: io::Result<Sha256>) -> io::Result<Sha256> {
+    hashed.map_err(|error| {
         if error.kind() == io::ErrorKind::UnexpectedEof && !is_pause(&error) {
             source_changed()
         } else {
@@ -980,6 +1010,7 @@ pub fn completed(info: &TransferInfo, metadata: &Metadata) {
         Some(_) => None,
         None => plain_path(&metadata.location),
     };
+    diagnostics::report_steps(info);
     emit(Event::TransferCompleted {
         transfer: info,
         sha256: sha256.as_deref(),

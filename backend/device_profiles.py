@@ -24,6 +24,8 @@ NEW_PROFILE = {
     "paired_at": None,
     # Whether the device supports Smart Folder Update, if that is known.
     "folder_updates": None,
+    # Whether the device can start speed tests: "ask", "always" or "never".
+    "link_tests": "ask",
 }
 
 

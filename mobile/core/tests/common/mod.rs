@@ -60,6 +60,8 @@ impl Phone {
         let config = Config {
             data: data.clone(),
             device_name: "Test phone".to_owned(),
+            app_version: "0.0.0-test".to_owned(),
+            system: "Test system".to_owned(),
             local: ports,
             remote: ports,
         };
@@ -105,7 +107,7 @@ impl Phone {
 
     pub fn send(&self, documents: Vec<Document>) -> String {
         assert_eq!(self.core.add_files(documents), 0);
-        self.core.send(&self.id, false).unwrap().remove(0)
+        self.core.send(std::slice::from_ref(&self.id), false).unwrap().remove(0)
     }
 
     pub fn answer(&self, accept: bool) {
@@ -113,7 +115,7 @@ impl Phone {
             snapshot.requests.iter().any(|request| !request.answered)
         });
         let waiting = snapshot.requests.iter().find(|request| !request.answered).unwrap();
-        self.core.answer(waiting.id, accept).unwrap();
+        self.core.answer(waiting.id, accept, None).unwrap();
     }
 
     /// The finished transfers, the sent one first.
@@ -124,6 +126,12 @@ impl Phone {
         history.sort_by_key(|transfer| transfer.direction == Direction::Receive);
         self.core.clear_history(None);
         history.try_into().unwrap()
+    }
+
+    /// Wait until nothing is on its way, and keep the history.
+    pub fn finished_all(&self) {
+        let snapshot = self.wait("end", |snapshot| snapshot.transfers.is_empty());
+        assert!(snapshot.requests.is_empty());
     }
 
     pub fn assert_no_private_files(&self) {

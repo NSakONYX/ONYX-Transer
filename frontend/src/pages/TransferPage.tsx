@@ -1,7 +1,10 @@
-import { memo } from "react";
-import { File, FilePlus, Folder, FolderPlus, Monitor, RefreshCw, Send, Upload, X } from "lucide-react";
+import { memo, useState } from "react";
+import { File, FileInput, FilePlus, Folder, FolderPlus, ListFilter, Monitor, RefreshCw, Send, Upload, X } from "lucide-react";
 import { EmptyState } from "../components/ui/EmptyState";
+import { ExclusionsDialog } from "../components/ui/ExclusionsDialog";
+import { PartialNotices } from "../components/ui/PartialNotices";
 import { PartialTransfers } from "../components/ui/PartialTransfers";
+import { PresetBar } from "../components/ui/PresetDialogs";
 import { priorityLabels } from "../components/ui/QueuedTransferRow";
 import { ReceiverStatus } from "../components/ui/ReceiverStatus";
 import { RecipientPicker } from "../components/ui/RecipientPicker";
@@ -11,10 +14,11 @@ import { useBackend } from "../context/BackendProvider";
 import { useDevices } from "../hooks/useDevices";
 import type { SendOptions, useFileSelection } from "../hooks/useFileSelection";
 import { olderNote, recipientNote } from "../services/devices";
+import { ruleSummary, wholeFolder } from "../services/exclusions";
 import { formatBytes, formatFiles } from "../services/format";
 import type { SpeedLog } from "../services/speed";
 import { sendBlocker } from "../services/transfers";
-import type { Priority, SelectedFile, SelectedFolder } from "../types/backend";
+import type { Excluded, FileRequest, Priority, SelectedFile, SelectedFolder, TransferPreset } from "../types/backend";
 
 type Selection = ReturnType<typeof useFileSelection>;
 type FileQueueProps = Pick<Selection, "files" | "activity" | "error" | "pick" | "remove" | "clear"> & { dragging: boolean };
@@ -30,6 +34,19 @@ function measure(files: SelectedFile[]) {
     bytes: files.reduce((bytes, file) => bytes + (file.bytes ?? 0), 0),
     count: files.reduce((sum, file) => sum + (file.folder ? file.folder.files : 1), 0),
   };
+}
+
+/** What the rules leave out of one folder, compared with the whole folder. */
+function ExcludedNote({ bytes, files, excluded }: { bytes: number; files: number; excluded: Excluded }) {
+  if (!excluded.rules.length) return <span>No rule applies to this folder.</span>;
+  const whole = wholeFolder(bytes, files, excluded);
+  const atLeast = whole.atLeast ? "at least " : "";
+  return (
+    <details className="excluded-note">
+      <summary>Leaves out {atLeast}{formatFiles(excluded.files)} · {formatBytes(excluded.bytes)} of {atLeast}{formatFiles(whole.files)} · {formatBytes(whole.bytes)}</summary>
+      <ul>{excluded.rules.map(({ rule, files: count, bytes: size }) => <li key={rule}><code>{rule}</code> {formatFiles(count)} · {formatBytes(size)}</li>)}</ul>
+    </details>
+  );
 }
 
 // Progress snapshots can arrive while the user is managing a large selection.
@@ -70,6 +87,7 @@ const FileQueue = memo(function FileQueue({ files, activity, dragging, error, pi
                   {file.folder && file.folder.skipped > 0 && (
                     <span className="skipped-note" title={file.folder.skipped_paths.join("\n")}>{skippedItems(file.folder)}</span>
                   )}
+                  {file.folder?.excluded && !file.error && <ExcludedNote bytes={file.bytes ?? 0} files={file.folder.files} excluded={file.folder.excluded} />}
                   {file.error && <span className="error-text" title={file.error}>{file.error}</span>}
                 </div>
                 <span className="field-note">
@@ -91,7 +109,7 @@ const FileQueue = memo(function FileQueue({ files, activity, dragging, error, pi
 });
 
 export function TransferPage({
-  selection, dragging, speeds, recipients, onRecipients, options, onOptions, onSent, onDevices,
+  selection, dragging, speeds, recipients, onRecipients, options, onOptions, onSent, onDevices, answering, onStopAnswering,
 }: {
   selection: Selection;
   dragging: boolean;
@@ -102,8 +120,12 @@ export function TransferPage({
   onOptions: (options: SendOptions) => void;
   onSent: () => void;
   onDevices: () => void;
+  /** The file request that this selection answers. */
+  answering: FileRequest | null;
+  onStopAnswering: () => void;
 }) {
-  const { files, activity, error, notice, pick, send, remove, clear } = selection;
+  const { files, activity, error, notice, exclusions, pick, exclude, replace, send, remove, clear } = selection;
+  const [excluding, setExcluding] = useState(false);
   const { view, peers, busy, act } = useBackend();
   const { devices, loaded } = useDevices();
   const online = view.status === "connected";
@@ -122,6 +144,20 @@ export function TransferPage({
   ].filter(Boolean).join(" · ");
   const waiting = blocker ? null : recipientNote(chosen);
   const older = update ? olderNote(chosen) : null;
+  const asking = answering && devices.find((device) => device.fingerprint === answering.peer_id);
+  const usable = files.filter((file) => !file.error);
+  const preset: TransferPreset | null = usable.length && !answering ? {
+    recipients: chosen.map((device) => device.fingerprint),
+    files: usable.filter((file) => !file.folder).map((file) => file.path),
+    folders: usable.filter((file) => file.folder).map((file) => file.path),
+    update, priority: options.priority, exclusions: folders ? exclusions : null,
+  } : null;
+
+  function apply(content: TransferPreset) {
+    onRecipients(content.recipients);
+    onOptions({ priority: content.priority, update: content.update });
+    replace([...content.folders, ...content.files], content.exclusions);
+  }
 
   return (
     <>
@@ -130,6 +166,17 @@ export function TransferPage({
         <ReceiverStatus />
       </header>
 
+      {answering && <div className="answering" role="status">
+        <FileInput size={18} aria-hidden="true" />
+        <div className="file-details">
+          <strong>Choose what to send to {asking?.name ?? "the device"}</strong>
+          {answering.text && <span className="request-text">“{answering.text}”</span>}
+          <span>Only what you select here is sent, after you press Send.</span>
+        </div>
+        <button className="button" type="button" disabled={activity === "send"} onClick={onStopAnswering}>Not now</button>
+      </div>}
+      <PartialNotices />
+      {!answering && <PresetBar content={preset} disabled={!online || activity !== null} onUse={apply} />}
       <FileQueue files={files} activity={activity} dragging={dragging}
         error={error} pick={pick} remove={remove} clear={clear} />
 
@@ -137,7 +184,7 @@ export function TransferPage({
         <div className="section-heading">
           <h2 id="destination-heading">Send to{chosen.length > 1 && <span className="count">{chosen.length}</span>}</h2>
           <div className="button-group">
-            {chosen.length > 0 && <button type="button" className="text-button" disabled={activity === "send"}
+            {chosen.length > 0 && !answering && <button type="button" className="text-button" disabled={activity === "send"}
               onClick={() => onRecipients([])}>Clear</button>}
             <button className="button" type="button" disabled={!online || busy !== null || discovering}
               onClick={() => void act("discover")}>
@@ -145,7 +192,7 @@ export function TransferPage({
             </button>
           </div>
         </div>
-        {devices.length ? <RecipientPicker selected={recipients} disabled={!online || activity === "send"} onChange={onRecipients} />
+        {devices.length ? <RecipientPicker selected={recipients} disabled={!online || activity === "send" || answering !== null} onChange={onRecipients} />
           : loaded ? (
             <div className="empty-state">
               <Monitor aria-hidden="true" size={18} />
@@ -164,19 +211,31 @@ export function TransferPage({
           </label>
         )}
 
+        {folders > 0 && (
+          <div className="option-row">
+            <ListFilter size={16} aria-hidden="true" />
+            <span><strong>Leave out files</strong>
+              <span className="field-note">{ruleSummary(exclusions)}</span></span>
+            <button className="button" type="button" disabled={activity !== null} onClick={() => setExcluding(true)}>
+              {exclusions ? "Change rules" : "Choose rules"}</button>
+          </div>
+        )}
+        {excluding && <ExclusionsDialog rules={exclusions} onApply={exclude} onClose={() => setExcluding(false)} />}
+
         <div className="send-bar">
-          <label className="inline-field">
+          {!answering && <label className="inline-field">
             Priority
             <Select value={options.priority ?? ""} disabled={activity === "send"}
               onChange={(event) => onOptions({ ...options, priority: (event.target.value || null) as Priority | null })}>
               <option value="">Default of the device</option>
               {Object.entries(priorityLabels).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
             </Select>
-          </label>
+          </label>}
           <p id="destination-help" className="field-note" role="status">{notice || summary}</p>
           <button className="button primary-button" type="button" aria-describedby="destination-help"
             disabled={Boolean(blocker) || activity !== null}
-            onClick={() => void send(view.status, chosen.map((device) => device.fingerprint), options, onSent)}>
+            onClick={() => void send(view.status, chosen.map((device) => device.fingerprint), options,
+              answering && { id: answering.id, peerId: answering.peer_id }, onSent)}>
             <Send size={15} aria-hidden="true" />
             {activity === "send" ? "Submitting…" : chosen.length > 1 ? `Send to ${chosen.length} devices` : "Send"}
           </button>

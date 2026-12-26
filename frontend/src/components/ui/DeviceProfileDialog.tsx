@@ -1,9 +1,11 @@
 import { useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
+import { Activity, FileInput } from "lucide-react";
 import { useBackend } from "../../context/BackendProvider";
 import { useAction } from "../../hooks/useAction";
 import { backendApi } from "../../services/backend";
 import { parseSize, splitSize } from "../../services/devices";
+import { organizeChoices } from "../../services/organize";
 import type { PairedDevice } from "../../services/devices";
 import { formatDate } from "../../services/format";
 import { authenticatedPeers } from "../../services/transfers";
@@ -27,12 +29,15 @@ function toDraft(profile: DeviceProfile) {
     limit: limit.value,
     unit: limit.unit,
     priority: profile.priority,
+    link_tests: profile.link_tests,
   };
 }
 
 /** What is known about a paired device, and how this computer treats it. */
-export function DeviceProfileDialog({ device, onRemove, onCheck, onClose }: {
+export function DeviceProfileDialog({ device, onRemove, onCheck, onLink, onRequest, onClose }: {
   device: PairedDevice;
+  onLink: () => void;
+  onRequest: () => void;
   onRemove: () => void;
   onCheck: () => void;
   onClose: () => void;
@@ -68,6 +73,7 @@ export function DeviceProfileDialog({ device, onRemove, onCheck, onClose }: {
       if (draft.receive_directory !== initial.receive_directory) changes.receive_directory = draft.receive_directory;
       if (draft.organize !== initial.organize) changes.organize = draft.organize;
       if (draft.priority !== initial.priority) changes.priority = draft.priority;
+      if (draft.link_tests !== initial.link_tests) changes.link_tests = draft.link_tests;
       if (draft.auto_accept !== initial.auto_accept) changes.auto_accept = draft.auto_accept;
       // The limit that the user sees when turning Auto-Accept on is the one that applies.
       if (draft.auto_accept && (limitChanged || !initial.auto_accept)) {
@@ -96,6 +102,12 @@ export function DeviceProfileDialog({ device, onRemove, onCheck, onClose }: {
           <dd>{profile.folder_updates ? "Supported" : "Not supported when last seen"}</dd></>}
         <dt>Fingerprint</dt><dd><Fingerprint value={device.fingerprint} /></dd>
       </dl>
+      <div className="button-group profile-actions">
+        <button className="button" type="button" disabled={pending !== null} onClick={onLink}>
+          <Activity size={14} aria-hidden="true" /> ONYX Link</button>
+        <button className="button" type="button" disabled={disabled} onClick={onRequest}>
+          <FileInput size={14} aria-hidden="true" /> Request files</button>
+      </div>
 
       <div className="settings-group">
         <div className="settings-row">
@@ -113,6 +125,15 @@ export function DeviceProfileDialog({ device, onRemove, onCheck, onClose }: {
           <Select id="profile-priority" value={draft.priority} disabled={disabled}
             onChange={(event) => edit({ priority: event.target.value as DeviceProfile["priority"] })}>
             {Object.entries(priorityLabels).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+          </Select>
+        </div>
+        <div className="settings-row">
+          <label htmlFor="profile-link-tests">Speed tests from this device</label>
+          <Select id="profile-link-tests" value={draft.link_tests} disabled={disabled}
+            onChange={(event) => edit({ link_tests: event.target.value as DeviceProfile["link_tests"] })}>
+            <option value="ask">Ask every time</option>
+            <option value="always">Always allow</option>
+            <option value="never">Never allow</option>
           </Select>
         </div>
       </div>
@@ -133,9 +154,9 @@ export function DeviceProfileDialog({ device, onRemove, onCheck, onClose }: {
           <label htmlFor="profile-organize">Subfolders</label>
           <Select id="profile-organize" value={draft.organize} disabled={disabled}
             onChange={(event) => edit({ organize: event.target.value as DeviceProfile["organize"] })}>
-            <option value="none">None</option>
-            <option value="day">One for each day</option>
-            <option value="month">One for each month</option>
+            <option value="none">As in the settings</option>
+            <option value="off">None</option>
+            {organizeChoices.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
           </Select>
         </div>
         <div className="settings-row">

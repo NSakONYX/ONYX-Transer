@@ -12,12 +12,18 @@ use std::sync::OnceLock;
 use zeroize::Zeroizing;
 
 use crate::events::Event;
+use crate::folder::exclusions::Matcher;
 use crate::folder::{self, Manifest};
-use crate::tls::{FILES_ALPN, FOLDER_ALPN, RECEIPT_ALPN, UPDATE_ALPN};
+use crate::tls::{
+    FILES_ALPN, FOLDER_ALPN, LINK_ALPN, RECEIPT_ALPN, REQUEST_ALPN, SELECTION_ALPN, UPDATE_ALPN,
+};
 
 type OpenSource = Box<dyn Fn(&Path) -> io::Result<File> + Send + Sync>;
-type ReadFolder =
-    Box<dyn Fn(&Path, &mut dyn FnMut() -> io::Result<()>) -> io::Result<Manifest> + Send + Sync>;
+type ReadFolder = Box<
+    dyn Fn(&Path, &Matcher, &mut dyn FnMut() -> io::Result<()>) -> io::Result<Manifest>
+        + Send
+        + Sync,
+>;
 type OpenFolderFile = Box<dyn Fn(&Path, &folder::File<'_>) -> io::Result<File> + Send + Sync>;
 type FolderVerified = Box<dyn Fn(&Path, &Manifest, &[[u8; 32]]) -> io::Result<()> + Send + Sync>;
 type Report = Box<dyn Fn(&Event<'_>) + Send + Sync>;
@@ -31,13 +37,17 @@ pub struct Host {
     /// Records of the paired devices, named by their fingerprints.
     pub trust_directory: PathBuf,
     pub resume_directory: PathBuf,
+    /// Keeps the digests of received folders. Nothing if the program does so itself.
+    pub integrity_directory: Option<PathBuf>,
+    pub app_version: String,
     /// The sessions that the receiver accepts, the preferred kind first.
     pub protocols: Vec<&'static [u8]>,
     /// Opens the location of a source, which does not have to be a path in the file
     /// system. The file must have a size and allow seeking.
     pub open_source: OpenSource,
-    /// Lists a folder at such a location. The check runs often, and its error ends the
-    /// listing. Listing an unchanged folder again must give the same manifest.
+    /// Lists a folder at such a location without what the rules leave out. The check runs
+    /// often, and its error ends the listing. Listing an unchanged folder again must give
+    /// the same manifest.
     pub read_folder: ReadFolder,
     /// Opens one file of such a folder, under the same conditions as a single source.
     pub open_folder_file: OpenFolderFile,
@@ -104,9 +114,33 @@ pub fn resume_directory() -> io::Result<PathBuf> {
     }
 }
 
+/// Nothing if this program does not check received folders later.
+pub fn integrity_directory() -> Option<PathBuf> {
+    match embedded() {
+        Some(host) => host.integrity_directory.clone(),
+        None => env::var_os("ONYX_INTEGRITY_DIRECTORY").map(PathBuf::from),
+    }
+}
+
+/// The version that the user sees.
+pub fn app_version() -> String {
+    embedded().map_or_else(
+        || env!("CARGO_PKG_VERSION").to_owned(),
+        |host| host.app_version.clone(),
+    )
+}
+
 pub fn protocols() -> Vec<Vec<u8>> {
     // The first one that the sender offers as well is selected.
-    const ALL: [&[u8]; 4] = [UPDATE_ALPN, FOLDER_ALPN, FILES_ALPN, RECEIPT_ALPN];
+    const ALL: [&[u8]; 7] = [
+        UPDATE_ALPN,
+        FOLDER_ALPN,
+        SELECTION_ALPN,
+        FILES_ALPN,
+        LINK_ALPN,
+        REQUEST_ALPN,
+        RECEIPT_ALPN,
+    ];
     let protocols = embedded().map_or(&ALL[..], |host| &host.protocols);
     protocols.iter().map(|protocol| protocol.to_vec()).collect()
 }
@@ -123,9 +157,10 @@ pub fn open_source(location: &Path) -> io::Result<File> {
 /// Nothing if folders are read from the file system.
 pub fn read_folder(
     location: &Path,
+    exclusions: &Matcher,
     check: &mut dyn FnMut() -> io::Result<()>,
 ) -> Option<io::Result<Manifest>> {
-    embedded().map(|host| (host.read_folder)(location, check))
+    embedded().map(|host| (host.read_folder)(location, exclusions, check))
 }
 
 /// Nothing if folders are read from the file system.

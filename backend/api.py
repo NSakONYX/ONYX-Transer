@@ -16,18 +16,25 @@ from .config import API_TOKEN, validate_address
 from .directories import prepare_receive_directory, prepare_request_directory
 from .history_export import check_target, write_history
 from .incoming import prepare_base
+from .link_report import write_report
 from .models import (
     ApprovalDecision,
     DirectConnect,
+    FileRequestCreate,
     GroupUpdate,
     HistoryExport,
+    LinkCheck,
+    LinkDecision,
+    LinkReport,
     OperationRetry,
     PairingStart,
     PairRequest,
+    PresetUpdate,
     ProfileUpdate,
     QueueMove,
     QueuePriority,
     RequestLocation,
+    Selection,
     SendRequest,
     SettingsUpdate,
 )
@@ -92,6 +99,13 @@ def validate_source(value):
 def validate_send_request(data):
     try:
         address = validate_address(data.address) if data.address else None
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    return address, *validate_selection(data)
+
+
+def validate_selection(data):
+    try:
         files = []
         folders = []
 
@@ -112,7 +126,7 @@ def validate_send_request(data):
             if str(path) not in folders:
                 folders.append(str(path))
 
-        return address, files, folders
+        return files, folders
 
     except (ValueError, OSError, RuntimeError) as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
@@ -223,7 +237,11 @@ async def send_files(data: SendRequest, request: Request):
     address, files, folders = await asyncio.to_thread(validate_send_request, data)
 
     operation_id = None
-    options = {"priority": data.priority, "update": data.update}
+    options = {
+        "priority": data.priority,
+        "update": data.update,
+        "exclusions": data.exclusions.rules() if data.exclusions else None,
+    }
     try:
         if address is None:
             job_ids, operation_id = await manager.send(
@@ -713,7 +731,7 @@ async def decide_request(request_id: str, data: ApprovalDecision, request: Reque
             raise HTTPException(status_code=400, detail=str(error)) from error
 
     try:
-        await manager.approve_request(request_id, data.accept, base)
+        await manager.approve_request(request_id, data.accept, base, data.files)
 
     except ValueError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
@@ -727,3 +745,163 @@ async def decide_request(request_id: str, data: ApprovalDecision, request: Reque
         ) from error
 
     return {"status": "submitted"}
+
+
+@router.post("/peers/{fingerprint}/link", status_code=202)
+async def check_link(fingerprint: str, data: LinkCheck, request: Request):
+    """Check the connection to a paired device, with a speed test if wanted."""
+    check_fingerprint(fingerprint)
+    with api_errors():
+        await request.app.state.manager.link.start(fingerprint, data.test)
+    return {"status": "accepted"}
+
+
+@router.post("/peers/{fingerprint}/link/cancel")
+async def cancel_link(fingerprint: str, request: Request):
+    check_fingerprint(fingerprint)
+    await request.app.state.manager.link.cancel(fingerprint)
+    return {"status": "cancelled"}
+
+
+@router.post("/peers/{fingerprint}/link/report")
+async def export_link_report(fingerprint: str, data: LinkReport, request: Request):
+    """Write what is known about a connection to a file that the user has chosen."""
+    check_fingerprint(fingerprint)
+    with api_errors("Unable to write the file"):
+        target = await asyncio.to_thread(check_target, data.path, data.format)
+        await write_report(
+            request.app.state.manager, fingerprint, target, data.format, data.anonymous
+        )
+    return {"status": "exported"}
+
+
+@router.post("/link-requests/{request_id}/decision")
+async def decide_link_request(request_id: str, data: LinkDecision, request: Request):
+    with api_errors("Unable to communicate with engine"):
+        await request.app.state.manager.link.decide(request_id, data.accept)
+    return {"status": "submitted"}
+
+
+@router.post("/link-serving/cancel")
+async def stop_link_serving(request: Request):
+    with api_errors("Unable to communicate with engine"):
+        await request.app.state.manager.link.stop_serving()
+    return {"status": "cancelled"}
+
+
+@router.post("/local-test", status_code=202)
+async def start_local_test(request: Request):
+    with api_errors():
+        await request.app.state.manager.link.start_local()
+    return {"status": "accepted"}
+
+
+@router.post("/local-test/cancel")
+async def cancel_local_test(request: Request):
+    await request.app.state.manager.link.cancel_local()
+    return {"status": "cancelled"}
+
+
+REQUESTS_UNAVAILABLE = "Unable to save the request"
+
+
+@router.post("/file-requests", status_code=202)
+async def create_file_request(data: FileRequestCreate, request: Request):
+    """Ask a paired device for files. The person there decides what to send."""
+    with api_errors(REQUESTS_UNAVAILABLE):
+        request_id = await request.app.state.manager.file_requests.create(
+            data.peer_id, data.text
+        )
+    return {"id": request_id, "status": "accepted"}
+
+
+@router.post("/file-requests/{request_id}/cancel")
+async def cancel_file_request(request_id: str, request: Request):
+    check_id(request_id)
+    with api_errors(REQUESTS_UNAVAILABLE):
+        await request.app.state.manager.file_requests.cancel(request_id)
+    return {"status": "cancelled"}
+
+
+@router.post("/file-requests/{request_id}/decline")
+async def decline_file_request(request_id: str, request: Request):
+    check_id(request_id)
+    with api_errors(REQUESTS_UNAVAILABLE):
+        await request.app.state.manager.file_requests.decline(request_id)
+    return {"status": "declined"}
+
+
+@router.post("/file-requests/{request_id}/send", status_code=202)
+async def fulfil_file_request(request_id: str, data: Selection, request: Request):
+    """Send files that the user of this device has chosen for a request."""
+    check_id(request_id)
+    manager = request.app.state.manager
+    files, folders = await asyncio.to_thread(validate_selection, data)
+    if not files and not folders:
+        raise HTTPException(status_code=400, detail="Select a file or a folder")
+
+    async def send(peer_id):
+        return await manager.send(
+            [peer_id], files, folders, update=data.update,
+            exclusions=data.exclusions.rules() if data.exclusions else None,
+        )
+
+    with api_errors(QUEUE_UNAVAILABLE):
+        job_ids, _ = await manager.file_requests.fulfil(request_id, send)
+    return {"job_ids": job_ids, "status": "accepted"}
+
+
+@router.delete("/file-requests/{direction}/{request_id}")
+async def dismiss_file_request(
+    direction: Literal["incoming", "outgoing"], request_id: str, request: Request
+):
+    check_id(request_id)
+    with api_errors(REQUESTS_UNAVAILABLE):
+        await request.app.state.manager.file_requests.dismiss(direction, request_id)
+    return {"status": "dismissed"}
+
+
+@router.post("/history/{transfer_id}/verify", status_code=202)
+async def verify_transfer(transfer_id: str, request: Request):
+    """Compare received files with the digests of their transfer."""
+    with api_errors(HISTORY_UNAVAILABLE):
+        await request.app.state.manager.integrity.start(transfer_id)
+    return {"status": "accepted"}
+
+
+@router.post("/integrity/cancel")
+async def cancel_verification(request: Request):
+    await request.app.state.manager.integrity.cancel()
+    return {"status": "cancelled"}
+
+
+@router.delete("/integrity")
+async def dismiss_verification(request: Request):
+    request.app.state.manager.integrity.dismiss()
+    return {"status": "dismissed"}
+
+
+PRESETS_UNAVAILABLE = "Unable to save the preset"
+
+
+@router.post("/presets")
+async def create_preset(data: PresetUpdate, request: Request):
+    with api_errors(PRESETS_UNAVAILABLE):
+        return await request.app.state.manager.presets.save(data.kind, data.name, data.content())
+
+
+@router.put("/presets/{preset_id}")
+async def update_preset(preset_id: str, data: PresetUpdate, request: Request):
+    check_id(preset_id)
+    with api_errors(PRESETS_UNAVAILABLE):
+        return await request.app.state.manager.presets.save(
+            data.kind, data.name, data.content(), preset_id
+        )
+
+
+@router.delete("/presets/{preset_id}")
+async def delete_preset(preset_id: str, request: Request):
+    check_id(preset_id)
+    with api_errors(PRESETS_UNAVAILABLE):
+        await request.app.state.manager.presets.delete(preset_id)
+    return {"status": "deleted"}

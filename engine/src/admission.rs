@@ -12,6 +12,9 @@ use crate::session::Interrupt;
 /// Covers the TLS handshake and the session header, whatever traffic arrives.
 pub const AUTHENTICATION_DEADLINE: Duration = Duration::from_secs(10);
 pub const MAX_TRANSFERS: usize = 4;
+/// Authenticated sessions without files: connection checks and messages.
+const MAX_ASSISTING: usize = 4;
+const MAX_ASSISTING_PER_SOURCE: usize = 2;
 const MAX_PENDING: usize = 16;
 const MAX_PENDING_PER_SOURCE: usize = 4;
 const MAX_FAILURES_PER_SOURCE: usize = 30;
@@ -33,6 +36,8 @@ struct State {
     // One entry per unauthenticated worker, in order of arrival. An evicted
     // entry stays until its worker has released the connection.
     pending: Vec<Pending>,
+    // These never delay a stop request. It ends their connections instead.
+    assisting: Vec<Pending>,
     failures: VecDeque<(Instant, IpAddr)>,
 }
 
@@ -141,7 +146,8 @@ impl Admission {
         let idle = state.transfers == 0;
         if idle || drain {
             state.closing = true;
-            for entry in &mut state.pending {
+            let state = &mut *state;
+            for entry in state.pending.iter_mut().chain(&mut state.assisting) {
                 entry.evicted = true;
                 entry.interrupt.shut_down();
             }
@@ -158,6 +164,7 @@ impl Admission {
 enum Stage {
     Unauthenticated,
     Refused,
+    Assisting,
     Transfer,
 }
 
@@ -170,16 +177,41 @@ pub struct Ticket {
 }
 
 impl Ticket {
-    /// Move an authenticated peer to a transfer slot.
-    pub fn authenticated(&mut self) -> io::Result<()> {
+    /// Find the pending connection of a peer that has proven its identity.
+    fn admitted(&mut self) -> io::Result<(MutexGuard<'_, State>, usize)> {
         self.stage = Stage::Refused;
         let mut state = self.admission.state();
         state.failures.retain(|(_, ip)| *ip != self.source);
         let index = state.pending.iter().position(|entry| entry.id == self.id);
-        let Some(index) = index.filter(|index| !state.closing && !state.pending[*index].evicted)
-        else {
-            return Err(io::Error::from(io::ErrorKind::ConnectionAborted));
-        };
+        match index.filter(|index| !state.closing && !state.pending[*index].evicted) {
+            Some(index) => Ok((state, index)),
+            None => Err(io::Error::from(io::ErrorKind::ConnectionAborted)),
+        }
+    }
+
+    /// Move an authenticated peer to a place for sessions without files.
+    pub fn assisting(&mut self) -> io::Result<()> {
+        let source = self.source;
+        let (mut state, index) = self.admitted()?;
+        let own = state.assisting.iter().filter(|entry| entry.source == source).count();
+        if state.assisting.len() >= MAX_ASSISTING || own >= MAX_ASSISTING_PER_SOURCE {
+            return Err(io::Error::other("Too many connection checks at the same time"));
+        }
+        let entry = state.pending.remove(index);
+        state.assisting.push(entry);
+        drop(state);
+        self.stage = Stage::Assisting;
+        Ok(())
+    }
+
+    /// The number of transfers that this receiver works on.
+    pub fn transfers(&self) -> usize {
+        self.admission.state().transfers
+    }
+
+    /// Move an authenticated peer to a transfer slot.
+    pub fn authenticated(&mut self) -> io::Result<()> {
+        let (mut state, index) = self.admitted()?;
         if state.transfers >= MAX_TRANSFERS {
             return Err(io::Error::other(
                 "All incoming transfer slots are in use",
@@ -187,6 +219,7 @@ impl Ticket {
         }
         state.pending.remove(index);
         state.transfers += 1;
+        drop(state);
         self.stage = Stage::Transfer;
         Ok(())
     }
@@ -201,6 +234,10 @@ impl Drop for Ticket {
         let mut state = self.admission.state();
         if self.stage == Stage::Transfer {
             state.transfers -= 1;
+            return;
+        }
+        if self.stage == Stage::Assisting {
+            state.assisting.retain(|entry| entry.id != self.id);
             return;
         }
         state.pending.retain(|entry| entry.id != self.id);
@@ -309,6 +346,28 @@ mod tests {
         drop(transfers);
         assert!(fixture.admission.idle());
         assert!(fixture.admission.state().pending.is_empty());
+    }
+
+    #[test]
+    fn checks_have_places_of_their_own() {
+        let fixture = Fixture::new();
+        let assisting = |last| {
+            let mut ticket = fixture.admit(last);
+            ticket.assisting().map(|()| ticket)
+        };
+        let own: Vec<_> = (0..MAX_ASSISTING_PER_SOURCE).map(|_| assisting(1).unwrap()).collect();
+        assert!(assisting(1).is_err());
+        let other: Vec<_> = (0..MAX_ASSISTING - own.len()).map(|_| assisting(2).unwrap()).collect();
+        assert!(assisting(3).is_err());
+        // They neither take a transfer slot nor keep the receiver from stopping.
+        assert_eq!(own[0].transfers(), 0);
+        assert!(fixture.admission.idle());
+        drop(own);
+        assert!(assisting(1).is_ok());
+        assert!(fixture.admission.close(false));
+        assert!(fixture.admission.state().assisting.iter().all(|entry| entry.evicted));
+        drop(other);
+        assert!(fixture.admission.state().assisting.is_empty());
     }
 
     #[test]

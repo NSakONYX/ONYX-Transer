@@ -1,5 +1,7 @@
 # Diagnostyka wolnego transferu między dwoma komputerami
 
+Na początek wystarczy **ONYX Link** w szczegółach sparowanego urządzenia: [mierzy opóźnienie i prędkość połączenia oraz dysk tego komputera](usage.md#check-a-connection-with-onyx-link) bez dodatkowych programów. Poniższa procedura jest dokładniejsza i porównuje ONYX Transfer z niezależnym narzędziem.
+
 Procedura odpowiada na pytanie, co ogranicza transfer w sieci lokalnej: sieć, dysk, procesor czy sam program. Zakłada Windows jako nadawcę i Fedorę jako odbiorcę. Zajmuje około 20 minut. Pomiary przez `localhost` albo WSL2 nie zastępują tej próby, bo ruch nie przechodzi wtedy przez kartę sieciową.
 
 W przykładach `192.168.1.20` to adres odbiorcy, a `SENDER_FP` i `RECEIVER_FP` to odciski urządzeń.

@@ -12,15 +12,17 @@ interface DeviceRowProps {
   device: Device;
   /** The device can be chosen as the recipient. */
   checked?: boolean;
+  /** The choice is already made. */
+  fixed?: boolean;
   onPress: () => void;
   children?: ReactNode;
 }
 
-export function DeviceRow({ device, checked, onPress, children }: DeviceRowProps) {
+export function DeviceRow({ device, checked, fixed, onPress, children }: DeviceRowProps) {
   const { searching } = useCore();
   const { label, tone } = availability(device, searching);
   return (
-    <button className="row" type="button" role={checked === undefined ? undefined : "radio"} aria-checked={checked} onClick={onPress}>
+    <button className="row" type="button" role={checked === undefined ? undefined : "checkbox"} aria-checked={checked} aria-disabled={fixed} onClick={fixed ? undefined : onPress}>
       <span className="row-icon"><Monitor size={20} aria-hidden="true" /></span>
       <span className="row-text">
         <strong className="one-line">{device.name}{device.profile?.favorite && <Star className="star" size={14} aria-label="Favorite" />}</strong>

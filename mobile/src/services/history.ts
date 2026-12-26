@@ -1,5 +1,5 @@
 import type { Transfer } from "./core.ts";
-import { describeFiles, sum } from "./transfers.ts";
+import { describeFiles, sizeOf } from "./transfers.ts";
 
 export interface HistoryFilter {
   text: string;
@@ -29,9 +29,8 @@ export function filterHistory(history: Transfer[], { text, direction, status, de
     const searched = [transfer.peer_name, ...transfer.files.map((file) => file.name)].join("\n").toLocaleLowerCase();
     return words.every((word) => searched.includes(word));
   });
-  const size = (transfer: Transfer) => sum(transfer.files.map((file) => file.bytes));
   if (order === "oldest") return found.reverse();
-  if (order === "largest") return found.sort((a, b) => size(b) - size(a));
+  if (order === "largest") return found.sort((a, b) => sizeOf(b) - sizeOf(a));
   if (order === "name") return found.sort((a, b) => describeFiles(a.files).localeCompare(describeFiles(b.files)));
   return found;
 }

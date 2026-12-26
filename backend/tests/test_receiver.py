@@ -234,6 +234,7 @@ class AutomaticReceiverTests(unittest.TestCase):
                     "device_name": name,
                     "receive_directory": str(directory),
                     "bandwidth_limit": None,
+                    "opposite_limit": 0,
                 }
 
             save(incoming_transfers=True, receive_directory=str(first), device_name="First")

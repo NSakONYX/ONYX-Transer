@@ -47,6 +47,23 @@ fn main() {
         "cancel_operation",
         "retry_operation",
         "remove_operation",
+        "check_link",
+        "cancel_link",
+        "export_link_report",
+        "decide_link_request",
+        "stop_link_serving",
+        "start_local_test",
+        "cancel_local_test",
+        "create_file_request",
+        "cancel_file_request",
+        "decline_file_request",
+        "send_for_request",
+        "dismiss_file_request",
+        "verify_transfer",
+        "cancel_verification",
+        "dismiss_verification",
+        "save_preset",
+        "delete_preset",
     ];
     tauri_build::try_build(
         tauri_build::Attributes::new()

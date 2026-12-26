@@ -6,7 +6,9 @@ import { productName, version } from "../../src-tauri/tauri.conf.json";
 import { useTheme } from "../context/ThemeProvider";
 import { useBackend } from "../context/BackendProvider";
 import { backendApi, describeError } from "../services/backend";
+import { organizeChoices } from "../services/organize";
 import { MAX_BANDWIDTH, parseLimit } from "../services/transfers";
+import { Select } from "../components/ui/Select";
 import type { Theme } from "../context/ThemeProvider";
 import { backendStatusLabels, receiverStatusLabels } from "../types/backend";
 import type { NotificationPermission, Settings } from "../types/backend";
@@ -55,7 +57,7 @@ function settingsKey(settings: Settings | undefined): string {
   return settings ? JSON.stringify([
     settings.device_name, settings.receive_directory, settings.max_outgoing_sessions,
     settings.automatic_discovery, settings.incoming_pairing, settings.incoming_transfers,
-    settings.notifications, settings.minimize_to_tray, settings.send_limit, settings.receive_limit,
+    settings.notifications, settings.minimize_to_tray, settings.send_limit, settings.receive_limit, settings.organize,
   ]) : "";
 }
 
@@ -89,6 +91,7 @@ export function SettingsPage() {
     values.incoming_transfers !== baseline.incoming_transfers ||
     values.notifications !== baseline.notifications ||
     values.minimize_to_tray !== baseline.minimize_to_tray ||
+    values.organize !== baseline.organize ||
     limits.some(({ field }) => values[field] !== baseline[field])
   );
   const online = view.status === "connected" && !!settings;
@@ -249,6 +252,18 @@ export function SettingsPage() {
               <button className="button" type="button" disabled={disabled} onClick={chooseFolder}>Browse</button>
             </div>
           </div>
+          <div className="settings-row">
+            <label htmlFor="organize">Subfolders for received files</label>
+            <Select id="organize" value={values?.organize ?? "none"} disabled={disabled} aria-describedby="organize-note"
+              onChange={(event) => edit({ organize: event.currentTarget.value as Settings["organize"] })}>
+              <option value="none">None</option>
+              {organizeChoices.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
+            </Select>
+          </div>
+          <p className="field-note settings-note" id="organize-note">
+            {values && values.organize !== "none" && `For example ${organizeChoices.find(({ value }) => value === values.organize)?.example}. `}
+            Applies to new transfers. Files that are already there stay where they are.
+          </p>
           <p className="field-note">A folder for a single device and Auto-Accept are in its profile on the Devices page.</p>
         </Section>
         <Section title="Notifications">

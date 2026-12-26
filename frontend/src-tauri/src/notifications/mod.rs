@@ -19,7 +19,7 @@ use tauri::{AppHandle, Emitter};
 
 use crate::backend::{
     api::ApiError,
-    model::{ApprovalStatus, Snapshot, Status, View},
+    model::{ApprovalStatus, FileRequestStatus, Snapshot, Status, View},
 };
 use crate::tray;
 
@@ -40,6 +40,8 @@ enum Kind {
     Transfer,
     AutoAccepted,
     Pairing,
+    FileRequest,
+    LinkTest,
 }
 
 impl Kind {
@@ -57,6 +59,14 @@ impl Kind {
             Self::Pairing => (
                 "Pairing request",
                 "A device on your network wants to pair. Open ONYX Transfer to review it.",
+            ),
+            Self::FileRequest => (
+                "File request",
+                "A paired device is requesting files. Open ONYX Transfer to choose what to send.",
+            ),
+            Self::LinkTest => (
+                "Speed test",
+                "A paired device wants to test the connection. Open ONYX Transfer to review it.",
             ),
         }
     }
@@ -117,7 +127,22 @@ fn requests(snapshot: &Snapshot) -> Vec<Request> {
         .iter()
         .filter(|session| session.role == "receiver" && session.phase == "request")
         .map(|session| (session.id.clone(), Kind::Pairing));
-    transfers.chain(accepted).chain(pairing).collect()
+    let files = snapshot
+        .file_requests
+        .iter()
+        .filter(|request| request.status == FileRequestStatus::Pending)
+        .map(|request| (request.id.clone(), Kind::FileRequest));
+    let tests = snapshot
+        .link
+        .requests
+        .iter()
+        .map(|request| (request.id.clone(), Kind::LinkTest));
+    transfers
+        .chain(accepted)
+        .chain(pairing)
+        .chain(files)
+        .chain(tests)
+        .collect()
 }
 
 #[derive(Default)]
@@ -262,6 +287,19 @@ mod tests {
         let changes = state.apply(Status::Connected, Some(&accepted));
         assert_eq!(changes.show, [("job:3".into(), Kind::AutoAccepted)]);
         assert!(state.apply(Status::Connected, Some(&accepted)).show.is_empty());
+
+        // Someone else's text never appears in a notification.
+        let mut asked = accepted.clone();
+        asked.file_requests = serde_json::from_value(serde_json::json!([{
+            "id": "ask", "direction": "incoming", "peer_id": "a", "text": "secret",
+            "created_at": "", "expires_at": "", "status": "pending", "error": null
+        }]))
+        .unwrap();
+        let changes = state.apply(Status::Connected, Some(&asked));
+        assert_eq!(changes.show, [("ask".into(), Kind::FileRequest)]);
+        asked.file_requests[0].status = FileRequestStatus::Withdrawn;
+        let changes = state.apply(Status::Connected, Some(&asked));
+        assert_eq!(ids(&changes.withdraw), ["ask"]);
 
         second.settings.notifications = false;
         second.pending_requests[0].id = "job:4".into();

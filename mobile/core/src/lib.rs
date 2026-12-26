@@ -7,6 +7,7 @@ pub mod app;
 pub mod canonical;
 pub mod identity;
 pub mod network;
+pub mod organize;
 pub mod pairing;
 pub mod platform;
 pub mod profile;

@@ -1,7 +1,7 @@
 use std::fs;
 use std::io::{self, Read, Write};
 use crate::approval::{self, Contents, Offer};
-use crate::diagnostics::{Stage, timed};
+use crate::diagnostics::{self, Stage, timed};
 use crate::file_limits::{validate_filename, validate_filesize};
 use crate::folder_staging::require_bytes;
 use crate::session::{Session, is_pause};
@@ -71,7 +71,7 @@ pub fn receive_file(
             receive_directory: directory,
             resuming: false,
             contents: Contents::File,
-        })?.directory;
+        })?.place.of_file(&header.filename);
         approved = true;
         session.check()?;
         require_bytes(&directory, header.filesize).map_err(|failure| failure.error)?;
@@ -176,6 +176,7 @@ pub fn describe(error: &io::Error) -> String {
 }
 
 pub fn emit_failure(info: &TransferInfo, error: &io::Error, cancelled: bool) {
+    diagnostics::report_steps(info);
     if cancelled {
         emit(Event::TransferCancelled { transfer: info });
     } else if is_pause(error) {

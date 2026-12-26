@@ -5,7 +5,7 @@ import type { SpeedSample } from "../../services/speed";
 const WIDTH = 240;
 const HEIGHT = 44;
 
-/** The measured speed of the last minutes. It stops with the transfer. */
+/** The measured speed of the last minutes. It stops with the transfer and is not saved. */
 export function SpeedChart({ samples }: { samples: SpeedSample[] }) {
   const title = useId();
   const [first] = samples;

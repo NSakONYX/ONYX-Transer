@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::thread;
 
 use onyx_engine::client;
-use onyx_engine::events::TransferInfo;
+use onyx_engine::events::{OfferedFile, TransferInfo};
 use onyx_engine::folder_staging::require_bytes;
 use onyx_engine::resume_store::Store;
 use onyx_engine::resume_transfer::Source;
@@ -21,7 +21,7 @@ use super::folders::{SelectedFolder, is_seekable, source_location};
 use super::queue::Obstacle;
 use super::{Core, Inner, Job, State};
 use crate::transfer::{
-    Direction, FileStatus, Folder, MAX_FILES, Status, Transfer, TransferFile, portable_name,
+    Direction, FileStatus, Folder, MAX_FILES, Selected, Status, Transfer, TransferFile, portable_name,
     unique_name,
 };
 
@@ -49,6 +49,9 @@ pub struct SelectedFile {
     pub bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub folder: Option<SelectedFolder>,
+    /// Changes when a folder has to be read once more.
+    #[serde(skip)]
+    pub(super) scan: u64,
     #[serde(skip)]
     pub(super) uri: String,
 }
@@ -95,6 +98,7 @@ impl Core {
                 name,
                 bytes: document.bytes,
                 folder: None,
+                scan: 0,
                 uri: document.uri,
             };
             state.selection.push(file);
@@ -110,6 +114,10 @@ impl Core {
             .into_iter()
             .partition(|file: &SelectedFile| id.is_some_and(|id| file.id != id));
         state.selection = kept;
+        if state.selection.is_empty() {
+            // Every new selection starts without rules.
+            state.exclusions = Default::default();
+        }
         self.0.touch(&mut state);
         drop(state);
         let removed: Vec<SelectedFile> = removed;
@@ -119,17 +127,21 @@ impl Core {
         self.0.release(removed.into_iter().map(|file| file.uri).collect());
     }
 
-    /// Offer the selection to a paired device. The files are one transfer, and every folder is
-    /// another one. An update sends only what an earlier copy of a folder lacks. Returns the
-    /// identifiers of the transfers.
-    pub fn send(&self, fingerprint: &str, update: bool) -> Result<Vec<String>, String> {
+    /// Offer the selection to paired devices. For each of them, the files are one transfer, and
+    /// every folder is another one. An update sends only what an earlier copy of a folder lacks.
+    /// Returns the identifiers of the transfers.
+    pub fn send(&self, recipients: &[String], update: bool) -> Result<Vec<String>, String> {
         let mut ids = Vec::new();
+        let mut selected_ids = Vec::new();
         {
             let mut state = self.0.state();
             if state.selection.is_empty() {
                 return Err("Select a file first.".to_owned());
             }
-            if !state.is_paired(fingerprint) {
+            if recipients.is_empty() {
+                return Err("Choose a device first.".to_owned());
+            }
+            if recipients.iter().any(|recipient| !state.is_paired(recipient)) {
                 return Err("Pair this device first.".to_owned());
             }
             for folder in state.selection.iter().filter_map(|item| item.folder.as_ref()) {
@@ -140,16 +152,23 @@ impl Core {
                     return Err("Remove the folder that cannot be read first.".to_owned());
                 }
             }
+            let exclusions = std::mem::take(&mut state.exclusions);
+            let rules = (!exclusions.is_empty()).then_some(exclusions);
             let mut files = Vec::new();
             let mut folders = Vec::new();
             for selected in std::mem::take(&mut state.selection) {
+                selected_ids.push(selected.id);
                 let mut file =
                     TransferFile::new(&selected.name, selected.bytes.unwrap_or_default());
                 file.source = Some(selected.uri);
                 match selected.folder {
                     None => files.push(file),
                     Some(folder) => {
+                        let excluded = folder.excluded.unwrap_or_default();
                         file.folder = Some(Folder {
+                            rules: rules.clone(),
+                            excluded_files: excluded.files,
+                            excluded_bytes: excluded.bytes,
                             files: folder.files,
                             skipped: folder.skipped,
                             update,
@@ -160,19 +179,26 @@ impl Core {
                 }
             }
             let files = (!files.is_empty()).then_some((None, files));
-            for (selected, files) in files.into_iter().chain(folders) {
-                let id = Inner::new_id().map_err(|error| error.to_string())?;
-                if let Some(selected) = selected {
-                    self.0.move_listing(selected, &id);
+            let parts: Vec<_> = files.into_iter().chain(folders).collect();
+            for recipient in recipients {
+                let name = state.peer_name(recipient);
+                for (selected, files) in &parts {
+                    let id = Inner::new_id().map_err(|error| error.to_string())?;
+                    if let Some(selected) = selected {
+                        self.0.share_listing(*selected, &id);
+                    }
+                    let mut transfer =
+                        Transfer::new(id.clone(), Direction::Send, recipient, &name, files.clone());
+                    transfer.enter_queue();
+                    state.transfers.insert(0, transfer);
+                    ids.push(id);
                 }
-                let name = state.peer_name(fingerprint);
-                let transfer =
-                    Transfer::new(id.clone(), Direction::Send, fingerprint, &name, files);
-                state.transfers.insert(0, transfer);
-                ids.push(id);
             }
             self.0.save_transfers(&state);
             self.0.touch(&mut state);
+        }
+        for id in selected_ids {
+            self.0.forget_selected(id);
         }
         self.0.run_queue();
         Ok(ids)
@@ -188,6 +214,13 @@ impl Core {
             missing: Vec::new(),
         };
         let mut documents = Vec::new();
+        // The same folder is sent with the same rules, unless something else is selected already.
+        let rules = transfer.files.iter().find_map(|file| file.folder.as_ref()?.rules.clone());
+        if let Some(rules) = rules
+            && self.0.state().selection.is_empty()
+        {
+            self.set_exclusions(rules)?;
+        }
         for file in transfer.files {
             let sent = transfer.direction == Direction::Send;
             let source = if sent { file.source } else { file.uri };
@@ -239,7 +272,7 @@ impl Core {
             state.retries.remove(id);
             self.0.platform.withdraw(&format!("transfer:{id}"));
             if let Some(transfer) = state.transfer(id) {
-                transfer.status = Status::Queued;
+                transfer.enter_queue();
                 transfer.wait = None;
                 transfer.message = None;
                 transfer.outcome = None;
@@ -359,6 +392,7 @@ impl Inner {
         transfer.message = None;
         transfer.outcome = None;
         transfer.wait = None;
+        transfer.leave_queue();
         transfer.status = Status::Preparing;
         let job = Job {
             automatic: transfer.attempts > 0,
@@ -445,6 +479,7 @@ impl Inner {
                 transfer.files.first()
             {
                 let (done, update) = (*status == FileStatus::Done, folder.update);
+                let rules = folder.rules.clone().unwrap_or_default();
                 drop(state);
                 if done {
                     return Ok(());
@@ -452,11 +487,15 @@ impl Inner {
                 self.check(id)?;
                 let location = self.source_location(id, 0);
                 let location = location.to_str().ok_or(io::ErrorKind::InvalidInput);
-                client::send_folder(address, peer, location.map_err(io::Error::from)?, update)?;
+                let location = location.map_err(io::Error::from)?;
+                client::send_folder(address, peer, location, update, rules)?;
                 return self.check(id);
             }
             let pending = transfer.files.iter().enumerate().filter(|(_, file)| {
-                !matches!(file.status, FileStatus::Done | FileStatus::Partial)
+                !matches!(
+                    file.status,
+                    FileStatus::Done | FileStatus::Partial | FileStatus::Skipped
+                )
             });
             pending
                 .map(|(index, file)| {
@@ -508,7 +547,8 @@ impl Inner {
             let file = self.state().transfer(id).map(|transfer| transfer.files[index].clone());
             let file = file.ok_or(Stop::Requested)?;
             let copied = file.copy.as_deref().is_some_and(Path::is_file);
-            if file.status == FileStatus::Done || copied || file.folder.is_some() {
+            let settled = matches!(file.status, FileStatus::Done | FileStatus::Skipped);
+            if settled || copied || file.folder.is_some() {
                 continue;
             }
             let uri = file.source.as_deref().unwrap_or_default();
@@ -735,6 +775,7 @@ impl Inner {
                 let transfers = state.transfers.iter().chain(&state.history);
                 let mut sources = transfers.flat_map(|transfer| &transfer.files);
                 state.selection.iter().any(|file| file.uri == uri)
+                    || state.is_in_preset(&uri)
                     || sources.any(|file| file.source.as_ref() == Some(&uri))
                     || state.saves_to(&uri)
             };
@@ -789,6 +830,34 @@ impl Inner {
             id
         };
         self.set_status(&id, if awaiting { Status::Waiting } else { Status::Active });
+    }
+
+    /// The other user wants only a part of the files.
+    pub(super) fn files_selected(&self, session: u64, skipped: &[OfferedFile<'_>]) {
+        let mut state = self.state();
+        let Some(id) = state.sessions.get(&session).cloned() else {
+            return;
+        };
+        // The receiving device knows this from the answer of its user.
+        let sending = |transfer: &&mut Transfer| transfer.direction == Direction::Send;
+        let Some(transfer) = state.transfer(&id).filter(sending) else {
+            return;
+        };
+        for file in &mut transfer.files {
+            if file.status == FileStatus::Pending
+                && skipped.iter().any(|skipped| skipped.name == file.name)
+            {
+                file.status = FileStatus::Skipped;
+            }
+        }
+        transfer.selected = Some(Selected {
+            offered_files: transfer.files.len() as u32,
+            offered_bytes: transfer.files.iter().map(|file| file.bytes).sum(),
+            accepted_files: transfer.wanted().count() as u32,
+            accepted_bytes: transfer.total_bytes(),
+        });
+        self.save_transfers(&state);
+        self.touch(&mut state);
     }
 
     pub(super) fn file_awaiting(&self, info: &TransferInfo) {

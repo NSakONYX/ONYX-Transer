@@ -17,6 +17,8 @@ use crate::file_limits::{
 };
 
 // The desktop app includes this file by its path as well.
+#[path = "folder/exclusions.rs"]
+pub mod exclusions;
 #[path = "folder/scan.rs"]
 pub mod scan;
 

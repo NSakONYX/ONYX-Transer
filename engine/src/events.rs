@@ -157,6 +157,17 @@ pub enum Event<'a> {
         awaiting: bool,
     },
 
+    /// The receiver has accepted some of the offered files. The others are not sent.
+    FilesSelected {
+        session_id: u64,
+        offered_files: usize,
+        offered_bytes: u64,
+        accepted_files: usize,
+        accepted_bytes: u64,
+        /// The files that are left out.
+        skipped: &'a [OfferedFile<'a>],
+    },
+
     TransferAwaitingReceiver {
         transfer: &'a TransferInfo,
     },
@@ -223,6 +234,12 @@ pub enum Event<'a> {
         transfer: &'a TransferInfo,
     },
 
+    /// How long the steps of a transfer took. The event that ends it follows.
+    TransferSteps {
+        transfer: &'a TransferInfo,
+        steps: &'a crate::diagnostics::StepTimes,
+    },
+
     TransferDiagnostics {
         transfer: &'a TransferInfo,
         prepare: &'a crate::diagnostics::PhaseReport,
@@ -250,8 +267,63 @@ pub enum Event<'a> {
         /// Only if there are several files.
         #[serde(skip_serializing_if = "Option::is_none")]
         files: Option<&'a [OfferedFile<'a>]>,
+        /// Whether the user can accept some of the files.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        selectable: bool,
         /// Files that cannot be saved, because the directory has these names.
         taken_names: &'a [&'a str],
+        /// The subfolder of each file, if the user wants one for every type of file.
+        #[serde(skip_serializing_if = "<[_]>::is_empty")]
+        subfolders: &'a [&'a str],
+    },
+
+    /// A paired device asks for a speed test. The app decides like about a transfer.
+    LinkRequest {
+        request_id: u64,
+        session_id: u64,
+        peer_id: &'a str,
+        seconds: u64,
+        max_bytes: u64,
+    },
+
+    /// Everything known about a connection check that this device has started. Each event
+    /// replaces the one before.
+    LinkReport {
+        report: &'a crate::link::Report,
+    },
+
+    /// A paired device runs a speed test with this one.
+    LinkServing {
+        session_id: u64,
+        peer_id: &'a str,
+        active: bool,
+    },
+
+    /// A message about files that one of the two users asks for. The app answers it like a
+    /// request, without waiting for the user.
+    FileRequest {
+        request_id: u64,
+        peer_id: &'a str,
+        message: &'a crate::file_requests::Message,
+    },
+
+    /// What became of a message that this device has sent.
+    FileRequestAnswer {
+        id: &'a str,
+        status: crate::file_requests::Answer,
+    },
+
+    LocalTest {
+        report: &'a crate::local_test::Report,
+    },
+
+    IntegrityProgress {
+        done_bytes: u64,
+        total_bytes: u64,
+    },
+
+    IntegrityResult {
+        report: &'a crate::integrity::Report,
     },
 
     RequestClosed {

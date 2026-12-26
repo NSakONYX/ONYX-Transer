@@ -1,8 +1,11 @@
 import { useState } from "react";
-import { FolderDown, Send, Star, Trash2 } from "lucide-react";
+import { ChevronRight, FileInput, FolderDown, Gauge, Send, Star, Trash2 } from "lucide-react";
+import { formatMilliseconds, linkHealth } from "../../../frontend/src/services/link.ts";
+import { organizeChoices } from "../../../frontend/src/services/organize.ts";
 import { useCore } from "../hooks/useCore.tsx";
 import { core, type Device, type Profile } from "../services/core.ts";
 import { availability, isMoving } from "../services/transfers.ts";
+import { RequestFilesSheet } from "./PeerRequests.tsx";
 import { SelectRow, Switch } from "./Controls.tsx";
 import { Badge } from "./DeviceRow.tsx";
 import { Fingerprint } from "./Fingerprint.tsx";
@@ -21,18 +24,24 @@ interface DeviceSheetProps {
   profile: Profile;
   onClose: () => void;
   onSend: () => void;
+  onLink: () => void;
 }
 
 /** A paired device and what the user has decided about it. */
-export function DeviceSheet({ device, profile, onClose, onSend }: DeviceSheetProps) {
+export function DeviceSheet({ device, profile, onClose, onSend, onLink }: DeviceSheetProps) {
   const { state, searching, act } = useCore();
   const [removing, setRemoving] = useState(false);
+  const [requesting, setRequesting] = useState(false);
   const [alias, setAlias] = useState<string>();
   const { fingerprint } = device;
   const { label, tone } = availability(device, searching);
   const busy = state.transfers.some((transfer) => transfer.peer_id === fingerprint && isMoving(transfer));
+  const checked = state.link.results.find((result) => result.peer_id === fingerprint);
+  const health = linkHealth(false, checked?.report);
+  const latency = checked?.report.latency;
   const change = (changes: Partial<Profile>) => act(core.updateProfile(fingerprint, { ...profile, ...changes }));
 
+  if (requesting) return <RequestFilesSheet device={device} onClose={() => setRequesting(false)} />;
   if (removing) {
     return (
       <Sheet title={`Remove ${device.name}?`} onClose={() => setRemoving(false)} actions={<>
@@ -58,6 +67,20 @@ export function DeviceSheet({ device, profile, onClose, onSend }: DeviceSheetPro
           onClick={() => void change({ favorite: !profile.favorite })}><Star size={22} aria-hidden="true" /></button>
       </div>
 
+      <div className="card list">
+        <button className="row" type="button" onClick={onLink}>
+          <span className="row-icon"><Gauge size={20} aria-hidden="true" /></span>
+          <span className="row-text"><strong>ONYX Link</strong><small>{health === "secure" ? `Verified connection${latency ? ` · ${formatMilliseconds(latency.median_ms)}` : ""}`
+            : health === "problem" ? "The last check found a problem" : "Check the connection and its speed"}</small></span>
+          <ChevronRight className="muted" size={20} aria-hidden="true" />
+        </button>
+        <button className="row" type="button" onClick={() => setRequesting(true)}>
+          <span className="row-icon"><FileInput size={20} aria-hidden="true" /></span>
+          <span className="row-text"><strong>Request files</strong><small>Ask the person there to send you something</small></span>
+          <ChevronRight className="muted" size={20} aria-hidden="true" />
+        </button>
+      </div>
+
       <form onSubmit={(event) => {
         event.preventDefault();
         void change({ alias: alias?.trim() || null }).then((saved) => saved && setAlias(undefined));
@@ -80,6 +103,8 @@ export function DeviceSheet({ device, profile, onClose, onSend }: DeviceSheetPro
           {profile.save_target && <button className="text-button" type="button" onClick={() => void change({ save_target: null })}>Reset</button>}
           <button className="text-button" type="button" onClick={() => void act(core.pickFolder(fingerprint))}>Choose</button>
         </div>
+        <SelectRow label="Subfolders" value={profile.organize} onChange={(organize) => void change({ organize })}
+          options={[{ value: "none", label: "As in the settings" }, { value: "off", label: "None" }, ...organizeChoices.map(({ value, label }) => ({ value, label }))]} />
         <Switch label="Auto-Accept" checked={profile.auto_accept} disabled={device.pairing_unconfirmed && !profile.auto_accept}
           note="Receive files from this device without asking."
           onChange={(auto_accept) => void change({ auto_accept })} />
@@ -94,6 +119,12 @@ export function DeviceSheet({ device, profile, onClose, onSend }: DeviceSheetPro
         )}
       </div>
       {profile.auto_accept && <p className="note">You are still asked if a name already exists, the limit is exceeded, space is short, or a transfer is resumed. Received files are never opened. Removing or pairing the device again turns this off.</p>}
+
+      <div className="card list">
+        <SelectRow label="Speed tests" note="When this device wants to test the connection" value={profile.link_tests}
+          options={[{ value: "ask", label: "Ask me" }, { value: "always", label: "Allow" }, { value: "never", label: "Decline" }]}
+          onChange={(link_tests) => void change({ link_tests })} />
+      </div>
 
       <div><small>Identity</small><Fingerprint value={fingerprint} /></div>
       {device.pairing_unconfirmed && <p className="note">It is unknown whether the other device has finished the pairing. If sending does not work, pair again. Auto-Accept needs a confirmed pairing.</p>}

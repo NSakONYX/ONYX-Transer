@@ -8,7 +8,11 @@ import {
 } from "./src/services/devices.ts";
 import { formatBytes, formatDuration, formatEta, formatFiles, formatFilesDone, formatProgress, formatSpeed, progressValue } from "./src/services/format.ts";
 import { elapsedSeconds, emptyFilter, historyType, isFiltered } from "./src/services/history.ts";
+import { builtInPresets, includesRules, noRules, parseRules, ruleSummary, toggleRules } from "./src/services/exclusions.ts";
+import { addSpeed, explainProblem, likelyLimit, linkHealth, linkLimits, noSpeeds, stabilityLabel } from "./src/services/link.ts";
+import { isOpenRequest, selectionNote } from "./src/services/requests.ts";
 import { MAX_SAMPLES, SpeedLog } from "./src/services/speed.ts";
+import { activitiesOf, busiest, formatStage, liveStages, stagesOf } from "./src/services/steps.ts";
 import {
   arrangeFeed, authenticatedPeers, groupDiscovered, isMoving, isUnfinished, localCandidates, mergeFiles, operationNote, parseLimit,
   queueNote, recipientProgress, removeFile, savedShare, sendBlocker, shownInFeed, skipsMore, stepProgress, takenNote, transferStatus,
@@ -183,7 +187,7 @@ test("bandwidth limits are optional whole numbers", () => {
 
 test("100 percent remains active until the terminal backend event", () => {
   const transfer = { status: "active", awaiting_receiver: true, percentage: 0, file_count: null };
-  assert.equal(transferStatus(transfer), "Waiting for receiver");
+  assert.equal(transferStatus(transfer), "Waiting for approval");
   assert.equal(transferStatus({ ...transfer, awaiting_receiver: false, percentage: 100 }), "Transferring");
   assert.equal(transferStatus({ ...transfer, awaiting_receiver: false, percentage: 100, file_count: 3 }), "Verifying");
   assert.equal(transferStatus({ ...transfer, status: "completed" }), "Completed");
@@ -332,4 +336,79 @@ test("chart axes cover their values with round labels", () => {
   assert.equal(periodLabel("2026-12-25", "day"), "Dec 25");
   assert.deepEqual(labelledPeriods(4, 1000), [0, 1, 2, 3]);
   assert.ok(labelledPeriods(30, 600).length <= 9);
+});
+
+test("a problem of the connection is told apart from a refused speed test", () => {
+  const remote = { app: "1", platform: "linux", protocols: [], send_limit: null, receive_limit: null };
+  const report = (code, changes = {}) => ({ remote: null, problem: code && { code, message: "" }, ...changes });
+  assert.equal(linkHealth(false, null), "unknown");
+  assert.equal(linkHealth(true, null), "checking");
+  assert.equal(linkHealth(false, report("timeout")), "problem");
+  assert.equal(linkHealth(false, report(null, { remote })), "secure");
+  assert.equal(linkHealth(false, report("declined", { remote })), "secure");
+  assert.equal(linkHealth(false, report("identity", { remote })), "problem");
+  // An older device cannot answer, but nothing is wrong with it.
+  assert.equal(linkHealth(false, report("older_version")), "unknown");
+  assert.equal(explainProblem({ code: "something new", message: "" }).serious, true);
+  assert.ok(explainProblem({ code: "timeout", message: "" }).causes.length > 1);
+});
+
+test("the likely limit of a transfer needs a measured network", () => {
+  const speed = (average_bps) => ({ upload: { average_bps }, download: { average_bps } });
+  const local = { read_bps: 400, write_bps: 50, hash_bps: 300, read_cached: false };
+  const open = { upload: null, download: null };
+  assert.equal(likelyLimit("upload", null, local, open), null);
+  assert.equal(likelyLimit("upload", speed(100), null, open), "network");
+  assert.equal(likelyLimit("upload", speed(350), local, open), "hash");
+  assert.equal(likelyLimit("download", speed(100), local, open), "write");
+  assert.equal(likelyLimit("download", speed(95), local, { upload: null, download: 100 }), "bandwidth");
+  // A value from memory says nothing about the storage.
+  assert.equal(likelyLimit("upload", speed(100), { ...local, read_bps: 60, read_cached: true }, open), "network");
+  assert.deepEqual(
+    linkLimits({ send_limit: 10, receive_limit: null }, { send_limit: 7, receive_limit: 20 }), { upload: 10, download: 7 },
+  );
+  assert.equal(stabilityLabel(93.4), "Steady (93%)");
+  assert.equal(stabilityLabel(null), null);
+});
+
+test("the speeds of a running test are bounded and keep their direction", () => {
+  let speeds = noSpeeds;
+  for (let count = 0; count < 200; count++) speeds = addSpeed(speeds, { stage: "upload", current_bps: 5 });
+  assert.deepEqual([speeds.upload.length, speeds.download.length], [80, 0]);
+  assert.equal(addSpeed(speeds, { stage: "checking", current_bps: 5 }), speeds);
+});
+
+test("only measured stages are listed, and parallel work is kept apart", () => {
+  const steps = { scan_ms: 20, wait_ms: 3000, transfer_ms: 4000, verify_ms: 0, total_ms: 7100, during: { network_ms: 3500, read_ms: 900 } };
+  assert.deepEqual(stagesOf(steps).map(({ label }) => label), ["Scanning", "Waiting for approval", "Transferring", "Verifying"]);
+  assert.deepEqual(activitiesOf(steps.during).map(({ ms }) => ms), [3500, 900]);
+  assert.equal(busiest(steps), "the network");
+  assert.equal(busiest({ ...steps, transfer_ms: 200 }), null);
+  assert.deepEqual([0.2, 999, 1500, 75_000, 3_720_000].map(formatStage), ["<1 ms", "999 ms", "1.5 s", "1 min 15 s", "1 h 2 min"]);
+  const live = (changes) => liveStages({
+    status: "active", awaiting_receiver: false, phase: null, mode: null, percentage: 40, direction: "send", ...changes,
+  }).find(({ state }) => state === "current").label;
+  assert.equal(live({}), "Transferring");
+  assert.equal(live({ awaiting_receiver: true }), "Waiting for approval");
+  assert.equal(live({ phase: { name: "hashing" } }), "Preparing");
+  assert.equal(live({ percentage: 100 }), "Verifying");
+});
+
+test("exclusion presets are added and removed without other rules", () => {
+  const rust = builtInPresets[0].content;
+  const own = { ...noRules, directories: ["Target", "private"], extensions: [".log"] };
+  assert.ok(includesRules(own, rust));
+  assert.deepEqual(toggleRules(own, rust), { ...own, directories: ["private"] });
+  assert.deepEqual(toggleRules(noRules, rust), rust);
+  assert.deepEqual(parseRules(" a, B\nb,, c "), ["a", "B", "c"]);
+  assert.equal(ruleSummary(noRules), "Nothing is left out");
+  assert.equal(ruleSummary(own), "Target/, private/, *.log");
+});
+
+test("skipped files are never called sent", () => {
+  const chosen = { offered_files: 25, accepted_files: 8, accepted_bytes: 1024 };
+  assert.equal(selectionNote(chosen, "send"), "The receiver accepted 8 of 25 files (1 KiB). 17 files were not sent.");
+  assert.match(selectionNote({ ...chosen, accepted_files: 24 }, "receive"), /1 file was not transferred/);
+  assert.ok(isOpenRequest({ status: "pending" }));
+  assert.ok(!isOpenRequest({ status: "withdrawn" }));
 });

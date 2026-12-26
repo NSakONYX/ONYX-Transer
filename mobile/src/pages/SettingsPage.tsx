@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { BatteryWarning, BellOff, FolderDown } from "lucide-react";
+import { organizeChoices } from "../../../frontend/src/services/organize.ts";
 import { BrandMark, PageHeader } from "../components/Brand.tsx";
-import { LimitRow, Switch } from "../components/Controls.tsx";
+import { LimitRow, SelectRow, Switch } from "../components/Controls.tsx";
 import { saveTargetName } from "../components/RequestSheet.tsx";
 import { Sheet } from "../components/Sheet.tsx";
 import { useCore } from "../hooks/useCore.tsx";
@@ -111,8 +112,11 @@ export function SettingsPage() {
             )}
             <button className="text-button" type="button" onClick={() => void act(core.pickFolder())}>Choose</button>
           </div>
+          <SelectRow label="Subfolders" value={settings.organize} onChange={(organize) => void change({ organize })}
+            note={organizeChoices.find(({ value }) => value === settings.organize)?.example ?? "All files directly in the save location"}
+            options={[{ value: "none", label: "None" }, ...organizeChoices.map(({ value, label }) => ({ value, label }))]} />
         </div>
-        <p className="note">Existing files are never replaced. A device can have its own save location and Auto-Accept.</p>
+        <p className="note">Existing files are never replaced. Subfolders apply to new transfers, and files that are already there stay where they are. A device can have its own save location, subfolders and Auto-Accept.</p>
       </section>
 
       <section>

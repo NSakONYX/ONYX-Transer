@@ -7,7 +7,8 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use onyx_engine::approval;
+use onyx_engine::approval::{self, Decision};
+use onyx_engine::diagnostics::StepTimes;
 use onyx_engine::events::{Direction as EngineDirection, Event, FolderComparison, TransferInfo};
 use onyx_engine::folder_staging::available_bytes;
 use serde::Serialize;
@@ -16,10 +17,11 @@ use time::{Duration, OffsetDateTime};
 use super::folders::copy_verified;
 use super::{Core, Inner, Meter, State};
 use crate::network::timestamp;
-use crate::platform::{Action, Notice, NoticeKind, SaveTarget, Saved};
+use crate::organize::Organize;
+use crate::platform::{Action, Notice, NoticeKind, Place, SaveTarget, Saved};
 use crate::profile::Circumstances;
 use crate::transfer::{
-    Direction, FileStatus, Folder, Phase, PhaseName, Status, Transfer, TransferFile,
+    Direction, FileStatus, Folder, Phase, PhaseName, Selected, Status, Transfer, TransferFile,
     describe_files,
 };
 
@@ -30,6 +32,8 @@ const ANSWER_TIME: Duration = Duration::seconds(60);
 pub struct OfferedFile {
     pub name: String,
     pub bytes: u64,
+    /// Where it is saved below the target, or nothing.
+    pub subfolder: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -50,6 +54,8 @@ pub struct Request {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub folder: Option<OfferedFolder>,
     pub total_bytes: u64,
+    /// The user can accept some of the files.
+    pub selectable: bool,
     /// A part of the file is already on this phone.
     pub resuming: bool,
     pub expires_at: String,
@@ -67,6 +73,9 @@ pub struct Request {
     /// Why the request was not accepted without asking.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notice: Option<String>,
+    /// The numbers of the files that the user has chosen, if not all of them.
+    #[serde(skip)]
+    chosen: Option<Vec<u32>>,
     #[serde(skip)]
     accepted: bool,
     #[serde(skip)]
@@ -78,25 +87,34 @@ pub struct Request {
 }
 
 impl Core {
-    /// Accept or decline a request.
-    pub fn answer(&self, request: u64, accept: bool) -> Result<(), String> {
-        {
+    /// Accept or decline a request. The numbers of the wanted files can be given if these are
+    /// not all of them.
+    pub fn answer(
+        &self,
+        request: u64,
+        accept: bool,
+        files: Option<Vec<u32>>,
+    ) -> Result<(), String> {
+        let files = {
             let free = available_bytes(&self.0.inbox);
             let mut state = self.0.state();
             let reserved: u64 = state.reserved_bytes(true);
             let Some(request) = state.requests.iter_mut().find(|other| other.id == request) else {
                 return Ok(());
             };
+            let files = if accept { request.choose(files)? } else { None };
             // All accepted transfers together have to fit on the phone.
-            let needed = reserved.saturating_add(request.total_bytes);
+            let needed = reserved.saturating_add(request.bytes_of(files.as_deref()));
             if accept && !request.resuming && free.is_some_and(|free| free < needed) {
                 return Err("There is not enough free space for this transfer.".to_owned());
             }
             request.answered = true;
             request.accepted = accept;
+            request.chosen.clone_from(&files);
             self.0.touch(&mut state);
-        }
-        approval::decide(request, accept, None);
+            files
+        };
+        approval::decide(request, Decision { accept, files, ..Decision::default() });
         Ok(())
     }
 
@@ -180,6 +198,7 @@ impl Inner {
             resuming,
             files,
             folder,
+            selectable,
             ..
         } = event
         else {
@@ -191,30 +210,44 @@ impl Inner {
             // engine then asks again.
             let private = Self::new_id().map(|name| self.inbox.join(name));
             match private.and_then(|path| fs::create_dir(&path).map(|()| path)) {
-                Ok(path) => approval::relocate(*request_id, path),
+                Ok(directory) => {
+                    let place = approval::Place { directory, by_type: false };
+                    approval::relocate(*request_id, place);
+                }
                 Err(error) => {
                     eprintln!("Could not prepare a directory for a transfer: {error}");
-                    approval::decide(*request_id, false, None);
+                    approval::decide(*request_id, Decision::decline());
                 }
             }
             return;
         }
-        let files = match files {
-            Some(files) => files
-                .iter()
-                .map(|file| OfferedFile {
-                    name: file.name.to_owned(),
-                    bytes: file.bytes,
-                })
-                .collect(),
-            None => vec![OfferedFile {
-                name: (*filename).to_owned(),
-                bytes: *total_bytes,
-            }],
+        let offered: Vec<_> = match files {
+            Some(files) => files.iter().map(|file| (file.name, file.bytes)).collect(),
+            None => vec![(*filename, *total_bytes)],
         };
-        let target = self.state().target_for(peer_id);
-        let names: Vec<_> = files.iter().map(|file: &OfferedFile| file.name.as_str()).collect();
-        let (mut taken, target_error) = match self.platform.taken_names(&target, &names) {
+        let (target, files) = {
+            let state = self.state();
+            // What is resumed goes to the place that was chosen at the beginning.
+            let known = state.transfers.iter().find(|transfer| {
+                *resuming && transfer.received_file(&directory, filename)
+            });
+            let files: Vec<_> = offered
+                .into_iter()
+                .map(|(name, bytes)| {
+                    let known = known.and_then(|transfer| {
+                        transfer.files.iter().find(|file| file.name == name)
+                    });
+                    let subfolder = match known {
+                        Some(file) => file.subfolder.clone(),
+                        None => state.subfolder(peer_id, name, folder.is_some()),
+                    };
+                    OfferedFile { name: name.to_owned(), bytes, subfolder }
+                })
+                .collect();
+            let target = known.and_then(|transfer| transfer.target.clone());
+            (target.unwrap_or_else(|| state.target_for(peer_id)), files)
+        };
+        let (mut taken, target_error) = match self.taken_names(&target, &files) {
             Ok(taken) => (taken, None),
             Err(error) => (Vec::new(), Some(error.to_string())),
         };
@@ -235,6 +268,7 @@ impl Inner {
                 update: folder.update,
             }),
             total_bytes: *total_bytes,
+            selectable: *selectable,
             resuming: *resuming,
             expires_at: timestamp(OffsetDateTime::now_utc() + ANSWER_TIME),
             answered: false,
@@ -243,6 +277,7 @@ impl Inner {
             taken,
             missing_space: None,
             notice: None,
+            chosen: None,
             accepted: false,
             automatic: false,
             session: *session_id,
@@ -271,10 +306,24 @@ impl Inner {
         self.touch(&mut state);
         drop(state);
         if automatic {
-            approval::decide(*request_id, true, None);
+            approval::decide(*request_id, Decision::accept());
         } else {
             self.notify_hidden(&notice);
         }
+    }
+
+    /// Which of the files have a name that exists already where they are saved.
+    fn taken_names(&self, target: &SaveTarget, files: &[OfferedFile]) -> io::Result<Vec<String>> {
+        let mut names: HashMap<&str, Vec<&str>> = HashMap::new();
+        for file in files {
+            names.entry(&file.subfolder).or_default().push(&file.name);
+        }
+        let mut taken = Vec::new();
+        for (folder, names) in names {
+            let place = Place { target: target.clone(), folder: folder.to_owned() };
+            taken.extend(self.platform.taken_names(&place, &names)?);
+        }
+        Ok(taken)
     }
 
     /// The user has left the application without an answer to these.
@@ -300,7 +349,7 @@ impl Inner {
             self.accepted(&mut state, request);
         } else if !request.resuming {
             let _ = fs::remove_dir_all(&request.directory);
-            let mut transfer = request.transfer();
+            let mut transfer = request.transfer(None);
             let (status, message) = match decision {
                 "rejected" => (Status::Declined, None),
                 "expired" => (Status::Declined, Some("The request was not answered in time.")),
@@ -327,15 +376,21 @@ impl Inner {
         let known = id.and_then(|id| state.transfer(&id));
         let id = if let Some(transfer) = known {
             if !request.resuming {
-                transfer.files.extend(request.transfer().files);
+                transfer.files.extend(request.transfer(request.chosen.as_deref()).files);
             }
             transfer.status = Status::Active;
             transfer.message = None;
             transfer.outcome = None;
             transfer.id.clone()
         } else {
-            let mut transfer = request.transfer();
+            let mut transfer = request.transfer(request.chosen.as_deref());
             transfer.status = Status::Active;
+            transfer.selected = request.chosen.as_ref().map(|chosen| Selected {
+                offered_files: request.files.len() as u32,
+                offered_bytes: request.total_bytes,
+                accepted_files: chosen.len() as u32,
+                accepted_bytes: request.bytes_of(Some(chosen)),
+            });
             transfer.auto_accepted = request.automatic;
             transfer.target = Some(request.target);
             let id = transfer.id.clone();
@@ -411,8 +466,15 @@ impl Inner {
         Some((id, index))
     }
 
-    pub(super) fn file_started(&self, info: &TransferInfo, offset: u64, files_done: Option<u32>) {
+    pub(super) fn file_started(
+        &self,
+        info: &TransferInfo,
+        offset: u64,
+        files_done: Option<u32>,
+        resumed: bool,
+    ) {
         let started = self.update_file(info, |transfer, index| {
+            transfer.resumes += u32::from(resumed);
             if !matches!(transfer.status, Status::Pausing | Status::Cancelling) {
                 transfer.status = Status::Active;
             }
@@ -445,6 +507,7 @@ impl Inner {
                 EngineDirection::Receive => self.config.remote.transfer,
             };
             self.remember_address(&mut state, peer_id, SocketAddr::new(address.ip(), port));
+            self.contact(&mut state, peer_id);
         }
         self.save_transfers(&state);
     }
@@ -475,9 +538,16 @@ impl Inner {
         self.touch_progress(&mut state);
     }
 
+    pub(super) fn steps_known(&self, info: &TransferInfo, steps: &StepTimes) {
+        if let Ok(steps) = serde_json::to_value(steps) {
+            self.update_file(info, |transfer, _| transfer.add_steps(steps));
+        }
+    }
+
     /// Something other than the transfer of data takes a while.
     pub(super) fn phase_changed(&self, info: &TransferInfo, name: &str, done: u64, total: u64) {
         let name = match name {
+            "hashing" => PhaseName::Hashing,
             "analysing" => PhaseName::Analysing,
             "copying" => PhaseName::Copying,
             _ => PhaseName::Verifying,
@@ -502,6 +572,7 @@ impl Inner {
         self.update_file(info, |transfer, index| {
             if let Some(folder) = &mut transfer.files[index].folder {
                 folder.unchanged = summary.based.then_some(summary.identical_files);
+                folder.reused_bytes = summary.based.then_some(summary.identical_bytes);
             }
         });
     }
@@ -599,6 +670,8 @@ impl Inner {
             return;
         };
         let path = directory.join(&file.name);
+        let place = Place { target, folder: file.subfolder.clone() };
+        let started = std::time::Instant::now();
         if let Some(unfinished) = &file.export {
             if file.folder.is_some() {
                 self.platform.discard_folder(unfinished);
@@ -607,9 +680,9 @@ impl Inner {
             }
         }
         let saved = if file.folder.is_some() {
-            self.export_folder(id, index, &file, &target)
+            self.export_folder(id, index, &file, &place)
         } else {
-            self.export_file(id, index, &file, &path, &target).map(|saved| (saved, true))
+            self.export_file(id, index, &file, &path, &place).map(|saved| (saved, true))
         };
 
         let mut state = self.state();
@@ -617,6 +690,7 @@ impl Inner {
             return;
         };
         transfer.phase = None;
+        transfer.saving_ms += started.elapsed().as_millis() as u64;
         let entry = &mut transfer.files[index];
         entry.export = None;
         match saved {
@@ -665,17 +739,17 @@ impl Inner {
         index: usize,
         file: &TransferFile,
         path: &Path,
-        target: &SaveTarget,
+        place: &Place,
     ) -> io::Result<Saved> {
         let source = File::open(path)?;
-        let mut export = self.platform.begin_export(target, &file.name)?;
+        let mut export = self.platform.begin_export(place, &file.name)?;
         self.set_export(id, index, &export.uri);
         copy_verified(source, &mut export.file, file.sha256.as_deref(), &mut |_| {})
             .and_then(|()| export.file.sync_all())
             .and_then(|()| {
                 // Some providers take a file only after it was closed.
                 drop(export.file);
-                self.platform.finish_export(target, &export.uri, &file.name)
+                self.platform.finish_export(place, &export.uri, &file.name)
             })
             .inspect_err(|_| self.platform.discard_export(&export.uri))
     }
@@ -688,6 +762,13 @@ impl State {
         profile
             .and_then(|profile| profile.save_target.clone())
             .unwrap_or_else(|| self.settings.save_target.clone())
+    }
+
+    /// The folder below this place, if the user wants received files to be sorted.
+    fn subfolder(&self, peer_id: &str, name: &str, is_folder: bool) -> String {
+        let profile = self.profiles.get(peer_id).map(|profile| profile.organize);
+        let organize = Organize::of(profile.unwrap_or_default(), self.settings.organize);
+        organize.folder(&self.peer_name(peer_id), peer_id, name, is_folder)
     }
 
     /// What accepted transfers will still take of the free space. The data itself is
@@ -705,7 +786,11 @@ impl State {
         });
         let accepted = self.requests.iter().filter(|request| request.accepted);
         let accepted = accepted.map(|request| {
-            if only_data { request.total_bytes } else { self.space_needed(request) }
+            if only_data {
+                request.bytes_of(request.chosen.as_deref())
+            } else {
+                self.space_needed(request)
+            }
         });
         running.chain(accepted).fold(0, u64::saturating_add)
     }
@@ -719,7 +804,10 @@ impl State {
                     .first()
                     .is_some_and(|file| transfer.received_file(&request.directory, &file.name))
         });
-        known.map_or_else(|| request.transfer().space_left(), Transfer::space_left)
+        known.map_or_else(
+            || request.transfer(request.chosen.as_deref()).space_left(),
+            Transfer::space_left,
+        )
     }
 
     /// Why a request needs the user. The inner value says why Auto-Accept did not apply.
@@ -803,8 +891,41 @@ impl State {
 }
 
 impl Request {
-    fn transfer(&self) -> Transfer {
-        let files = self.files.iter().map(|file| TransferFile {
+    /// Check which files the user wants. Nothing means all of them.
+    fn choose(&self, files: Option<Vec<u32>>) -> Result<Option<Vec<u32>>, &'static str> {
+        let Some(mut files) = files else {
+            return Ok(None);
+        };
+        files.sort_unstable();
+        files.dedup();
+        if files.is_empty() {
+            return Err("Select at least one file.");
+        }
+        if files.last().is_some_and(|last| *last as usize >= self.files.len()) {
+            return Err("The offered files have changed.");
+        }
+        if files.len() == self.files.len() {
+            return Ok(None);
+        }
+        if !self.selectable {
+            return Err("These files can only be accepted together.");
+        }
+        Ok(Some(files))
+    }
+
+    fn wanted(&self, chosen: Option<&[u32]>) -> impl Iterator<Item = &OfferedFile> {
+        self.files.iter().zip(0_u32..).filter_map(move |(file, number)| {
+            chosen.is_none_or(|chosen| chosen.contains(&number)).then_some(file)
+        })
+    }
+
+    fn bytes_of(&self, chosen: Option<&[u32]>) -> u64 {
+        self.wanted(chosen).map(|file| file.bytes).fold(0, u64::saturating_add)
+    }
+
+    fn transfer(&self, chosen: Option<&[u32]>) -> Transfer {
+        let files = self.wanted(chosen).map(|file| TransferFile {
+            subfolder: file.subfolder.clone(),
             directory: Some(self.directory.clone()),
             folder: self.folder.as_ref().map(|folder| Folder {
                 files: folder.files,

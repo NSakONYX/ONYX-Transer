@@ -12,6 +12,7 @@ from .config import (
     API_HOST,
     API_PORT,
     API_TOKEN,
+    APP_VERSION,
     CONFIGURED_DATA_DIRECTORY,
     CONFIGURED_TOKEN,
     DATA_DIRECTORY,
@@ -85,7 +86,7 @@ async def lifespan(app: FastAPI):
         raise
 
 
-app = FastAPI(title="ONYX-Transfer API", version="0.10.0-beta", lifespan=lifespan)
+app = FastAPI(title="ONYX-Transfer API", version=APP_VERSION, lifespan=lifespan)
 
 app.include_router(router)
 

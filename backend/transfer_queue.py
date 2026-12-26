@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import sqlite3
 from datetime import UTC, datetime, timedelta
@@ -37,12 +38,16 @@ SAVED_FIELDS = (
     "operation_id",
     "priority",
     "overtaken",
+    "exclusions",
 )
 SHOWN_FIELDS = (
-    *(field for field in SAVED_FIELDS if field not in ("paths", "overtaken")), "waiting"
+    *(field for field in SAVED_FIELDS if field not in ("paths", "overtaken", "exclusions")),
+    "waiting"
 )
 # Fields that tasks from older versions do not have.
-NEW_TASK = {"mode": None, "operation_id": None, "priority": "normal", "overtaken": 0}
+NEW_TASK = {
+    "mode": None, "operation_id": None, "priority": "normal", "overtaken": 0, "exclusions": None,
+}
 
 
 def level(task):
@@ -279,7 +284,16 @@ class TransferQueue:
             "folder": [folder, task["address"], *task["paths"]],
             "resume": ["resume", task["address"], task["resume_key"]],
         }[task["kind"]]
-        self.running[task["id"]] = task | {"sent": set()}
+        if task["kind"] == "folder" and task["exclusions"]:
+            command.append(json.dumps(task["exclusions"]))
+        self.running[task["id"]] = task | {
+            "sent": set(),
+            # Files that the receiver did not want.
+            "skipped": set(),
+            "queued_seconds": max(
+                (datetime.now(UTC) - datetime.fromisoformat(task["created_at"])).total_seconds(), 0
+            ),
+        }
         try:
             job_id = await self.manager._start_job(
                 "send", command, task["peer_id"], task=task
@@ -296,12 +310,19 @@ class TransferQueue:
         if job_id in self.running:
             self.running[job_id]["sent"].add(filename)
 
+    def files_skipped(self, job_id, names):
+        """The receiver has accepted only a part of the files."""
+        if job_id in self.running:
+            self.running[job_id]["skipped"].update(names)
+
     def session_paused(self, job_id, transfer):
         """Keep the files that a paused session has not started."""
         task = self.running.get(job_id)
         if task is None or task["kind"] != "files":
             return None
-        started = task["sent"] | ({transfer["filename"]} if transfer else set())
+        started = task["sent"] | task["skipped"] | (
+            {transfer["filename"]} if transfer else set()
+        )
         paths = [path for path in task["paths"] if Path(path).name not in started]
         if paths:
             peer = {"fingerprint": task["peer_id"], "name": task["peer_name"]}

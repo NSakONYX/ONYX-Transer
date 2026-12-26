@@ -126,6 +126,7 @@ export function parseLimit(value: string) {
 }
 
 const phases: Record<NonNullable<Transfer["phase"]>["name"], string> = {
+  hashing: "Preparing",
   analysing: "Comparing files",
   copying: "Copying identical files locally",
   verifying: "Verifying",
@@ -135,7 +136,7 @@ export function transferStatus(transfer: Pick<Transfer, "status" | "awaiting_rec
   | "percentage" | "direction" | "error">) {
   switch (transfer.status) {
     case "active":
-      if (transfer.awaiting_receiver) return "Waiting for receiver";
+      if (transfer.awaiting_receiver) return "Waiting for approval";
       if (transfer.phase) return phases[transfer.phase.name];
       // The receiver reads a whole folder again before it appears.
       return transfer.file_count !== null && transfer.percentage >= 100 ? "Verifying" : "Transferring";

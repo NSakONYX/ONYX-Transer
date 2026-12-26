@@ -39,7 +39,8 @@ export interface DeviceProfile {
   alias: string | null;
   favorite: boolean;
   receive_directory: string | null;
-  organize: "none" | "day" | "month";
+  /** “none” follows the settings, and “off” means no subfolders. */
+  organize: "off" | Organize;
   auto_accept: boolean;
   auto_accept_limit: number | null;
   priority: Priority;
@@ -48,10 +49,15 @@ export interface DeviceProfile {
   paired_at: string | null;
   /** Whether the device supports Smart Folder Update, if that is known. */
   folder_updates: boolean | null;
+  /** Whether the device can run speed tests with this one. */
+  link_tests: "ask" | "always" | "never";
 }
 
+/** Subfolders for received files. */
+export type Organize = "none" | "day" | "month" | "device" | "type" | "device_day" | "device_day_type";
+
 export type ProfileChanges = Partial<Pick<DeviceProfile, "alias" | "favorite" | "receive_directory"
-  | "organize" | "auto_accept" | "auto_accept_limit" | "priority">>;
+  | "organize" | "auto_accept" | "auto_accept_limit" | "priority" | "link_tests">>;
 
 export interface DeviceGroup {
   id: string;
@@ -100,6 +106,7 @@ export interface Settings {
   /** Limits in MiB/s for all transfers together. Null stands for unlimited. */
   send_limit: number | null;
   receive_limit: number | null;
+  organize: Organize;
 }
 
 export type NotificationPermission = "allowed" | "blocked" | "unavailable";
@@ -169,11 +176,65 @@ export interface Transfer {
   active_seconds: number | null;
   peak_bps: number | null;
   auto_accepted: boolean;
+  /** How long each stage took. Missing before the end and for transfers from older versions. */
+  steps: Steps | null;
+  /** How long the transfer waited in the queue. */
+  queued_seconds: number | null;
+  /** Set if the receiver has accepted only some of the files. */
+  selection: Selected | null;
+  exclusions: Rules | null;
 }
 
-/** A step of a folder transfer that does not send data. */
+/** Stages that follow each other, in milliseconds. A stage that did not occur is missing. */
+export interface Steps {
+  scan_ms?: number | null;
+  prepare_ms?: number | null;
+  hash_ms?: number | null;
+  wait_ms?: number | null;
+  compare_ms?: number | null;
+  transfer_ms?: number | null;
+  verify_ms?: number | null;
+  total_ms: number;
+  during?: Activity;
+}
+
+/** What happened at the same time while the contents were transferred. These times overlap. */
+export interface Activity {
+  network_ms?: number | null;
+  limit_ms?: number | null;
+  read_ms?: number | null;
+  write_ms?: number | null;
+  hash_ms?: number | null;
+}
+
+export interface Selected {
+  offered_files: number;
+  offered_bytes: number;
+  accepted_files: number;
+  accepted_bytes: number;
+}
+
+/** A set of files of which the receiver wanted only a part. */
+export interface PartialAcceptance extends Selected {
+  id: string;
+  direction: Transfer["direction"];
+  peer_id: string | null;
+  skipped: string[];
+  selected_at: string;
+}
+
+/** What a folder transfer leaves out. */
+export interface Rules {
+  directories: string[];
+  files: string[];
+  extensions: string[];
+  /** Paths below the folder with `*`, `?` and `**`. */
+  patterns: string[];
+}
+
+/** A step of a transfer that does not send data. */
 export interface TransferPhase {
-  name: "analysing" | "copying" | "verifying";
+  name: "hashing" | "analysing" | "copying" | "verifying";
   done_bytes: number;
   total_bytes: number;
 }
@@ -246,6 +307,8 @@ export interface OperationPart {
   filename: string;
   status: "queued" | "paused" | "active" | "completed" | "failed" | "interrupted" | "cancelled";
   error: string | null;
+  /** How many files the receiver did not want. */
+  skipped: number;
 }
 
 export interface ResumeEntry {
@@ -281,6 +344,10 @@ export interface IncomingRequest {
   saved_name: string | null;
   /** Several files that need only one decision. */
   files: OfferedFile[] | null;
+  /** The user can accept some of the files. */
+  selectable: boolean;
+  /** The subfolder of every file if they are sorted by type. */
+  subfolders: string[];
   /** Existing files, which the transfer will not replace. */
   taken_names: string[];
   /** The user can choose an earlier version of the folder. */
@@ -322,6 +389,16 @@ export interface SelectedFolder {
   skipped: number;
   /** The first skipped entries. */
   skipped_paths: string[];
+  /** What the exclusion rules leave out. */
+  excluded: Excluded | null;
+}
+
+export interface Excluded {
+  files: number;
+  bytes: number;
+  /** Large folders are not counted to the end. */
+  complete: boolean;
+  rules: { rule: string; files: number; bytes: number }[];
 }
 
 export interface SendRequest {
@@ -331,7 +408,180 @@ export interface SendRequest {
   /** Without a priority, the profile of each device decides. */
   priority: Priority | null;
   update: boolean;
+  exclusions: Rules | null;
 }
+
+/** What the user sends for a file request of another device. */
+export type RequestedFiles = Pick<SendRequest, "files" | "folders" | "update" | "exclusions">;
+
+/** Connection checks, speed tests and the test of this computer. */
+export interface LinkState {
+  current: LinkCheck | null;
+  results: LinkResult[];
+  requests: LinkRequest[];
+  /** Speed tests that other devices run with this one. */
+  serving: { id: string; peer_id: string }[];
+  local: LocalTest | null;
+}
+
+export interface LinkCheck {
+  peer_id: string;
+  test: boolean;
+  started_at: string;
+  report: LinkReport | null;
+}
+
+/** The last check of a device, with its last speed test. */
+export interface LinkResult {
+  peer_id: string;
+  checked_at: string;
+  report: LinkReport;
+  speed: SpeedTest | null;
+  last_contact: string | null;
+}
+
+export interface SpeedTest {
+  tested_at: string;
+  latency: Latency | null;
+  upload: Measurement | null;
+  download: Measurement | null;
+}
+
+export interface LinkReport {
+  stage: "connecting" | "connected" | "waiting" | "upload" | "download" | "finished";
+  problem: LinkProblem | null;
+  address: string | null;
+  local_address: string | null;
+  connect_ms: number | null;
+  negotiated: string | null;
+  remote: RemoteDevice | null;
+  latency: Latency | null;
+  tested: boolean;
+  test_seconds: number | null;
+  upload: Measurement | null;
+  download: Measurement | null;
+  current_bps: number | null;
+}
+
+export interface LinkProblem {
+  code: string;
+  message: string;
+}
+
+/** What the other device has told about itself. */
+export interface RemoteDevice {
+  app: string;
+  platform: string;
+  protocols: string[];
+  active_transfers: number;
+  transfer_slots: number;
+  /** Bytes per second. */
+  send_limit: number | null;
+  receive_limit: number | null;
+}
+
+export interface Latency {
+  median_ms: number;
+  min_ms: number;
+  max_ms: number;
+  jitter_ms: number;
+  samples: number;
+}
+
+/** One direction of a speed test. */
+export interface Measurement {
+  bytes: number;
+  ms: number;
+  average_bps: number;
+  peak_bps: number;
+  /** In percent. Missing if the test was too short. */
+  stability: number | null;
+  /** The speed in every quarter of a second. */
+  samples: number[];
+}
+
+export interface LinkRequest {
+  id: string;
+  peer_id: string;
+  seconds: number;
+  max_bytes: number;
+  expires_at: string;
+}
+
+export interface LocalTest {
+  active: boolean;
+  report: LocalReport | null;
+  error: string | null;
+  finished_at: string | null;
+}
+
+export interface LocalReport {
+  stage: "writing" | "reading" | "hashing" | "finished";
+  test_bytes: number;
+  write_bps: number | null;
+  read_bps: number | null;
+  /** The system may have answered from its memory. */
+  read_cached: boolean;
+  hash_bps: number | null;
+  free_bytes: number | null;
+}
+
+/** A paired device asks for files, or this one has asked. It never names any files. */
+export interface FileRequest {
+  id: string;
+  direction: "incoming" | "outgoing";
+  peer_id: string;
+  text: string;
+  created_at: string;
+  expires_at: string;
+  status: "sending" | "waiting" | "pending" | "accepted" | "declined" | "cancelled" | "withdrawn" | "expired" | "failed";
+  error: string | null;
+}
+
+/** The comparison of a received transfer with its saved digests. */
+export interface IntegrityCheck {
+  transfer_id: string;
+  filename: string;
+  active: boolean;
+  done_bytes: number;
+  total_bytes: number;
+  report: IntegrityReport | null;
+  error: string | null;
+}
+
+export interface IntegrityReport {
+  outcome: "verified" | "modified" | "missing" | "unable";
+  reason: string | null;
+  matching: number;
+  modified: number;
+  missing: number;
+  unreadable: number;
+  /** Missing if they could not be counted. */
+  extra: number | null;
+  checked_bytes: number;
+  /** The first names of each kind. */
+  modified_names: string[];
+  missing_names: string[];
+  extra_names: string[];
+}
+
+export type Preset =
+  | { id: string; kind: "exclusions"; name: string; content: Rules }
+  | { id: string; kind: "transfer"; name: string; content: TransferPreset };
+
+export interface TransferPreset {
+  recipients: string[];
+  files: string[];
+  folders: string[];
+  update: boolean;
+  priority: Priority | null;
+  exclusions: Rules | null;
+}
+
+export type PresetRequest = { id: string | null; name: string } & (
+  | { kind: "exclusions"; content: Rules }
+  | { kind: "transfer"; content: TransferPreset }
+);
 
 export interface SendReceipt {
   job_id: string;
@@ -359,6 +609,11 @@ export interface Snapshot {
   settings: Settings;
   pending_requests: IncomingRequest[];
   request_results: RequestResult[];
+  selections: PartialAcceptance[];
+  link: LinkState;
+  file_requests: FileRequest[];
+  integrity: IntegrityCheck | null;
+  presets: Preset[];
 }
 
 export interface BackendView {
@@ -375,6 +630,8 @@ export interface HistoryItem extends Transfer {
   /** How often the transfer was started. */
   attempts: number | null;
   average_bps: number | null;
+  /** The result of the last comparison with the saved digests. */
+  integrity: (Pick<IntegrityReport, "outcome" | "reason"> & { checked_at: string }) | null;
 }
 
 /** Which entries the history lists or exports. Dates are local days. */
@@ -412,6 +669,7 @@ export interface HistorySource {
   peer_id: string | null;
   total_bytes: number;
   mode: "update" | null;
+  exclusions: Rules | null;
 }
 
 export type StatisticsRange = "today" | "week" | "month" | "all" | "custom";

@@ -45,7 +45,14 @@ TRANSFER_COLUMNS = (
     "active_seconds",
     "peak_bps",
     "auto_accepted",
+    "steps",
+    "queued_seconds",
+    "selection",
+    "exclusions",
 )
+
+# Columns that hold a JSON object.
+JSON_COLUMNS = ("update_summary", "steps", "selection", "exclusions")
 
 # Columns that older profiles do not have.
 ADDED_COLUMNS = {
@@ -71,6 +78,19 @@ ADDED_COLUMNS = {
     "active_seconds": "REAL",
     "peak_bps": "REAL",
     "auto_accepted": "INTEGER",
+    # How long every step took, as reported by the engine.
+    "steps": "TEXT",
+    "queued_seconds": "REAL",
+    # Counts of a set of which the receiver has accepted only a part.
+    "selection": "TEXT",
+    # The rules for what a sent folder left out.
+    "exclusions": "TEXT",
+}
+
+# These are never written together with a transfer.
+SEPARATE_COLUMNS = {
+    # The last comparison of the received files with their digests.
+    "integrity": "TEXT",
 }
 
 # What earlier attempts have added to the transfer that continues them. Their own
@@ -95,6 +115,9 @@ OPTIONS = ("minimize_to_tray",)
 # Optional limits in MiB/s. Without a value there is no limit.
 LIMITS = ("send_limit", "receive_limit")
 
+# Settings with a text as their default value.
+CHOICES = {"organize": "none"}
+
 SETTINGS_COLUMNS = (
     "device_name",
     "receive_directory",
@@ -102,6 +125,7 @@ SETTINGS_COLUMNS = (
     *SWITCHES,
     *OPTIONS,
     *LIMITS,
+    *CHOICES,
 )
 
 PROFILE_COLUMNS = (
@@ -116,6 +140,7 @@ PROFILE_COLUMNS = (
     "last_seen",
     "paired_at",
     "folder_updates",
+    "link_tests",
 )
 
 SORT_COLUMNS = {
@@ -152,9 +177,8 @@ def known_transfer(row):
         entry["network_bytes"] / entry["active_seconds"]
         if entry["network_bytes"] and entry["active_seconds"] else None
     )
-    entry["update_summary"] = (
-        json.loads(entry["update_summary"]) if entry["update_summary"] else None
-    )
+    for column in (*JSON_COLUMNS, *SEPARATE_COLUMNS):
+        entry[column] = json.loads(entry[column]) if entry[column] else None
     entry["auto_accepted"] = bool(entry["auto_accepted"])
     return entry
 
@@ -256,7 +280,23 @@ class Database:
                     address TEXT,
                     last_seen TEXT,
                     paired_at TEXT,
-                    folder_updates INTEGER
+                    folder_updates INTEGER,
+                    link_tests TEXT NOT NULL DEFAULT 'ask'
+                );
+
+                CREATE TABLE IF NOT EXISTS link_results (
+                    fingerprint TEXT PRIMARY KEY,
+                    result TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS file_requests (
+                    position INTEGER PRIMARY KEY,
+                    request TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS presets (
+                    id TEXT PRIMARY KEY,
+                    preset TEXT NOT NULL
                 );
 
                 CREATE TABLE IF NOT EXISTS device_groups (
@@ -272,7 +312,7 @@ class Database:
             """)
 
             columns = {row["name"] for row in connection.execute("PRAGMA table_info(transfers)")}
-            for column, kind in (ADDED_COLUMNS | EARLIER_COLUMNS).items():
+            for column, kind in (ADDED_COLUMNS | EARLIER_COLUMNS | SEPARATE_COLUMNS).items():
                 if column not in columns:
                     connection.execute(f"ALTER TABLE transfers ADD COLUMN {column} {kind}")
             connection.execute("""
@@ -287,6 +327,14 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_transfers_peer_id
                 ON transfers(peer_id, started_at)
             """)
+
+            profile_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(device_profiles)")
+            }
+            if "link_tests" not in profile_columns:
+                connection.execute("""
+                    ALTER TABLE device_profiles ADD COLUMN link_tests TEXT NOT NULL DEFAULT 'ask'
+                """)
 
             settings_columns = {
                 row["name"] for row in connection.execute("PRAGMA table_info(settings)")
@@ -308,6 +356,13 @@ class Database:
                     connection.execute(f"""
                         ALTER TABLE settings ADD COLUMN {column}
                         INTEGER CHECK({column} BETWEEN 1 AND {MAX_BANDWIDTH})
+                    """)
+
+            for column, default in CHOICES.items():
+                if column not in settings_columns:
+                    connection.execute(f"""
+                        ALTER TABLE settings ADD COLUMN {column}
+                        TEXT NOT NULL DEFAULT '{default}'
                     """)
 
             connection.execute(
@@ -349,8 +404,10 @@ class Database:
             if column != "id"
         )
 
-        summary = transfer.get("update_summary")
-        transfer = transfer | {"update_summary": json.dumps(summary) if summary else None}
+        transfer = transfer | {
+            column: json.dumps(transfer[column]) if transfer.get(column) else None
+            for column in JSON_COLUMNS
+        }
         values = tuple(
             transfer.get(column) if column in ADDED_COLUMNS else transfer[column]
             for column in TRANSFER_COLUMNS
@@ -747,10 +804,81 @@ class Database:
                 (fingerprint, *(profile[column] for column in PROFILE_COLUMNS)),
             )
 
+    def save_integrity(self, transfer_id, result):
+        with closing(self.connect()) as connection, connection:
+            connection.execute(
+                "UPDATE transfers SET integrity = ? WHERE id = ?",
+                (json.dumps(result), transfer_id),
+            )
+
+    def received_keys(self):
+        """Return the keys of all received folders that the history still lists."""
+        with closing(self.connect()) as connection:
+            return {row["resume_key"] for row in connection.execute("""
+                SELECT resume_key FROM transfers
+                WHERE direction = 'receive' AND file_count IS NOT NULL
+                    AND resume_key IS NOT NULL
+            """)}
+
+    def recent_errors(self, peer_id, limit):
+        with closing(self.connect()) as connection:
+            return [dict(row) for row in connection.execute("""
+                SELECT finished_at, status, error FROM transfers
+                WHERE peer_id = ? AND error IS NOT NULL
+                    AND status IN ('failed', 'interrupted')
+                ORDER BY finished_at DESC LIMIT ?
+            """, (peer_id, limit))]
+
+    def load_link_results(self):
+        with closing(self.connect()) as connection:
+            return {
+                row["fingerprint"]: json.loads(row["result"])
+                for row in connection.execute("SELECT * FROM link_results")
+            }
+
+    def save_link_result(self, result):
+        with closing(self.connect()) as connection, connection:
+            connection.execute(
+                "INSERT OR REPLACE INTO link_results (fingerprint, result) VALUES (?, ?)",
+                (result["peer_id"], json.dumps(result)),
+            )
+
+    def load_file_requests(self):
+        with closing(self.connect()) as connection:
+            return [
+                json.loads(row["request"]) for row in
+                connection.execute("SELECT request FROM file_requests ORDER BY position")
+            ]
+
+    def save_file_requests(self, requests):
+        with closing(self.connect()) as connection, connection:
+            connection.execute("DELETE FROM file_requests")
+            connection.executemany(
+                "INSERT INTO file_requests (position, request) VALUES (?, ?)",
+                [(position, json.dumps(item)) for position, item in enumerate(requests)],
+            )
+
+    def load_presets(self):
+        with closing(self.connect()) as connection:
+            return [
+                json.loads(row["preset"]) for row in connection.execute("SELECT preset FROM presets")
+            ]
+
+    def save_preset(self, preset):
+        with closing(self.connect()) as connection, connection:
+            connection.execute(
+                "INSERT OR REPLACE INTO presets (id, preset) VALUES (?, ?)",
+                (preset["id"], json.dumps(preset)),
+            )
+
+    def delete_preset(self, preset_id):
+        with closing(self.connect()) as connection, connection:
+            connection.execute("DELETE FROM presets WHERE id = ?", (preset_id,))
+
     def delete_profile(self, fingerprint):
         """Forget everything that was chosen for a device that is no longer trusted."""
         with closing(self.connect()) as connection, connection:
-            for table in ("device_profiles", "device_group_members"):
+            for table in ("device_profiles", "device_group_members", "link_results"):
                 connection.execute(f"DELETE FROM {table} WHERE fingerprint = ?", (fingerprint,))
 
     def load_groups(self):

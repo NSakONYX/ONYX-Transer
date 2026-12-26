@@ -1,9 +1,14 @@
 //! The state of the application and everything that the user interface can do with it.
 mod connect;
+mod file_requests;
 mod folders;
 mod incoming;
+mod integrity;
+mod link;
 mod outgoing;
+mod presets;
 mod queue;
+mod report;
 mod service;
 
 use std::collections::HashMap;
@@ -21,14 +26,16 @@ use onyx_engine::configuration::{self, Configuration};
 use onyx_engine::events::{Event, plain_path};
 use onyx_engine::host::{self, Host};
 use onyx_engine::resume_store::Store;
-use onyx_engine::tls::{FILES_ALPN, FOLDER_ALPN, RECEIPT_ALPN};
+use onyx_engine::tls::{
+    FILES_ALPN, FOLDER_ALPN, LINK_ALPN, RECEIPT_ALPN, REQUEST_ALPN, SELECTION_ALPN,
+};
 use serde::Serialize;
 
 use crate::identity::{Identity, hex, is_device_name, random_bytes};
 use crate::network::{Ports, is_lan, now};
 use crate::pairing::{self, Pairing};
 use crate::platform::{Conditions, Notice, NoticeKind, Platform, SaveTarget};
-use crate::profile::Profile;
+use crate::profile::{LinkTests, Profile};
 use crate::settings::Settings;
 use crate::statistics::{Record, Statistics, Summary};
 use crate::storage;
@@ -36,9 +43,15 @@ use crate::transfer::{Direction, FileStatus, Measured, Phase, Status, Transfer};
 use crate::trust::{TrustStore, TrustedDevice};
 
 pub use connect::Connection;
-pub use folders::{SelectedFolder, Skipped};
+pub use file_requests::{FileRequest, RequestStatus, Side};
+pub use folders::{Excluded, SelectedFolder, Skipped};
 pub use incoming::Request;
+pub use integrity::IntegrityCheck;
+pub use link::{LinkState, LocalTest};
 pub use outgoing::{Document, Resent, SelectedFile};
+pub use presets::{Prepared, Preset};
+pub use report::SavedReport;
+pub use onyx_engine::folder::exclusions::Rules;
 
 const HISTORY: usize = 500;
 /// The system limits how many documents an application can keep access to. This many of them
@@ -53,6 +66,10 @@ pub struct Config {
     pub data: PathBuf,
     /// Used until the user chooses another name.
     pub device_name: String,
+    /// The version of this application, which paired devices learn in a connection check.
+    pub app_version: String,
+    /// The name and the version of the operating system.
+    pub system: String,
     pub local: Ports,
     pub remote: Ports,
 }
@@ -111,14 +128,22 @@ struct State {
     profiles: HashMap<String, Profile>,
     /// The last address of a paired device.
     addresses: HashMap<String, SocketAddr>,
+    /// When a paired device has last proven its identity.
+    contacts: HashMap<String, String>,
     observations: HashMap<String, Observation>,
     connection: Option<Connection>,
     selection: Vec<SelectedFile>,
     /// How many items have been selected since the start.
     selections: u64,
+    /// What the selected folders leave out.
+    exclusions: Rules,
     /// Documents of another application that wait for a decision about the selection.
     shared: Vec<Document>,
     requests: Vec<Request>,
+    file_requests: Vec<FileRequest>,
+    link: LinkState,
+    presets: Vec<Preset>,
+    integrity: Option<IntegrityCheck>,
     transfers: Vec<Transfer>,
     history: Vec<Transfer>,
     /// Documents that nothing needs any more.
@@ -151,6 +176,9 @@ pub struct DeviceView {
     pub pairing_unconfirmed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
+    /// When it has last proven its identity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_contact: Option<String>,
     /// Missing if the device is not paired.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile: Option<Profile>,
@@ -209,9 +237,16 @@ pub struct Snapshot {
     pub connection: Option<Connection>,
     pub pairing: pairing::Snapshot,
     pub selection: Vec<SelectedFile>,
+    pub exclusions: Rules,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shared: Option<SharedView>,
     pub requests: Vec<Request>,
+    /// Without those that the user has removed.
+    pub file_requests: Vec<FileRequest>,
+    pub link: LinkState,
+    pub presets: Vec<Preset>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub integrity: Option<IntegrityCheck>,
     pub transfers: Vec<Transfer>,
 }
 
@@ -229,6 +264,8 @@ struct Inner {
     inbox: PathBuf,
     /// Holds copies of documents that can be read only once.
     outbox: PathBuf,
+    /// Holds the digests of received folders.
+    records: PathBuf,
     /// The contents of selected folders and of those that are being sent.
     listings: Mutex<HashMap<String, Arc<folders::Listing>>>,
     statistics: Mutex<Statistics>,
@@ -253,6 +290,7 @@ impl Core {
         let trust = Arc::new(TrustStore::open(&directory("peers")?)?);
         let resume = directory("resume")?;
         let (inbox, outbox) = (directory("inbox")?, directory("outbox")?);
+        let records = directory("integrity")?;
 
         let mut settings: Settings =
             storage::read_json(&config.data.join("settings.json")).unwrap_or_default();
@@ -263,6 +301,11 @@ impl Core {
         let history: Vec<Transfer> =
             storage::read_json(&config.data.join("history.json")).unwrap_or_default();
         let statistics = Statistics::open(config.data.join("statistics.jsonl"), &history);
+        let devices = trust.list()?;
+        let paired =
+            |id: &str| devices.iter().any(|device| device.identity.fingerprint == id);
+        let link = LinkState::open(link::read_results(&config.data, &paired));
+        let file_requests = file_requests::read(&config.data, &paired);
         let inner = Arc::new(Inner {
             listings: Mutex::default(),
             statistics: Mutex::new(statistics),
@@ -271,17 +314,25 @@ impl Core {
                 revision: 1,
                 progress: 0,
                 history_revision: 1,
-                devices: trust.list()?,
+                devices,
                 profiles: storage::read_json(&config.data.join("profiles.json"))
                     .unwrap_or_default(),
                 addresses: storage::read_json(&config.data.join("addresses.json"))
+                    .unwrap_or_default(),
+                contacts: storage::read_json(&config.data.join("contacts.json"))
                     .unwrap_or_default(),
                 observations: HashMap::new(),
                 connection: None,
                 selection: Vec::new(),
                 selections: 0,
+                exclusions: Rules::default(),
                 shared: Vec::new(),
                 requests: Vec::new(),
+                file_requests,
+                link,
+                presets: storage::read_json(&config.data.join("presets.json"))
+                    .unwrap_or_default(),
+                integrity: None,
                 transfers: storage::read_json(&config.data.join("transfers.json"))
                     .unwrap_or_default(),
                 history,
@@ -306,6 +357,7 @@ impl Core {
             exports,
             inbox,
             outbox,
+            records,
         });
         let pairing = Pairing::new(
             Arc::clone(&inner.identity),
@@ -322,16 +374,28 @@ impl Core {
             ca_pem: inner.identity.ca_pem.clone().into_bytes(),
             trust_directory: inner.trust.directory().to_owned(),
             resume_directory: resume,
+            // Only the core knows where a folder is saved in the end.
+            integrity_directory: None,
+            app_version: inner.config.app_version.clone(),
             // A Smart Folder Update needs an earlier copy at a path that the engine can read.
             // Received folders of a phone have none, so other devices learn this in advance.
-            protocols: vec![FOLDER_ALPN, FILES_ALPN, RECEIPT_ALPN],
+            protocols: vec![
+                FOLDER_ALPN,
+                SELECTION_ALPN,
+                FILES_ALPN,
+                LINK_ALPN,
+                REQUEST_ALPN,
+                RECEIPT_ALPN,
+            ],
             open_source: {
                 let inner = Arc::clone(&inner);
                 Box::new(move |location| inner.open_source(location))
             },
             read_folder: {
                 let inner = Arc::clone(&inner);
-                Box::new(move |location, check| inner.read_folder(location, check))
+                Box::new(move |location, exclusions, check| {
+                    inner.read_folder(location, exclusions, check)
+                })
             },
             open_folder_file: {
                 let inner = Arc::clone(&inner);
@@ -357,7 +421,9 @@ impl Core {
             thread::Builder::new().name(name.to_owned()).spawn(move || run(inner))?;
         }
         // Deleting large folders that nobody has continued can take a while.
-        thread::Builder::new().name("onyx-clean".to_owned()).spawn(|| {
+        let cleaned = Arc::clone(&inner);
+        thread::Builder::new().name("onyx-clean".to_owned()).spawn(move || {
+            cleaned.remove_old_records();
             if let Ok(store) = Store::open() {
                 store.clean();
             }
@@ -428,6 +494,9 @@ impl Core {
             .into_iter()
             .partition::<Vec<_>, _>(|transfer| id.is_some_and(|id| transfer.id != id));
         state.history = kept;
+        for transfer in &removed {
+            onyx_engine::integrity::remove_record(&self.0.records, &transfer.id);
+        }
         let sources = removed.into_iter().flat_map(|transfer| transfer.files);
         state.released.extend(sources.filter_map(|file| file.source));
         self.0.save_history(&mut state);
@@ -514,9 +583,21 @@ impl Core {
             Some(("pause", id)) => self.pause(id),
             Some(("decline", id)) => {
                 if let Ok(id) = id.parse() {
-                    let _ = self.answer(id, false);
+                    let _ = self.answer(id, false, None);
                 }
             }
+            Some(("decline_link", id)) => {
+                let _ = self.answer_link_request(id, false);
+            }
+            Some(("decline_files", id)) => {
+                let _ = self.decline_file_request(id);
+            }
+            None if action == "cancel_link" => {
+                self.cancel_link_check();
+                self.cancel_storage_test();
+                self.stop_serving();
+            }
+            None if action == "cancel_verify" => self.cancel_verify(),
             None if action == "stop_receiver" => {
                 let mut settings = self.0.state().settings.clone();
                 settings.keep_receiver = false;
@@ -578,10 +659,24 @@ impl Core {
             .trust
             .remove(fingerprint)
             .map_err(|error| format!("The trust could not be removed: {error}"))?;
+        let checking = self
+            .0
+            .state()
+            .link
+            .current
+            .as_ref()
+            .is_some_and(|check| check.peer_id == fingerprint);
+        if checking {
+            self.cancel_link_check();
+        }
         let running: Vec<_> = {
             let mut state = self.0.state();
             state.addresses.remove(fingerprint);
             self.0.save_addresses(&state);
+            state.contacts.remove(fingerprint);
+            self.0.store("contacts.json", &state.contacts);
+            self.0.forget_link(&mut state, fingerprint);
+            self.0.forget_requests(&mut state, fingerprint);
             // Auto-Accept ends with the trust. A new pairing starts without it.
             if let Some(profile) = state.profiles.remove(fingerprint) {
                 self.0.save_profiles(&state);
@@ -603,7 +698,7 @@ impl Core {
         }
         for request in self.snapshot().requests {
             if request.peer_id == fingerprint {
-                let _ = self.answer(request.id, false);
+                let _ = self.answer(request.id, false, None);
             }
         }
         self.0.release_unused();
@@ -682,6 +777,8 @@ impl Inner {
             device_name: settings.device_name,
             receive_directory: self.inbox.clone(),
             bandwidth_limit: settings.receive_limit,
+            // The call below tells it to the engine.
+            opposite_limit: None,
         };
         configuration::replace_with_send_limit(configuration, settings.send_limit);
     }
@@ -721,6 +818,13 @@ impl Inner {
         }
     }
 
+    /// The device has just proven its identity.
+    fn contact(&self, state: &mut State, fingerprint: &str) {
+        if state.contacted(fingerprint) {
+            self.store("contacts.json", &state.contacts);
+        }
+    }
+
     fn reload_devices(&self, state: &mut State) {
         match self.trust.list() {
             Ok(devices) => state.devices = devices,
@@ -734,6 +838,7 @@ impl Inner {
         transfer.speed = 0.0;
         transfer.wait = None;
         transfer.phase = None;
+        transfer.leave_queue();
         for file in &mut transfer.files {
             file.resume_key = None;
             file.copy = None;
@@ -795,18 +900,35 @@ impl Inner {
                 session_id,
                 awaiting,
             } => self.batch_awaiting(*session_id, *awaiting),
+            Event::FilesSelected { session_id, skipped, .. } => {
+                self.files_selected(*session_id, skipped);
+            }
             Event::IncomingRequest { .. } => self.offered(event),
+            Event::FileRequest { request_id, peer_id, message } => {
+                self.message_received(*request_id, peer_id, message);
+            }
+            Event::LinkRequest { .. } | Event::LinkReport { .. } | Event::LinkServing { .. } => {
+                self.link_event(event);
+            }
             Event::RequestClosed {
                 request_id,
                 decision,
-            } => self.request_closed(*request_id, decision),
+            } => {
+                if !self.link_request_closed(*request_id) {
+                    self.request_closed(*request_id, decision);
+                }
+            }
             Event::TransferAwaitingReceiver { transfer } => self.file_awaiting(transfer),
             Event::TransferStarted {
                 transfer,
                 offset,
                 files_done,
-                ..
-            } => self.file_started(transfer, *offset, *files_done),
+                reused_bytes,
+            } => {
+                let resumed = *offset > reused_bytes.unwrap_or_default();
+                self.file_started(transfer, *offset, *files_done, resumed);
+            }
+            Event::TransferSteps { transfer, steps } => self.steps_known(transfer, steps),
             Event::TransferProgress {
                 transfer,
                 transferred_bytes,
@@ -976,11 +1098,21 @@ impl Inner {
             connection: state.connection.clone(),
             pairing,
             selection: state.selection.clone(),
+            exclusions: state.exclusions.clone(),
             shared: state.shared.first().map(|first| SharedView {
                 count: state.shared.len(),
                 name: first.name.clone(),
             }),
             requests: state.requests.clone(),
+            file_requests: state
+                .file_requests
+                .iter()
+                .filter(|request| !request.hidden)
+                .cloned()
+                .collect(),
+            link: state.link.clone(),
+            presets: state.presets.clone(),
+            integrity: state.integrity.clone(),
             transfers: state.transfers.clone(),
         }
     }
@@ -1020,6 +1152,32 @@ impl State {
         self.devices.iter().any(|device| device.identity.fingerprint == fingerprint)
     }
 
+    /// Whether both devices have confirmed the pairing.
+    fn is_confirmed(&self, fingerprint: &str) -> bool {
+        self.devices.iter().any(|device| {
+            device.identity.fingerprint == fingerprint && !device.pairing_unconfirmed
+        })
+    }
+
+    fn known_address(&self, fingerprint: &str) -> Option<SocketAddr> {
+        let seen = self.observations.get(fingerprint).map(|seen| seen.address);
+        seen.or_else(|| self.addresses.get(fingerprint).copied())
+    }
+
+    /// Returns whether the time is worth saving.
+    fn contacted(&mut self, fingerprint: &str) -> bool {
+        self.is_paired(fingerprint)
+            && self.contacts.insert(fingerprint.to_owned(), now()).is_none_or(|last| {
+                // The time to the minute is enough after a restart.
+                last.get(..16) != now().get(..16)
+            })
+    }
+
+    /// Files are on their way in one of the directions.
+    fn is_transferring(&self) -> bool {
+        self.transfers.iter().any(|transfer| transfer.status.is_running())
+    }
+
     fn peer_name(&self, fingerprint: &str) -> String {
         self.devices
             .iter()
@@ -1041,8 +1199,11 @@ impl State {
     /// Whether the application has to keep running after the user has left it.
     fn is_busy(&self) -> bool {
         !self.requests.is_empty()
-            || self.transfers.iter().any(|transfer| transfer.status.is_running())
+            || self.is_transferring()
             || self.has_next()
+            || self.link.is_active()
+            || !self.link.requests.is_empty()
+            || self.integrity.is_some()
     }
 
     fn device_views(&self) -> Vec<DeviceView> {
@@ -1063,6 +1224,7 @@ impl State {
                 pairing_available: seen.and_then(|seen| seen.pairing),
                 pairing_unconfirmed: device.pairing_unconfirmed,
                 address: address.map(|address| address.to_string()),
+                last_contact: self.contacts.get(fingerprint).cloned(),
             }
         });
         let mut nearby: Vec<_> = self
@@ -1080,6 +1242,7 @@ impl State {
                 pairing_available: seen.pairing,
                 pairing_unconfirmed: false,
                 address: Some(seen.address.to_string()),
+                last_contact: None,
             })
             .collect();
         nearby.sort_by(|a, b| (&a.name, &a.fingerprint).cmp(&(&b.name, &b.fingerprint)));
@@ -1140,9 +1303,10 @@ impl pairing::Context for PairingContext {
     fn trust_changed(&self, fingerprint: &str, address: IpAddr) {
         let mut state = self.0.state();
         self.0.reload_devices(&mut state);
-        // Every pairing is a new decision. It must not bring back an old Auto-Accept.
+        // Every pairing is a new decision. It must not bring back an old permission.
         if state.profiles.get_mut(fingerprint).is_some_and(|profile| {
-            std::mem::replace(&mut profile.auto_accept, false)
+            let tests = std::mem::take(&mut profile.link_tests);
+            std::mem::replace(&mut profile.auto_accept, false) || tests != LinkTests::Ask
         }) {
             self.0.save_profiles(&state);
         }

@@ -17,6 +17,13 @@ pub enum SaveTarget {
     Folder { uri: String, label: String },
 }
 
+/// A folder below a save target, such as `Phone/2026-12-26`. An empty one is the target itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Place {
+    pub target: SaveTarget,
+    pub folder: String,
+}
+
 /// A file that is being saved. Nobody else sees it as a complete file yet.
 pub struct Export {
     /// Identifies the file until it is finished or discarded.
@@ -133,36 +140,42 @@ pub trait Platform: Send + Sync + 'static {
     fn seal(&self, secret: &[u8]) -> io::Result<Vec<u8>>;
     fn unseal(&self, sealed: &[u8]) -> io::Result<Zeroizing<Vec<u8>>>;
 
-    /// Open a document that the user has selected. It does not have to allow seeking.
+    /// Open a document that the user has selected, or a file that was saved. It does not have to
+    /// allow seeking. The kind of the error is `NotFound` if it does not exist any more.
     fn open_document(&self, uri: &str) -> io::Result<File>;
     /// Give up the access to a document or a folder that is no longer needed.
     fn release_document(&self, uri: &str);
 
-    /// List a directory of a folder that the user has selected, or the folder itself.
+    /// List a directory of a folder that the user has selected, or the folder itself. This also
+    /// works for a saved folder.
     fn list_folder(&self, tree: &str, directory: Option<&str>) -> io::Result<Vec<Node>>;
     /// Open a file of such a folder. It does not have to allow seeking.
     fn open_node(&self, tree: &str, id: &str) -> io::Result<File>;
 
-    /// Create an empty file. An existing file with the same name stays as it is.
-    fn begin_export(&self, target: &SaveTarget, name: &str) -> io::Result<Export>;
+    /// Create an empty file, and the folder for it if that is missing. An existing file with the
+    /// same name stays as it is.
+    fn begin_export(&self, place: &Place, name: &str) -> io::Result<Export>;
     /// Give a complete file its name and make it visible.
-    fn finish_export(&self, target: &SaveTarget, uri: &str, name: &str) -> io::Result<Saved>;
+    fn finish_export(&self, place: &Place, uri: &str, name: &str) -> io::Result<Saved>;
     fn discard_export(&self, uri: &str);
 
     /// Create an empty folder. An existing one with the same name stays as it is.
-    fn begin_folder(&self, target: &SaveTarget, name: &str) -> io::Result<FolderExport>;
+    fn begin_folder(&self, place: &Place, name: &str) -> io::Result<FolderExport>;
     /// Create a directory in a folder without a path. Its parent exists already.
     fn add_directory(&self, folder: &str, path: &str) -> io::Result<()>;
     /// Create a file in a folder without a path.
     fn add_file(&self, folder: &str, path: &str) -> io::Result<File>;
     /// Give a complete folder its name and make it visible.
-    fn finish_folder(&self, target: &SaveTarget, uri: &str, name: &str) -> io::Result<Saved>;
+    fn finish_folder(&self, place: &Place, uri: &str, name: &str) -> io::Result<Saved>;
     /// Delete an incomplete folder.
     fn discard_folder(&self, uri: &str);
+    /// The path of a saved folder if the system gives access to it. The core then does not see
+    /// what other applications have added. `list_folder` works for all others.
+    fn saved_path(&self, uri: &str) -> Option<PathBuf>;
 
-    /// Which of these names already exist at the target. Some disks ignore the case. This
-    /// fails if nothing can be saved there.
-    fn taken_names(&self, target: &SaveTarget, names: &[&str]) -> io::Result<Vec<String>>;
+    /// Which of these names already exist there. Some disks ignore the case. This fails if
+    /// nothing can be saved at the target. A folder that is missing there is no failure.
+    fn taken_names(&self, place: &Place, names: &[&str]) -> io::Result<Vec<String>>;
 
     fn conditions(&self) -> Conditions;
 

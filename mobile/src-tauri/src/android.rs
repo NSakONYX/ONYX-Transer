@@ -10,7 +10,7 @@ use base64::engine::general_purpose::STANDARD;
 use onyx_mobile_core::app::Document;
 use onyx_mobile_core::network::{PAIRING_PORT, Ports, RESPONDER_PORT, TRANSFER_PORT};
 use onyx_mobile_core::platform::{
-    Activity, Conditions, Export, FolderExport, Node, Notice, Platform, SaveTarget, Saved,
+    Activity, Conditions, Export, FolderExport, Node, Notice, Place, Platform, SaveTarget, Saved,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -21,7 +21,7 @@ use tauri::plugin::{Builder, PluginHandle, TauriPlugin};
 use tauri::{Manager, Wry};
 use zeroize::Zeroizing;
 
-use crate::{Background, SystemEvent, bridge};
+use crate::{Background, NetworkInfo, SystemEvent, bridge};
 
 pub const PORTS: Ports = Ports {
     transfer: TRANSFER_PORT,
@@ -30,6 +30,8 @@ pub const PORTS: Ports = Ports {
 };
 
 const REFUSED: &str = "Android refused this action.";
+/// The code of the Kotlin side for something that does not exist any more.
+const MISSING: &str = "missing";
 
 #[derive(Clone)]
 pub struct System(PluginHandle<Wry>);
@@ -49,6 +51,8 @@ pub fn init() -> TauriPlugin<Wry> {
 pub struct Info {
     pub data_directory: PathBuf,
     pub device_name: String,
+    /// Android with its version.
+    pub system: String,
 }
 
 #[derive(Deserialize)]
@@ -89,9 +93,13 @@ impl System {
         match answer {
             Ok(result) => Ok(serde_json::from_str(&result)?),
             Err(rejection) => {
-                let rejection = serde_json::from_str::<ErrorResponse>(&rejection);
-                let message = rejection.ok().and_then(|rejection| rejection.message);
-                Err(io::Error::other(message.unwrap_or_else(|| REFUSED.to_owned())))
+                let rejection = serde_json::from_str::<ErrorResponse>(&rejection).ok();
+                let missing = rejection
+                    .as_ref()
+                    .is_some_and(|rejection| rejection.code.as_deref() == Some(MISSING));
+                let kind = if missing { io::ErrorKind::NotFound } else { io::ErrorKind::Other };
+                let message = rejection.and_then(|rejection| rejection.message);
+                Err(io::Error::new(kind, message.unwrap_or_else(|| REFUSED.to_owned())))
             }
         }
     }
@@ -185,6 +193,10 @@ impl System {
         self.ask("background", ()).await
     }
 
+    pub async fn network(&self) -> Result<NetworkInfo, String> {
+        self.ask("network", ()).await
+    }
+
     pub async fn open_system_settings(&self, page: &str) -> Result<(), String> {
         self.ask::<Value>("openSystemSettings", json!({ "page": page })).await.map(drop)
     }
@@ -245,6 +257,15 @@ fn decode(data: &str) -> io::Result<Vec<u8>> {
     STANDARD.decode(data).map_err(io::Error::other)
 }
 
+/// What the Kotlin side needs to find a folder in which something is saved.
+fn saving(place: &Place, name: &str) -> Value {
+    json!({ "target": place.target, "folder": place.folder, "name": name })
+}
+
+fn finishing(place: &Place, uri: &str, name: &str) -> Value {
+    json!({ "target": place.target, "folder": place.folder, "name": name, "uri": uri })
+}
+
 impl Platform for System {
     fn seal(&self, secret: &[u8]) -> io::Result<Vec<u8>> {
         let sealed: Sealed = self.call("seal", json!({ "data": STANDARD.encode(secret) }))?;
@@ -265,9 +286,8 @@ impl Platform for System {
         let _: io::Result<Value> = self.call("releaseDocument", json!({ "uri": uri }));
     }
 
-    fn begin_export(&self, target: &SaveTarget, name: &str) -> io::Result<Export> {
-        let opened: Opened =
-            self.call("beginExport", json!({ "target": target, "name": name }))?;
+    fn begin_export(&self, place: &Place, name: &str) -> io::Result<Export> {
+        let opened: Opened = self.call("beginExport", saving(place, name))?;
         let file = opened.file();
         Ok(Export {
             uri: opened.uri,
@@ -275,9 +295,8 @@ impl Platform for System {
         })
     }
 
-    fn finish_export(&self, target: &SaveTarget, uri: &str, name: &str) -> io::Result<Saved> {
-        self.call::<Finished>("finishExport", json!({ "target": target, "uri": uri, "name": name }))
-            .map(Saved::from)
+    fn finish_export(&self, place: &Place, uri: &str, name: &str) -> io::Result<Saved> {
+        self.call::<Finished>("finishExport", finishing(place, uri, name)).map(Saved::from)
     }
 
     fn discard_export(&self, uri: &str) {
@@ -298,14 +317,14 @@ impl Platform for System {
             .map(|opened| opened.file())
     }
 
-    fn begin_folder(&self, target: &SaveTarget, name: &str) -> io::Result<FolderExport> {
+    fn begin_folder(&self, place: &Place, name: &str) -> io::Result<FolderExport> {
         #[derive(Deserialize)]
         struct Begun {
             uri: String,
             path: Option<PathBuf>,
             atomic: bool,
         }
-        let begun: Begun = self.call("beginFolder", json!({ "target": target, "name": name }))?;
+        let begun: Begun = self.call("beginFolder", saving(place, name))?;
         Ok(FolderExport {
             uri: begun.uri,
             path: begun.path,
@@ -322,22 +341,25 @@ impl Platform for System {
             .map(|opened| opened.file())
     }
 
-    fn finish_folder(&self, target: &SaveTarget, uri: &str, name: &str) -> io::Result<Saved> {
-        self.call::<Finished>("finishFolder", json!({ "target": target, "uri": uri, "name": name }))
-            .map(Saved::from)
+    fn finish_folder(&self, place: &Place, uri: &str, name: &str) -> io::Result<Saved> {
+        self.call::<Finished>("finishFolder", finishing(place, uri, name)).map(Saved::from)
     }
 
     fn discard_folder(&self, uri: &str) {
         let _: io::Result<Value> = self.call("discardFolder", json!({ "uri": uri }));
     }
 
-    fn taken_names(&self, target: &SaveTarget, names: &[&str]) -> io::Result<Vec<String>> {
+    fn saved_path(&self, uri: &str) -> Option<PathBuf> {
+        tauri::Url::parse(uri).ok().filter(|uri| uri.scheme() == "file")?.to_file_path().ok()
+    }
+
+    fn taken_names(&self, place: &Place, names: &[&str]) -> io::Result<Vec<String>> {
         #[derive(Deserialize)]
         struct Taken {
             names: Vec<String>,
         }
-        self.call::<Taken>("takenNames", json!({ "target": target, "names": names }))
-            .map(|taken| taken.names)
+        let names = json!({ "target": place.target, "folder": place.folder, "names": names });
+        self.call::<Taken>("takenNames", names).map(|taken| taken.names)
     }
 
     fn conditions(&self) -> Conditions {

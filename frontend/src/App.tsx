@@ -3,6 +3,7 @@ import { X } from "lucide-react";
 import { useBackend } from "./context/BackendProvider";
 import { IncomingTransfers } from "./components/ui/IncomingTransfers";
 import { PairingPanel } from "./components/ui/PairingPanel";
+import { PeerRequests } from "./components/ui/PeerRequests";
 import { Sidebar } from "./components/layout/Sidebar";
 import type { Page } from "./components/layout/Sidebar";
 import { useFileDrop } from "./hooks/useFileDrop";
@@ -18,6 +19,7 @@ import { SettingsPage } from "./pages/SettingsPage";
 import { StatisticsPage } from "./pages/StatisticsPage";
 import { TransferPage } from "./pages/TransferPage";
 import { connectionNotice } from "./services/connection";
+import type { FileRequest } from "./types/backend";
 
 const ordinary: SendOptions = { priority: null, update: false };
 
@@ -27,6 +29,9 @@ export function App() {
   const [options, setOptions] = useState(ordinary);
   const [historyRequest, setHistoryRequest] = useState<HistoryRequest | null>(null);
   const [profile, setProfile] = useState<string | null>(null);
+  /** The device whose connection is shown on the Devices page. */
+  const [link, setLink] = useState<string | null>(null);
+  const [answered, setAnswered] = useState<string | null>(null);
   const content = useRef<HTMLElement>(null);
   const selection = useFileSelection();
   const { view, peers, busy, actionError, clearActionError, act } = useBackend();
@@ -50,19 +55,40 @@ export function App() {
   // A profile that was opened from another page does not reappear on the next visit.
   function navigate(next: Page) {
     setProfile(null);
+    setLink(null);
     setPage(next);
+  }
+
+  // A request that was withdrawn or has expired cannot be answered any more.
+  const answering = view.snapshot?.file_requests.find((request) =>
+    request.id === answered && request.direction === "incoming" && request.status === "pending") ?? null;
+
+  function answer(request: FileRequest) {
+    setAnswered(request.id);
+    setRecipients([request.peer_id]);
+    navigate("transfer");
+  }
+
+  function stopAnswering() {
+    setAnswered(null);
+    setRecipients([]);
   }
 
   /** Prepare a transfer. Only the Send button starts it. */
   function prepare(devices: string[], paths: string[] = []) {
-    if (devices.length) setRecipients(devices);
+    if (devices.length) {
+      setAnswered(null);
+      setRecipients(devices);
+    }
     if (paths.length) addPaths(paths);
     navigate("transfer");
   }
 
-  function resend({ path, peerId, update }: Resend) {
+  function resend({ path, peerId, update, exclusions }: Resend) {
     setOptions((current) => ({ ...current, update }));
-    prepare(peerId && trusted?.some((peer) => peer.fingerprint === peerId) ? [peerId] : [], path ? [path] : []);
+    // The rules of the earlier transfer would also change other folders of a selection.
+    if (path && exclusions) selection.replace([path], exclusions);
+    prepare(peerId && trusted?.some((peer) => peer.fingerprint === peerId) ? [peerId] : [], path && !exclusions ? [path] : []);
   }
 
   useSharedPaths((paths) => prepare([], paths));
@@ -79,7 +105,7 @@ export function App() {
 
   useLayoutEffect(() => {
     if (content.current) content.current.scrollTop = 0;
-  }, [page]);
+  }, [page, link]);
 
   return (
     <div className="app-shell">
@@ -114,11 +140,13 @@ export function App() {
           )}
           <PairingPanel />
           <IncomingTransfers />
+          <PeerRequests all={page === "devices"} answering={answering && page === "transfer" ? answering.id : null} onAnswer={answer} />
           {page === "transfer" && <TransferPage selection={selection} dragging={dropping !== null} speeds={speeds}
             recipients={recipients} onRecipients={setRecipients} options={options} onOptions={setOptions}
-            onSent={() => setOptions(ordinary)} onDevices={() => navigate("devices")} />}
+            answering={answering} onStopAnswering={stopAnswering}
+            onSent={() => { setOptions(ordinary); setAnswered(null); }} onDevices={() => navigate("devices")} />}
           {page === "devices" && <DevicesPage dropTarget={dropping?.id ?? null} profile={profile} onProfile={setProfile}
-            onChoose={prepare} />}
+            link={link} onLink={setLink} onChoose={prepare} />}
           <HistoryPage active={page === "history"} request={historyRequest} onResend={resend} />
           {page === "statistics" && <StatisticsPage
             onProfile={(fingerprint) => { setProfile(fingerprint); setPage("devices"); }}

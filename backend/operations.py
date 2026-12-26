@@ -101,6 +101,8 @@ class Operations:
             "filename": task["filename"],
             "paths": list(task["paths"]),
             "sent": [],
+            "skipped": [],
+            "exclusions": task["exclusions"],
             "resume_keys": [task["resume_key"]] if task["kind"] == "resume" else [],
             "status": task["state"],
             "error": None,
@@ -139,6 +141,13 @@ class Operations:
         }
         if part["status"] != "active" and not self.unsent(part, []):
             part.update(status="completed", error=None)
+
+    def files_skipped(self, task, names):
+        """A receiver did not want some of the files, so they are not sent again."""
+        operation = self.operations.get(task["operation_id"]) if task else None
+        part = operation["parts"].get(task["id"]) if operation else None
+        if part is not None:
+            part["skipped"] = sorted({*part.get("skipped", ()), *names})
 
     async def record(self, task_id, operation_id, **changes):
         operation = self.operations.get(operation_id)
@@ -198,7 +207,7 @@ class Operations:
     @staticmethod
     def unsent(part, resumed):
         """Return the paths of a part that have to be sent from the beginning."""
-        done = {*part["sent"], *resumed}
+        done = {*part["sent"], *part.get("skipped", ()), *resumed}
         return [path for path in part["paths"] if Path(path).name not in done]
 
     def snapshot(self):
@@ -212,7 +221,8 @@ class Operations:
                 "recipients": list(operation["recipients"]),
                 "update": operation["update"],
                 "parts": [
-                    {"id": task_id} | {field: part[field] for field in shown}
+                    {"id": task_id, "skipped": len(part.get("skipped", ()))}
+                    | {field: part[field] for field in shown}
                     for task_id, part in operation["parts"].items()
                 ],
             }

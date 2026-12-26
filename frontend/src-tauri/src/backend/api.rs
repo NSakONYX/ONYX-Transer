@@ -8,7 +8,8 @@ use super::model::{
     CancelReceipt, DeviceGroup, DeviceProfile, ExportFormat, FolderVersion, GroupRequest, History,
     HistoryDevice, HistoryFilter, HistoryPage, HistorySource, Peer, Priority, ProfileChanges,
     PublicIdentity, QueueDirection, ReceivedLocation, SendReceipt, SendRequest, Settings,
-    SettingsResult, Snapshot, Statistics, StatisticsQuery,
+    ReportFormat, RequestDirection, RequestedFiles, SettingsResult, Snapshot, Statistics,
+    StatisticsQuery, PresetRequest, Preset,
 };
 
 pub const MAX_RESPONSE: usize = 4 * 1024 * 1024;
@@ -413,12 +414,14 @@ impl BackendApi {
         self.post("/api/devices/discover", None, "accepted").await
     }
 
-    /// The base is the local folder that a Smart Folder Update compares with.
+    /// The base is the local folder that a Smart Folder Update compares with. The files are
+    /// the numbers of the chosen ones, if the user does not want all of them.
     pub async fn decide(
         &self,
         id: &str,
         accept: bool,
         base: Option<String>,
+        files: Option<Vec<u32>>,
     ) -> Result<(), ApiError> {
         if !valid_scoped_id(id) {
             return Err(ApiError::new(
@@ -428,7 +431,7 @@ impl BackendApi {
         }
         self.post(
             &format!("/api/requests/{id}/decision"),
-            Some(json!({ "accept": accept, "base": base })),
+            Some(json!({ "accept": accept, "base": base, "files": files })),
             "submitted",
         )
         .await
@@ -560,6 +563,131 @@ impl BackendApi {
         self.post(&format!("/api/partials/{id}/discard"), None, "discarded").await
     }
 
+    /// Check the connection to a paired device. The state reports the result.
+    pub async fn check_link(&self, fingerprint: &str, test: bool) -> Result<(), ApiError> {
+        validate_fingerprint(fingerprint)?;
+        self.post(
+            &format!("/api/peers/{fingerprint}/link"),
+            Some(json!({ "test": test })),
+            "accepted",
+        )
+        .await
+    }
+
+    pub async fn cancel_link(&self, fingerprint: &str) -> Result<(), ApiError> {
+        validate_fingerprint(fingerprint)?;
+        self.post(&format!("/api/peers/{fingerprint}/link/cancel"), None, "cancelled").await
+    }
+
+    pub async fn export_link_report(
+        &self,
+        fingerprint: &str,
+        path: &str,
+        format: ReportFormat,
+        anonymous: bool,
+    ) -> Result<(), ApiError> {
+        validate_fingerprint(fingerprint)?;
+        self.post(
+            &format!("/api/peers/{fingerprint}/link/report"),
+            Some(json!({ "path": path, "format": format, "anonymous": anonymous })),
+            "exported",
+        )
+        .await
+    }
+
+    pub async fn decide_link_request(&self, id: &str, accept: bool) -> Result<(), ApiError> {
+        if !valid_scoped_id(id) {
+            return Err(ApiError::new("invalid_request", "Invalid test request ID."));
+        }
+        self.post(
+            &format!("/api/link-requests/{id}/decision"),
+            Some(json!({ "accept": accept })),
+            "submitted",
+        )
+        .await
+    }
+
+    pub async fn stop_link_serving(&self) -> Result<(), ApiError> {
+        self.post("/api/link-serving/cancel", None, "cancelled").await
+    }
+
+    pub async fn start_local_test(&self) -> Result<(), ApiError> {
+        self.post("/api/local-test", None, "accepted").await
+    }
+
+    pub async fn cancel_local_test(&self) -> Result<(), ApiError> {
+        self.post("/api/local-test/cancel", None, "cancelled").await
+    }
+
+    pub async fn create_file_request(&self, peer_id: &str, text: &str) -> Result<(), ApiError> {
+        self.post(
+            "/api/file-requests",
+            Some(json!({ "peer_id": peer_id, "text": text })),
+            "accepted",
+        )
+        .await
+    }
+
+    pub async fn cancel_file_request(&self, id: &str) -> Result<(), ApiError> {
+        validate_id(id)?;
+        self.post(&format!("/api/file-requests/{id}/cancel"), None, "cancelled").await
+    }
+
+    pub async fn decline_file_request(&self, id: &str) -> Result<(), ApiError> {
+        validate_id(id)?;
+        self.post(&format!("/api/file-requests/{id}/decline"), None, "declined").await
+    }
+
+    pub async fn send_for_request(&self, id: &str, files: RequestedFiles) -> Result<(), ApiError> {
+        validate_id(id)?;
+        self.post(&format!("/api/file-requests/{id}/send"), Some(json!(files)), "accepted").await
+    }
+
+    pub async fn dismiss_file_request(
+        &self,
+        direction: RequestDirection,
+        id: &str,
+    ) -> Result<(), ApiError> {
+        validate_id(id)?;
+        let direction = match direction {
+            RequestDirection::Incoming => "incoming",
+            RequestDirection::Outgoing => "outgoing",
+        };
+        self.delete(&format!("/api/file-requests/{direction}/{id}")).await
+    }
+
+    /// Compare a received transfer with its digests. The state reports the result.
+    pub async fn verify_transfer(&self, id: &str) -> Result<(), ApiError> {
+        validate_transfer_id(id)?;
+        self.post(&format!("/api/history/{id}/verify"), None, "accepted").await
+    }
+
+    pub async fn cancel_verification(&self) -> Result<(), ApiError> {
+        self.post("/api/integrity/cancel", None, "cancelled").await
+    }
+
+    pub async fn dismiss_verification(&self) -> Result<(), ApiError> {
+        self.delete("/api/integrity").await
+    }
+
+    pub async fn save_preset(&self, preset: PresetRequest) -> Result<Preset, ApiError> {
+        let mut body = json!({ "kind": preset.kind, "name": preset.name });
+        let kind = body["kind"].as_str().unwrap_or_default().to_owned();
+        body[kind] = preset.content;
+        match preset.id {
+            Some(id) => {
+                validate_id(&id)?;
+                self.request(Method::PUT, &format!("/api/presets/{id}"), Some(body)).await
+            }
+            None => self.request(Method::POST, "/api/presets", Some(body)).await,
+        }
+    }
+
+    pub async fn delete_preset(&self, id: &str) -> Result<(), ApiError> {
+        validate_id(id)?;
+        self.delete(&format!("/api/presets/{id}")).await
+    }
+
     pub async fn shutdown(&self, force: bool) -> Result<(), ApiError> {
         self.post(
             "/api/desktop/shutdown",
@@ -575,6 +703,14 @@ pub fn valid_fingerprint(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn validate_fingerprint(value: &str) -> Result<(), ApiError> {
+    if valid_fingerprint(value) {
+        Ok(())
+    } else {
+        Err(ApiError::new("invalid_request", "Invalid device fingerprint."))
+    }
 }
 
 fn validate_send_receipt(receipt: SendReceipt) -> Result<SendReceipt, ApiError> {
@@ -738,6 +874,7 @@ mod tests {
             folders: vec!["C:\\files\\Folder".into()],
             priority: None,
             update: true,
+            exclusions: None,
         };
         assert_eq!(api.send(data()).await.unwrap().job_id, "a".repeat(32));
         assert_eq!(

@@ -10,7 +10,7 @@ use onyx_mobile_core::testing::TestPlatform;
 use tauri::plugin::{Builder, TauriPlugin};
 use tauri::{Manager, Wry};
 
-use crate::{Background, SystemEvent};
+use crate::{Background, NetworkInfo, SystemEvent};
 
 pub const PORTS: Ports = Ports {
     transfer: 17878,
@@ -34,6 +34,7 @@ pub fn init() -> TauriPlugin<Wry> {
 pub struct Info {
     pub data_directory: PathBuf,
     pub device_name: String,
+    pub system: String,
 }
 
 impl System {
@@ -46,6 +47,7 @@ impl System {
         Ok(Info {
             data_directory: self.0.clone(),
             device_name: "Preview".to_owned(),
+            system: std::env::consts::OS.to_owned(),
         })
     }
 
@@ -86,6 +88,10 @@ impl System {
             notifications: true,
             unrestricted: false,
         })
+    }
+
+    pub async fn network(&self) -> Result<NetworkInfo, String> {
+        Ok(NetworkInfo::default())
     }
 
     pub async fn open_system_settings(&self, _page: &str) -> Result<(), String> {

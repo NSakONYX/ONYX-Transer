@@ -17,12 +17,19 @@ import android.webkit.MimeTypeMap
 import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
 import java.io.File
+import java.io.FileNotFoundException
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 /** An error with a text for the user. */
-class UserException(message: String) : IOException(message)
+open class UserException(message: String) : IOException(message)
+
+/** A file or a folder does not exist any more. */
+class MissingException(message: String) : UserException(message)
+
+/** Where something is saved: a target of the user, and a path of subfolders below it. */
+class Place(val target: SaveTargetArgs, val folder: String)
 
 /** A folder that is being saved. It has no path, so the directories in it are remembered. */
 private class OpenFolder(root: Uri, val atomic: Boolean) {
@@ -96,7 +103,26 @@ class Documents(private val context: Context) {
     resolver.openFileDescriptor(uri, mode)?.detachFd()
   } catch (_: SecurityException) {
     throw UserException("The app has no access to this file any more. Select it again.")
+  } catch (error: FileNotFoundException) {
+    throw if (isMissing(uri, error)) MissingException(FILE_MISSING) else error
+  } catch (error: IllegalArgumentException) {
+    // This is how Android reports a missing file in a folder that the user has chosen.
+    throw if (isMissing(uri, error)) MissingException(FILE_MISSING) else error
   } ?: throw UserException("The app that provides this file does not answer.")
+
+  /** Not every failure means that a file is gone. A cloud storage can also be offline. */
+  private fun isMissing(uri: Uri, error: Exception): Boolean {
+    val message = error.message.orEmpty()
+    return "ENOENT" in message || "EACCES" !in message && !exists(uri)
+  }
+
+  private fun exists(uri: Uri): Boolean = try {
+    displayName(uri) != null
+  } catch (_: SecurityException) {
+    true
+  } catch (_: Exception) {
+    false
+  }
 
   fun open(uri: Uri): Int = descriptor(uri, "r")
 
@@ -104,11 +130,13 @@ class Documents(private val context: Context) {
 
   fun openNode(tree: Uri, id: String): Int = open(DocumentsContract.buildDocumentUriUsingTree(tree, id))
 
-  /** List a directory of a selected folder. An incomplete list must not look like a complete one. */
+  /**
+   * List a directory of a selected or a saved folder. An incomplete list must not look like a
+   * complete one.
+   */
   fun list(tree: Uri, directory: String?): JSArray {
-    val children = DocumentsContract.buildChildDocumentsUriUsingTree(
-      tree, directory ?: DocumentsContract.getTreeDocumentId(tree)
-    )
+    val id = directory ?: idOf(tree)
+    val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, id)
     val deadline = SystemClock.elapsedRealtime() + LOADING_TIME
     while (true) {
       val cursor = try {
@@ -116,8 +144,12 @@ class Documents(private val context: Context) {
       } catch (_: SecurityException) {
         throw UserException("The app has no access to this folder any more. Select it again.")
       } catch (_: IllegalArgumentException) {
-        throw UserException("This folder has been moved or deleted.")
-      } ?: throw UserException("The app that provides this folder does not answer.")
+        throw MissingException(FOLDER_MISSING)
+      } ?: throw if (exists(DocumentsContract.buildDocumentUriUsingTree(tree, id))) {
+        UserException("The app that provides this folder does not answer.")
+      } else {
+        MissingException(FOLDER_MISSING)
+      }
       cursor.use {
         it.extras?.getString(DocumentsContract.EXTRA_ERROR)?.let { error -> throw UserException(error) }
         if (it.extras?.getBoolean(DocumentsContract.EXTRA_LOADING) != true) return nodes(it)
@@ -148,12 +180,12 @@ class Documents(private val context: Context) {
   // Files that are received
 
   /** Create a file that others do not see as a complete one yet. */
-  fun beginExport(target: SaveTargetArgs, name: String): Pair<Uri, Int> {
-    val uri = if (target.isDownloads) {
-      createDownload(name)
+  fun beginExport(place: Place, name: String): Pair<Uri, Int> {
+    val uri = if (place.target.isDownloads) {
+      createDownload(place, name)
     } else {
       // Without a known type, the provider does not add an extension of its own.
-      createTemporary(target.folder(), UNKNOWN_TYPE)
+      createTemporary(prepareDirectory(place), UNKNOWN_TYPE)
         ?: throw UserException("Files in this folder cannot be renamed, so incomplete files would look complete. Choose another folder in the settings.")
     }
     try {
@@ -164,11 +196,38 @@ class Documents(private val context: Context) {
     }
   }
 
-  private fun createDownload(name: String): Uri {
+  /** The path in the shared storage, which Android creates if it is missing. */
+  private fun relativePath(place: Place) =
+    if (place.folder.isEmpty()) DOWNLOADS else "$DOWNLOADS/${place.folder}"
+
+  /** The directory for something new. Missing subfolders are created, but never the target. */
+  private fun prepareDirectory(place: Place): Uri =
+    place.folder.split('/').filter { it.isNotEmpty() }.fold(rootOf(place.target.folder())) { parent, name ->
+      findDirectory(parent, name) ?: create(parent, Document.MIME_TYPE_DIR, name)
+    }
+
+  private fun findDirectory(parent: Uri, name: String): Uri? {
+    val columns = arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE)
+    resolver.query(childrenOf(parent), columns, null, null, null)?.use { cursor ->
+      while (cursor.moveToNext()) {
+        if (!name.equals(cursor.getString(1), ignoreCase = true)) continue
+        if (cursor.getString(2) != Document.MIME_TYPE_DIR) {
+          throw UserException("The save folder has a file with the name of the subfolder “$name”.")
+        }
+        return DocumentsContract.buildDocumentUriUsingTree(parent, cursor.getString(0))
+      }
+    }
+    return null
+  }
+
+  private fun childrenOf(directory: Uri): Uri =
+    DocumentsContract.buildChildDocumentsUriUsingTree(directory, idOf(directory))
+
+  private fun createDownload(place: Place, name: String): Uri {
     val values = ContentValues().apply {
       put(MediaStore.Downloads.DISPLAY_NAME, name)
       put(MediaStore.Downloads.MIME_TYPE, mimeType(name))
-      put(MediaStore.Downloads.RELATIVE_PATH, DOWNLOADS)
+      put(MediaStore.Downloads.RELATIVE_PATH, relativePath(place))
       put(MediaStore.Downloads.IS_PENDING, 1)
     }
     return resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
@@ -184,8 +243,8 @@ class Documents(private val context: Context) {
   } ?: throw UserException("The save folder did not accept a new file.")
 
   /** Nothing if the provider could not give it the final name later. */
-  private fun createTemporary(tree: Uri, type: String): Uri? {
-    val uri = create(rootOf(tree), type, temporaryName())
+  private fun createTemporary(directory: Uri, type: String): Uri? {
+    val uri = create(directory, type, temporaryName())
     val flags = resolver.query(uri, arrayOf(Document.COLUMN_FLAGS), null, null, null)?.use {
       if (it.moveToFirst()) it.getInt(0) else 0
     } ?: 0
@@ -195,8 +254,8 @@ class Documents(private val context: Context) {
   }
 
   /** Give a complete file its name. Android numbers the name if another file has it. */
-  fun finishExport(target: SaveTargetArgs, uri: Uri, name: String): Pair<Uri, String> {
-    if (target.isDownloads) {
+  fun finishExport(place: Place, uri: Uri, name: String): Pair<Uri, String> {
+    if (place.target.isDownloads) {
       val values = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
       if (resolver.update(uri, values, null, null) != 1) {
         throw UserException("Android did not save the file in the downloads.")
@@ -204,11 +263,11 @@ class Documents(private val context: Context) {
       return Pair(uri, displayName(uri) ?: name)
     }
     val (stem, extension) = splitName(name)
-    return rename(target.folder(), uri, stem, extension)
+    return rename(prepareDirectory(place), uri, stem, extension)
   }
 
-  private fun rename(tree: Uri, uri: Uri, stem: String, extension: String): Pair<Uri, String> {
-    val names = namesIn(tree)
+  private fun rename(directory: Uri, uri: Uri, stem: String, extension: String): Pair<Uri, String> {
+    val names = namesIn(directory)
     val name = freeName(stem, extension) { it.lowercase() in names }
     val renamed = DocumentsContract.renameDocument(resolver, uri, name) ?: uri
     return Pair(renamed, displayName(renamed) ?: name)
@@ -220,30 +279,34 @@ class Documents(private val context: Context) {
       .find { !taken(it) }
       ?: throw UserException("The save folder has too many entries with this name.")
 
-  /** The names in a chosen folder in lower case, because some disks ignore the case. */
-  private fun namesIn(tree: Uri): Set<String> {
+  /** The names in a directory in lower case, because some disks ignore the case. */
+  private fun namesIn(directory: Uri): Set<String> {
     val names = HashSet<String>()
-    val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
-    resolver.query(children, arrayOf(Document.COLUMN_DISPLAY_NAME), null, null, null)?.use { cursor ->
+    resolver.query(childrenOf(directory), arrayOf(Document.COLUMN_DISPLAY_NAME), null, null, null)?.use { cursor ->
       while (cursor.moveToNext()) cursor.getString(0)?.let { names.add(it.lowercase()) }
     }
     return names
   }
 
-  fun takenNames(target: SaveTargetArgs, names: List<String>): List<String> {
-    if (!target.isDownloads) {
-      val existing = namesIn(target.folder())
+  fun takenNames(place: Place, names: List<String>): List<String> {
+    if (!place.target.isDownloads) {
+      // Nothing is created before the user has accepted something.
+      val folders = place.folder.split('/').filter { it.isNotEmpty() }
+      val directory = folders.fold(rootOf(place.target.folder())) { parent, name ->
+        findDirectory(parent, name) ?: return emptyList()
+      }
+      val existing = namesIn(directory)
       return names.filter { it.lowercase() in existing }
     }
     if (Build.VERSION.SDK_INT >= 30) {
-      val folder = downloads()
+      val folder = directoryIn(place)
       return names.filter { File(folder, it).exists() }
     }
     // Without paths, the app only learns about its own files.
     val existing = HashSet<String>()
     resolver.query(
       MediaStore.Downloads.EXTERNAL_CONTENT_URI, arrayOf(MediaStore.Downloads.DISPLAY_NAME),
-      "${MediaStore.Downloads.RELATIVE_PATH} = ?", arrayOf("$DOWNLOADS/"), null
+      "${MediaStore.Downloads.RELATIVE_PATH} = ?", arrayOf("${relativePath(place)}/"), null
     )?.use { cursor ->
       while (cursor.moveToNext()) cursor.getString(0)?.let { existing.add(it.lowercase()) }
     }
@@ -268,22 +331,22 @@ class Documents(private val context: Context) {
    * Create an empty folder that gets its name later. Since Android 11, an app can use paths in the
    * downloads for what it has created there. All other places are only known by their documents.
    */
-  fun beginFolder(target: SaveTargetArgs, name: String) = JSObject().apply {
-    if (target.isDownloads) {
+  fun beginFolder(place: Place, name: String) = JSObject().apply {
+    if (place.target.isDownloads) {
       if (Build.VERSION.SDK_INT < 30) {
         throw UserException("Android 10 cannot save folders in the downloads. Choose another folder in the settings and save again.")
       }
-      val folder = File(downloads(), temporaryName())
+      val folder = File(directoryIn(place), temporaryName())
       if (!folder.mkdirs()) throw UserException("Android did not create a folder in the downloads.")
       put("uri", Uri.fromFile(folder).toString())
       put("path", folder.path)
       put("atomic", true)
     } else {
-      val tree = target.folder()
-      val temporary = createTemporary(tree, Document.MIME_TYPE_DIR)
+      val directory = prepareDirectory(place)
+      val temporary = createTemporary(directory, Document.MIME_TYPE_DIR)
       val uri = temporary ?: run {
-        val names = namesIn(tree)
-        create(rootOf(tree), Document.MIME_TYPE_DIR, freeName(name, "") { it.lowercase() in names })
+        val names = namesIn(directory)
+        create(directory, Document.MIME_TYPE_DIR, freeName(name, "") { it.lowercase() in names })
       }
       openFolders[uri.toString()] = OpenFolder(uri, temporary != null)
       put("uri", uri.toString())
@@ -316,9 +379,9 @@ class Documents(private val context: Context) {
     return uri
   }
 
-  fun finishFolder(target: SaveTargetArgs, uri: Uri, name: String): Pair<Uri, String> {
-    if (target.isDownloads) {
-      val parent = downloads()
+  fun finishFolder(place: Place, uri: Uri, name: String): Pair<Uri, String> {
+    if (place.target.isDownloads) {
+      val parent = directoryIn(place)
       val free = freeName(name, "") { File(parent, it).exists() }
       val folder = File(parent, free)
       if (!File(uri.path!!).renameTo(folder)) {
@@ -327,7 +390,7 @@ class Documents(private val context: Context) {
       return Pair(Uri.fromFile(folder), free)
     }
     val open = openFolder(uri.toString())
-    val saved = if (open.atomic) rename(target.folder(), uri, name, "") else Pair(uri, displayName(uri) ?: name)
+    val saved = if (open.atomic) rename(prepareDirectory(place), uri, name, "") else Pair(uri, displayName(uri) ?: name)
     openFolders.remove(uri.toString())
     return saved
   }
@@ -336,13 +399,19 @@ class Documents(private val context: Context) {
     openFolders.remove(uri.toString())
     if (uri.scheme != ContentResolver.SCHEME_FILE) return discard(uri)
     val folder = File(uri.path!!)
-    if (folder.parentFile == downloads() && folder.name.startsWith(TEMPORARY)) folder.deleteRecursively()
+    if (folder.normalize().startsWith(downloads()) && folder.name.startsWith(TEMPORARY)) folder.deleteRecursively()
   }
 
   private fun displayName(uri: Uri): String? =
     resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
       if (it.moveToFirst()) it.getString(0) else null
     }
+
+  /** The identifier of a chosen folder, or of a document in it. */
+  private fun idOf(uri: Uri): String {
+    val path = uri.pathSegments
+    return if (path.size >= 4 && path[2] == "document") path[3] else DocumentsContract.getTreeDocumentId(uri)
+  }
 
   private fun rootOf(tree: Uri): Uri =
     DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
@@ -387,6 +456,9 @@ class Documents(private val context: Context) {
   private fun downloads() =
     File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), FOLDER)
 
+  private fun directoryIn(place: Place) =
+    if (place.folder.isEmpty()) downloads() else File(downloads(), place.folder)
+
   private fun Cursor.text(column: String): String? =
     getColumnIndex(column).takeIf { it >= 0 && !isNull(it) }?.let(::getString)
 
@@ -397,6 +469,8 @@ class Documents(private val context: Context) {
     const val FOLDER = "ONYX Transfer"
     private const val TEMPORARY = ".onyx-"
     private const val UNKNOWN_TYPE = "application/octet-stream"
+    private const val FILE_MISSING = "This file has been moved or deleted."
+    private const val FOLDER_MISSING = "This folder has been moved or deleted."
     private const val LOADING_TIME = 30_000L
     private const val LOADING_INTERVAL = 500L
     private val DOWNLOADS = "${Environment.DIRECTORY_DOWNLOADS}/$FOLDER"

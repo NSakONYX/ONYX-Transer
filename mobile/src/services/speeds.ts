@@ -1,5 +1,5 @@
 /** The recent speed of running transfers. Only the open page needs it, so nobody stores it. */
-const SAMPLES = 60;
+const SAMPLES = 180;
 const INTERVAL = 1000;
 
 interface Recording {

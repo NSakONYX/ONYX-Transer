@@ -7,8 +7,9 @@ use crate::backend::{
     api::ApiError,
     model::{
         CancelReceipt, DeviceGroup, DeviceProfile, FolderVersion, GroupRequest, History,
-        HistoryDevice, HistoryFilter, HistoryPage, HistorySource, Peer, Priority, ProfileChanges,
-        QueueDirection, SendReceipt, SendRequest, Settings, SettingsResult, Statistics,
+        HistoryDevice, HistoryFilter, HistoryPage, HistorySource, Peer, Preset, PresetRequest,
+        Priority, ProfileChanges, QueueDirection, RequestDirection, RequestedFiles, Rules,
+        SendReceipt, SendRequest, Settings, SettingsResult, Statistics,
         StatisticsQuery, View,
     },
 };
@@ -160,8 +161,9 @@ pub async fn decide_request(
     id: String,
     accept: bool,
     base: Option<String>,
+    files: Option<Vec<u32>>,
 ) -> Result<(), ApiError> {
-    backend.api()?.decide(&id, accept, base).await
+    backend.api()?.decide(&id, accept, base, files).await
 }
 
 #[tauri::command]
@@ -184,9 +186,14 @@ pub async fn change_request_location(
 #[tauri::command]
 pub async fn inspect_files(
     paths: Vec<String>,
+    exclusions: Option<Rules>,
 ) -> Result<Vec<crate::files::SelectedFile>, ApiError> {
+    let exclusions = crate::files::compile(exclusions.unwrap_or_default())?;
     tauri::async_runtime::spawn_blocking(move || {
-        paths.into_iter().map(crate::files::inspect).collect()
+        paths
+            .into_iter()
+            .map(|path| crate::files::inspect(path, &exclusions))
+            .collect()
     })
     .await
     .map_err(|_| ApiError::new("file_inspection", "Could not inspect the selected files."))
@@ -282,4 +289,132 @@ pub async fn resume_transfer(
 #[tauri::command]
 pub async fn discard_transfer(backend: State<'_, Arc<Backend>>, id: String) -> Result<(), ApiError> {
     backend.api()?.discard_transfer(&id).await
+}
+
+#[tauri::command]
+pub async fn check_link(
+    backend: State<'_, Arc<Backend>>,
+    fingerprint: String,
+    test: bool,
+) -> Result<(), ApiError> {
+    backend.api()?.check_link(&fingerprint, test).await
+}
+
+#[tauri::command]
+pub async fn cancel_link(
+    backend: State<'_, Arc<Backend>>,
+    fingerprint: String,
+) -> Result<(), ApiError> {
+    backend.api()?.cancel_link(&fingerprint).await
+}
+
+#[tauri::command]
+pub async fn decide_link_request(
+    backend: State<'_, Arc<Backend>>,
+    id: String,
+    accept: bool,
+) -> Result<(), ApiError> {
+    backend.api()?.decide_link_request(&id, accept).await
+}
+
+#[tauri::command]
+pub async fn stop_link_serving(
+    backend: State<'_, Arc<Backend>>,
+) -> Result<(), ApiError> {
+    backend.api()?.stop_link_serving().await
+}
+
+#[tauri::command]
+pub async fn start_local_test(
+    backend: State<'_, Arc<Backend>>,
+) -> Result<(), ApiError> {
+    backend.api()?.start_local_test().await
+}
+
+#[tauri::command]
+pub async fn cancel_local_test(
+    backend: State<'_, Arc<Backend>>,
+) -> Result<(), ApiError> {
+    backend.api()?.cancel_local_test().await
+}
+
+#[tauri::command]
+pub async fn create_file_request(
+    backend: State<'_, Arc<Backend>>,
+    peer_id: String,
+    text: String,
+) -> Result<(), ApiError> {
+    backend.api()?.create_file_request(&peer_id, &text).await
+}
+
+#[tauri::command]
+pub async fn cancel_file_request(
+    backend: State<'_, Arc<Backend>>,
+    id: String,
+) -> Result<(), ApiError> {
+    backend.api()?.cancel_file_request(&id).await
+}
+
+#[tauri::command]
+pub async fn decline_file_request(
+    backend: State<'_, Arc<Backend>>,
+    id: String,
+) -> Result<(), ApiError> {
+    backend.api()?.decline_file_request(&id).await
+}
+
+#[tauri::command]
+pub async fn send_for_request(
+    backend: State<'_, Arc<Backend>>,
+    id: String,
+    files: RequestedFiles,
+) -> Result<(), ApiError> {
+    backend.api()?.send_for_request(&id, files).await
+}
+
+#[tauri::command]
+pub async fn dismiss_file_request(
+    backend: State<'_, Arc<Backend>>,
+    direction: RequestDirection,
+    id: String,
+) -> Result<(), ApiError> {
+    backend.api()?.dismiss_file_request(direction, &id).await
+}
+
+#[tauri::command]
+pub async fn verify_transfer(
+    backend: State<'_, Arc<Backend>>,
+    id: String,
+) -> Result<(), ApiError> {
+    backend.api()?.verify_transfer(&id).await
+}
+
+#[tauri::command]
+pub async fn cancel_verification(
+    backend: State<'_, Arc<Backend>>,
+) -> Result<(), ApiError> {
+    backend.api()?.cancel_verification().await
+}
+
+#[tauri::command]
+pub async fn dismiss_verification(
+    backend: State<'_, Arc<Backend>>,
+) -> Result<(), ApiError> {
+    backend.api()?.dismiss_verification().await
+}
+
+#[tauri::command]
+pub async fn save_preset(
+    backend: State<'_, Arc<Backend>>,
+    preset: PresetRequest,
+) -> Result<Preset, ApiError> {
+    backend.api()?.save_preset(preset).await
+}
+
+#[tauri::command]
+pub async fn delete_preset(
+    backend: State<'_, Arc<Backend>>,
+    id: String,
+) -> Result<(), ApiError> {
+    backend.api()?.delete_preset(&id).await
 }

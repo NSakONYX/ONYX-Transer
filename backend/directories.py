@@ -1,4 +1,5 @@
 import os
+import re
 import shutil
 from datetime import datetime
 from pathlib import Path
@@ -6,8 +7,20 @@ from tempfile import TemporaryFile
 
 from .config import DATA_DIRECTORY, validate_data_directory
 
-# Subfolders for the transfers of one device, named by the local date.
-ORGANIZE = {"none": None, "day": "%Y-%m-%d", "month": "%Y-%m"}
+# Subfolders for received files, from the outside to the inside. Dates are local days. The
+# engine creates the folder for the type, because every file can have another one.
+ORGANIZE = {
+    "none": (),
+    "day": ("%Y-%m-%d",),
+    "month": ("%Y-%m",),
+    "device": ("device",),
+    "type": ("type",),
+    "device_day": ("device", "%Y-%m-%d"),
+    "device_day_type": ("device", "%Y-%m-%d", "type"),
+}
+# A profile that says "none" follows the settings, and "off" is its own choice.
+PROFILE_ORGANIZE = ("off", *ORGANIZE)
+RESERVED = re.compile(r"(?i)(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]|conin\$|conout\$)")
 
 
 def prepare_receive_directory(value):
@@ -31,18 +44,35 @@ def prepare_request_directory(value):
     return str(directory)
 
 
-def prepare_device_directory(value, organize):
-    """Create the directory for one transfer from a device with its own folder.
+def device_folder(name, fingerprint):
+    """Return a folder name for a device that is valid on every system.
 
-    Only the dated subfolder is created. The chosen folder itself can be missing because
-    a drive is not connected, and then nothing must be saved in its place.
+    The name comes from the other device or from the user. Everything that could lead to
+    another place or hide a character is replaced.
+    """
+    folder = re.sub(r"[^\w.+()-]+", "-", name or "").strip(".-_ ")[:64].rstrip(".-_ ")
+    if not folder or RESERVED.fullmatch(folder.split(".")[0]):
+        folder = f"Device-{fingerprint[:8]}"
+    return folder
+
+
+def prepare_device_directory(value, organize="none", name=None, fingerprint=""):
+    """Create the directory for one transfer. Return it, and whether types are separated.
+
+    Only subfolders are created. The chosen folder itself can be missing because a drive
+    is not connected, and then nothing must be saved in its place.
     """
     directory = Path(value)
     if not directory.is_dir():
         raise ValueError("The folder is not available")
-    if pattern := ORGANIZE[organize]:
-        directory /= datetime.now().strftime(pattern)
-    return prepare_request_directory(directory)
+    parts = ORGANIZE[organize]
+    today = datetime.now()
+    for part in parts:
+        if part == "device":
+            directory /= device_folder(name, fingerprint)
+        elif part != "type":
+            directory /= today.strftime(part)
+    return prepare_request_directory(directory), "type" in parts
 
 
 def space_on_volume(directory):

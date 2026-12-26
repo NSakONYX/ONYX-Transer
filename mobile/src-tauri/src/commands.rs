@@ -1,6 +1,6 @@
 //! What the user interface can ask for. The core blocks for a moment in many places, so
 //! nothing here runs on the main thread.
-use onyx_mobile_core::app::{Core, Resent};
+use onyx_mobile_core::app::{Core, Prepared, Resent, Rules, SavedReport, Side};
 use onyx_mobile_core::platform::SaveTarget;
 use onyx_mobile_core::profile::Profile;
 use onyx_mobile_core::settings::Settings;
@@ -12,7 +12,7 @@ use tauri::async_runtime::spawn_blocking;
 use tauri::ipc::Channel;
 
 use crate::system::System;
-use crate::{App, Background, Update};
+use crate::{App, Background, NetworkInfo, Update};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -97,8 +97,14 @@ pub async fn deselect(app: State<'_, App>, id: Option<u64>) -> Result<()> {
 }
 
 #[tauri::command]
-pub async fn send(app: State<'_, App>, fingerprint: String, update: bool) -> Result<()> {
-    with_core(app, move |core| core.send(&fingerprint, update).map(drop)).await
+pub async fn send(app: State<'_, App>, recipients: Vec<String>, update: bool) -> Result<()> {
+    with_core(app, move |core| core.send(&recipients, update).map(drop)).await
+}
+
+/// Choose what the selected folders leave out.
+#[tauri::command]
+pub async fn set_exclusions(app: State<'_, App>, rules: Rules) -> Result<()> {
+    with_core(app, move |core| core.set_exclusions(rules)).await
 }
 
 #[tauri::command]
@@ -139,8 +145,153 @@ pub async fn save_again(app: State<'_, App>, id: String) -> Result<()> {
 }
 
 #[tauri::command]
-pub async fn answer(app: State<'_, App>, id: u64, accept: bool) -> Result<()> {
-    with_core(app, move |core| core.answer(id, accept)).await
+pub async fn answer(
+    app: State<'_, App>,
+    id: u64,
+    accept: bool,
+    files: Option<Vec<u32>>,
+) -> Result<()> {
+    with_core(app, move |core| core.answer(id, accept, files)).await
+}
+
+// Presets
+
+#[tauri::command]
+pub async fn save_exclusions(app: State<'_, App>, name: String, rules: Rules) -> Result<()> {
+    with_core(app, move |core| core.save_exclusions(&name, rules)).await
+}
+
+/// Save the current selection and where it goes.
+#[tauri::command]
+pub async fn save_transfer(
+    app: State<'_, App>,
+    name: String,
+    recipients: Vec<String>,
+    update: bool,
+) -> Result<()> {
+    with_core(app, move |core| core.save_transfer(&name, recipients, update)).await
+}
+
+#[tauri::command]
+pub async fn rename_preset(app: State<'_, App>, id: String, name: String) -> Result<()> {
+    with_core(app, move |core| core.rename_preset(&id, &name)).await
+}
+
+#[tauri::command]
+pub async fn delete_preset(app: State<'_, App>, id: String) -> Result<()> {
+    with_core(app, move |core| {
+        core.delete_preset(&id);
+        Ok(())
+    })
+    .await
+}
+
+/// Select what a preset sends. The user still has to confirm it.
+#[tauri::command]
+pub async fn use_preset(app: State<'_, App>, id: String) -> Result<Prepared> {
+    with_core(app, move |core| core.use_preset(&id)).await
+}
+
+// Files that one user asks another one for
+
+#[tauri::command]
+pub async fn request_files(app: State<'_, App>, fingerprint: String, text: String) -> Result<()> {
+    with_core(app, move |core| core.request_files(&fingerprint, &text)).await
+}
+
+#[tauri::command]
+pub async fn cancel_file_request(app: State<'_, App>, id: String) -> Result<()> {
+    with_core(app, move |core| core.cancel_file_request(&id)).await
+}
+
+#[tauri::command]
+pub async fn decline_file_request(app: State<'_, App>, id: String) -> Result<()> {
+    with_core(app, move |core| core.decline_file_request(&id)).await
+}
+
+/// Send the current selection to the device that has asked for files.
+#[tauri::command]
+pub async fn answer_file_request(app: State<'_, App>, id: String, update: bool) -> Result<()> {
+    with_core(app, move |core| core.answer_file_request(&id, update).map(drop)).await
+}
+
+#[tauri::command]
+pub async fn dismiss_file_request(app: State<'_, App>, direction: Side, id: String) -> Result<()> {
+    with_core(app, move |core| {
+        core.dismiss_file_request(direction, &id);
+        Ok(())
+    })
+    .await
+}
+
+// ONYX Link
+
+#[tauri::command]
+pub async fn check_link(app: State<'_, App>, fingerprint: String, test: bool) -> Result<()> {
+    with_core(app, move |core| core.check_link(&fingerprint, test)).await
+}
+
+#[tauri::command]
+pub async fn cancel_link_check(app: State<'_, App>) -> Result<()> {
+    with_core(app, |core| {
+        core.cancel_link_check();
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn answer_link_request(app: State<'_, App>, id: String, accept: bool) -> Result<()> {
+    with_core(app, move |core| core.answer_link_request(&id, accept)).await
+}
+
+#[tauri::command]
+pub async fn stop_serving(app: State<'_, App>) -> Result<()> {
+    with_core(app, |core| {
+        core.stop_serving();
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn test_storage(app: State<'_, App>) -> Result<()> {
+    with_core(app, |core| core.test_storage()).await
+}
+
+#[tauri::command]
+pub async fn cancel_storage_test(app: State<'_, App>) -> Result<()> {
+    with_core(app, |core| {
+        core.cancel_storage_test();
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn save_link_report(
+    app: State<'_, App>,
+    fingerprint: String,
+    json: bool,
+    anonymous: bool,
+) -> Result<SavedReport> {
+    with_core(app, move |core| core.save_link_report(&fingerprint, json, anonymous)).await
+}
+
+// Comparing received files with the digests of their transfer
+
+#[tauri::command]
+pub async fn verify(app: State<'_, App>, id: String) -> Result<()> {
+    with_core(app, move |core| core.verify(&id)).await
+}
+
+#[tauri::command]
+pub async fn cancel_verify(app: State<'_, App>) -> Result<()> {
+    with_core(app, |core| {
+        core.cancel_verify();
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -280,6 +431,12 @@ pub async fn request_notifications(system: State<'_, System>) -> Result<bool> {
 #[tauri::command]
 pub async fn get_background(system: State<'_, System>) -> Result<Background> {
     system.background().await
+}
+
+/// What the system tells about the local network.
+#[tauri::command]
+pub async fn get_network(system: State<'_, System>) -> Result<NetworkInfo> {
+    system.network().await
 }
 
 /// Open a page of the system settings: `battery` or `notifications`.

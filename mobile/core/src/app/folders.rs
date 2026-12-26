@@ -9,14 +9,16 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use onyx_engine::file_limits::validate_filesize;
+use onyx_engine::folder::exclusions::{Applied, Matcher, Rules};
 use onyx_engine::folder::{self, Entry, Kind, MAX_ENTRIES, Manifest, check_path};
 use onyx_engine::folder_staging::{native, require_bytes};
+use onyx_engine::integrity;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use super::{Core, Inner, State};
 use crate::identity::hex;
-use crate::platform::{Platform, SaveTarget, Saved};
+use crate::platform::{Node, Place, Platform, Saved};
 use crate::storage;
 use crate::transfer::{MAX_FILES, Phase, PhaseName, TransferFile, portable_name, unique_name};
 
@@ -32,12 +34,25 @@ const LARGE: u64 = 16 * 1024 * 1024;
 /// Creating a file takes about as long as writing this many bytes. Without it, the progress of
 /// a folder with thousands of small files would stand still.
 const ENTRY_COST: u64 = 256 * 1024;
+/// How long a preview can look into directories that are left out.
+const MEASURE_TIME: Duration = Duration::from_secs(4);
 
 /// An entry that cannot be sent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Skipped {
     pub path: String,
     pub reason: String,
+}
+
+/// What the rules of the user leave out.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Excluded {
+    pub files: u64,
+    pub bytes: u64,
+    /// Whether the numbers include everything in the directories that are left out.
+    pub complete: bool,
+    /// Every rule that applied.
+    pub rules: Vec<Applied>,
 }
 
 /// What is known about a selected folder.
@@ -49,6 +64,8 @@ pub struct SelectedFolder {
     pub skipped: u32,
     pub skipped_entries: Vec<Skipped>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub excluded: Option<Excluded>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
@@ -57,19 +74,87 @@ pub(super) struct Listing {
     /// The identifiers of the files by their paths in the manifest.
     documents: HashMap<String, String>,
     skipped: Vec<Skipped>,
+    /// Nothing if it was not counted.
+    excluded: Option<Excluded>,
     read_at: Instant,
 }
 
-/// Read a whole folder. The check learns how many files and bytes were found.
+/// Counts what the rules leave out.
+struct Counter<'a> {
+    rules: &'a Matcher,
+    counts: Vec<(u64, u64)>,
+    /// Directories that were not read, with the rule for each of them.
+    directories: Vec<(usize, String)>,
+}
+
+impl Counter<'_> {
+    fn add(&mut self, rule: usize, node: Node) {
+        if node.directory {
+            self.directories.push((rule, node.id));
+        } else {
+            self.counts[rule].0 += 1;
+            self.counts[rule].1 += node.bytes.unwrap_or_default();
+        }
+    }
+
+    /// Look into the directories, but not for long. Some storages answer slowly.
+    fn finish(
+        mut self,
+        platform: &dyn Platform,
+        tree: &str,
+        check: &mut dyn FnMut() -> io::Result<()>,
+    ) -> io::Result<Excluded> {
+        let deadline = Instant::now() + MEASURE_TIME;
+        let mut complete = true;
+        while let Some((rule, directory)) = self.directories.pop() {
+            check()?;
+            if Instant::now() > deadline {
+                complete = false;
+                break;
+            }
+            match platform.list_folder(tree, Some(&directory)) {
+                Ok(nodes) => nodes.into_iter().for_each(|node| self.add(rule, node)),
+                Err(_) => complete = false,
+            }
+        }
+        let rules: Vec<_> = self
+            .counts
+            .iter()
+            .enumerate()
+            .filter(|(_, (files, _))| *files > 0)
+            .map(|(rule, (files, bytes))| Applied {
+                rule: self.rules.label(rule).to_owned(),
+                files: *files,
+                bytes: *bytes,
+            })
+            .collect();
+        Ok(Excluded {
+            files: rules.iter().map(|rule| rule.files).sum(),
+            bytes: rules.iter().map(|rule| rule.bytes).sum(),
+            complete,
+            rules,
+        })
+    }
+}
+
+/// Read a whole folder without what the rules leave out, and count that if the user is going
+/// to see it. The check learns how many files and bytes were found.
 fn read_listing(
     platform: &dyn Platform,
     tree: &str,
     root: &str,
+    exclusions: &Matcher,
+    measure: bool,
     check: &mut dyn FnMut(u32, u64) -> io::Result<()>,
 ) -> io::Result<Listing> {
     let mut entries = Vec::new();
     let mut documents = HashMap::new();
     let mut skipped = Vec::new();
+    let mut excluded = Counter {
+        rules: exclusions,
+        counts: vec![(0, 0); exclusions.len()],
+        directories: Vec::new(),
+    };
     let (mut visited, mut bytes) = (0, 0);
     let mut pending = vec![(None::<String>, String::new())];
     while let Some((directory, parent)) = pending.pop() {
@@ -99,6 +184,10 @@ fn read_listing(
                 "" => node.name.clone(),
                 parent => format!("{parent}/{}", node.name),
             };
+            if let Some(rule) = exclusions.find(&path, node.directory) {
+                excluded.add(rule, node);
+                continue;
+            }
             let kind = if node.is_virtual {
                 Err("This online document is not a file".to_owned())
             } else if let Err(reason) = check_path(&path) {
@@ -143,10 +232,15 @@ fn read_listing(
     }
     entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     skipped.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    let files = documents.len() as u32;
+    let excluded = (measure && !exclusions.is_empty())
+        .then(|| excluded.finish(platform, tree, &mut || check(files, bytes)))
+        .transpose()?;
     Ok(Listing {
         manifest: Manifest::new(root.to_owned(), entries)?,
         documents,
         skipped,
+        excluded,
         read_at: Instant::now(),
     })
 }
@@ -183,6 +277,7 @@ impl Core {
                 id,
                 name,
                 bytes: None,
+                scan: 0,
                 uri: tree.to_owned(),
                 folder: Some(SelectedFolder {
                     reading: true,
@@ -192,14 +287,31 @@ impl Core {
             self.0.touch(&mut state);
             id
         };
-        let inner = Arc::clone(&self.0);
-        let started = thread::Builder::new()
-            .name("onyx-scan".to_owned())
-            .spawn(move || inner.read_selected(id));
-        started.map(drop).map_err(|error| {
+        self.0.start_reading(id).map_err(|error| {
             self.deselect(Some(id));
             error.to_string()
         })
+    }
+
+    /// Choose what the selected folders leave out. They are read again.
+    pub fn set_exclusions(&self, rules: Rules) -> Result<(), String> {
+        rules.compile()?;
+        let folders: Vec<_> = {
+            let mut state = self.0.state();
+            state.exclusions = rules;
+            let folders = state.selection.iter_mut().filter_map(|item| {
+                item.folder.as_mut()?.reading = true;
+                item.scan += 1;
+                Some(item.id)
+            });
+            let folders = folders.collect();
+            self.0.touch(&mut state);
+            folders
+        };
+        for id in folders {
+            self.0.start_reading(id).map_err(|error| error.to_string())?;
+        }
+        Ok(())
     }
 }
 
@@ -217,6 +329,11 @@ impl State {
     fn selected_folder(&mut self, id: u64) -> Option<&mut super::SelectedFile> {
         self.selection.iter_mut().find(|item| item.id == id && item.folder.is_some())
     }
+
+    /// The folder, unless it is read once more with other rules.
+    fn scanned_folder(&mut self, id: u64, scan: u64) -> Option<&mut super::SelectedFile> {
+        self.selected_folder(id).filter(|item| item.scan == scan)
+    }
 }
 
 impl Inner {
@@ -232,31 +349,42 @@ impl Inner {
         self.forget_listing(&selection_key(id));
     }
 
-    /// The list of a selected folder now belongs to its transfer.
-    pub(super) fn move_listing(&self, selected: u64, transfer: &str) {
+    /// The transfer of a selected folder uses the same list.
+    pub(super) fn share_listing(&self, selected: u64, transfer: &str) {
         let mut listings = self.listings();
-        if let Some(listing) = listings.remove(&selection_key(selected)) {
+        if let Some(listing) = listings.get(&selection_key(selected)).cloned() {
             listings.insert(transfer.to_owned(), listing);
         }
     }
 
+    fn start_reading(self: &Arc<Self>, id: u64) -> io::Result<()> {
+        let inner = Arc::clone(self);
+        thread::Builder::new()
+            .name("onyx-scan".to_owned())
+            .spawn(move || inner.read_selected(id))
+            .map(drop)
+    }
+
     fn read_selected(&self, id: u64) {
-        let selected = self
-            .state()
-            .selected_folder(id)
-            .map(|item| (item.uri.clone(), item.name.clone()));
-        let Some((tree, name)) = selected else {
-            return;
+        let (tree, name, scan, rules) = {
+            let mut state = self.state();
+            let rules = state.exclusions.clone();
+            let Some(item) = state.selected_folder(id) else {
+                return;
+            };
+            (item.uri.clone(), item.name.clone(), item.scan, rules)
         };
+        // They have been checked before.
+        let exclusions = rules.compile().unwrap_or_default();
         let mut reported = Instant::now();
-        let read = read_listing(&*self.platform, &tree, &name, &mut |files, bytes| {
+        let read = read_listing(&*self.platform, &tree, &name, &exclusions, true, &mut |files, bytes| {
             if reported.elapsed() < REPORT_INTERVAL {
                 return Ok(());
             }
             reported = Instant::now();
             let mut state = self.state();
             // The user can remove the folder again before it was read.
-            let item = state.selected_folder(id).ok_or(io::ErrorKind::Interrupted)?;
+            let item = state.scanned_folder(id, scan).ok_or(io::ErrorKind::Interrupted)?;
             item.bytes = Some(bytes);
             if let Some(folder) = &mut item.folder {
                 folder.files = files;
@@ -265,7 +393,7 @@ impl Inner {
             Ok(())
         });
         let mut state = self.state();
-        let Some(item) = state.selected_folder(id) else {
+        let Some(item) = state.scanned_folder(id, scan) else {
             return;
         };
         match read {
@@ -276,6 +404,7 @@ impl Inner {
                     files: listing.documents.len() as u32,
                     skipped: listing.skipped.len() as u32,
                     skipped_entries: listing.skipped.iter().take(MAX_SHOWN).cloned().collect(),
+                    excluded: listing.excluded.clone(),
                     error: None,
                 });
                 self.listings().insert(selection_key(id), Arc::new(listing));
@@ -294,6 +423,7 @@ impl Inner {
     pub(super) fn read_folder(
         &self,
         location: &Path,
+        exclusions: &Matcher,
         check: &mut dyn FnMut() -> io::Result<()>,
     ) -> io::Result<Manifest> {
         let (id, file) = self.source(location)?;
@@ -304,8 +434,11 @@ impl Inner {
         let listing = match known.filter(|listing| listing.read_at.elapsed() < FRESH) {
             Some(listing) => listing,
             None => {
-                let read =
-                    read_listing(&*self.platform, &tree, &file.name, &mut |_, _| check())?;
+                // Continuing uses the rules with which the transfer has started.
+                let platform = &*self.platform;
+                let read = read_listing(platform, &tree, &file.name, exclusions, false, &mut |_, _| {
+                    check()
+                })?;
                 let listing = Arc::new(read);
                 self.listings().insert(id, Arc::clone(&listing));
                 listing
@@ -353,12 +486,12 @@ impl Inner {
         id: &str,
         index: usize,
         file: &TransferFile,
-        target: &SaveTarget,
+        place: &Place,
     ) -> io::Result<(Saved, bool)> {
         let directory = file.directory.as_deref().unwrap_or(Path::new(""));
         let (manifest, digests) = read_contents(&directory.join(CONTENTS))?;
         let root = directory.join(&file.name);
-        let export = self.platform.begin_folder(target, &file.name)?;
+        let export = self.platform.begin_folder(place, &file.name)?;
         self.set_export(id, index, &export.uri);
         let mut saver = Saver {
             inner: self,
@@ -397,8 +530,14 @@ impl Inner {
             }
             // The private folder is deleted afterwards, so the copy must be on the disk.
             sync_all();
-            self.platform.finish_folder(target, &export.uri, &file.name)
+            self.platform.finish_folder(place, &export.uri, &file.name)
         })();
+        if saved.is_ok()
+            && let Err(error) = integrity::write_record(&self.records, id, &manifest, &digests)
+        {
+            // The folder is complete. It only cannot be checked later.
+            eprintln!("Cannot save the digests of a received folder: {error}");
+        }
         saved
             .map(|saved| (saved, export.atomic))
             .inspect_err(|_| self.platform.discard_folder(&export.uri))
@@ -534,8 +673,9 @@ mod tests {
         fs::write(tree.join(STREAM_FILE), b"123").unwrap();
         fs::write(tree.join("CON"), b"").unwrap_or_default();
         let platform = TestPlatform::new(root.path());
+        let all = &Matcher::default();
         let mut checks = 0;
-        let listing = read_listing(&platform, tree.to_str().unwrap(), "Tree", &mut |_, _| {
+        let listing = read_listing(&platform, tree.to_str().unwrap(), "Tree", all, false, &mut |_, _| {
             checks += 1;
             Ok(())
         })
@@ -551,10 +691,41 @@ mod tests {
             assert_eq!(listing.skipped[0].path, "CON");
         }
         // Reading it again must give the same manifest, or nothing could be continued.
-        let again = read_listing(&platform, tree.to_str().unwrap(), "Tree", &mut |_, _| Ok(()));
+        let again = read_listing(&platform, tree.to_str().unwrap(), "Tree", all, false, &mut |_, _| Ok(()));
         assert_eq!(again.unwrap().manifest, listing.manifest);
         let stop = &mut |_, _| Err(io::ErrorKind::Interrupted.into());
-        assert!(read_listing(&platform, tree.to_str().unwrap(), "Tree", stop).is_err());
+        assert!(read_listing(&platform, tree.to_str().unwrap(), "Tree", all, false, stop).is_err());
+    }
+
+    #[test]
+    fn rules_leave_out_files_and_tell_how_much() {
+        let root = tempfile::tempdir().unwrap();
+        let tree = root.path().join("tree");
+        fs::create_dir_all(tree.join("target/debug")).unwrap();
+        fs::create_dir(tree.join("src")).unwrap();
+        fs::write(tree.join("target/debug/app"), b"1234").unwrap();
+        fs::write(tree.join("target/note"), b"12").unwrap();
+        fs::write(tree.join("src/main.rs"), b"12345").unwrap();
+        fs::write(tree.join("src/old.log"), b"123").unwrap();
+        let platform = TestPlatform::new(root.path());
+        let rules = Rules {
+            directories: vec!["target".to_owned()],
+            extensions: vec!["log".to_owned()],
+            ..Rules::default()
+        };
+        let rules = rules.compile().unwrap();
+        let read = |measure| {
+            let tree = tree.to_str().unwrap();
+            read_listing(&platform, tree, "Tree", &rules, measure, &mut |_, _| Ok(())).unwrap()
+        };
+        let listing = read(true);
+        let files: Vec<_> = listing.manifest.files().map(|file| file.path).collect();
+        assert_eq!(files, ["src/main.rs"]);
+        assert_eq!(listing.manifest.directories().collect::<Vec<_>>(), ["src"]);
+        let excluded = listing.excluded.unwrap();
+        assert_eq!((excluded.files, excluded.bytes, excluded.complete), (3, 9, true));
+        assert_eq!(excluded.rules.len(), 2);
+        assert!(read(false).excluded.is_none());
     }
 
     #[test]

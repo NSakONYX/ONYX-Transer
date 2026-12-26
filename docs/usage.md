@@ -29,12 +29,39 @@ The star in **Devices** marks a favorite. Favorites come first there and in **Tr
 
 - **Local name**: a name that only this computer shows. The name on the device stays visible in the profile.
 - **Priority of transfers to it**: the default for new transfers to the device.
-- **Folder** and **Subfolders**: where files from this device are saved, on request in a new folder for each day or month. This replaces the receive folder from **Settings**. The folder that you choose in a request still takes precedence.
+- **Folder** and **Subfolders**: where files from this device are saved, and whether they get [subfolders](#sort-received-files-into-subfolders). This replaces the receive folder from **Settings**. The folder that you choose in a request still takes precedence.
+- **Speed tests**: whether the device can run a [speed test](#check-a-connection-with-onyx-link) with this computer. The default is to ask you.
 - **Auto-Accept**: see [below](#accept-transfers-automatically).
 
 **New group** collects several devices under a name, for example *Office computers*. A device can be in several groups. Groups, names and profiles stay on this computer and belong to the verified identity of a device, not to its address. Deleting a group keeps its devices paired. **Remove trust** deletes the profile of the device, its Auto-Accept rule and its place in groups.
 
 You can drop files and folders on a device or a group in **Devices**. This only prepares the transfer in **Transfer**.
+
+## Check a connection with ONYX Link
+
+**ONYX Link** in the details of a paired device shows both devices, the connection between them and what is known about it. Opening it checks nothing by itself. **Check connection** connects to the device, verifies both identities and measures the response time. **Run connection test** also measures the speed in both directions.
+
+The other person has to allow a speed test within 45 seconds, unless they have chosen something else for your device. It sends random data for about five seconds in each direction. Nothing is saved on either device, and the test does not appear in the history. It is not possible during a transfer, and both sides can stop it.
+
+- **Upload** and **Download** are the speed of the encrypted connection of ONYX Transfer without storage. They are not the speed of your internet connection. A bandwidth limit from **Settings** applies to the test as well, and the view says so.
+- **Response time** is the time that a small message takes to the other device and back.
+- **Details** lists the version and the protocols of the other device, the negotiated protocol, the limits, the average, the highest speed and how steady the speed was.
+
+If the connection fails, ONYX Link shows what was observed and **possible explanations**. ONYX Transfer cannot see a firewall or an antivirus program, so it never claims that one of them is the cause.
+
+The test of **this computer** writes up to 256 MiB of temporary data to the receive folder, reads it back and calculates SHA-256. The data is deleted at the end, and no other file is touched. With both tests, the view estimates what probably limits a transfer. The speed of the storage of the other device is not known.
+
+**Export report** saves the results as text or JSON on this computer. Without **Include names, addresses and paths** the report contains only versions, results, limits and errors. It never contains keys, tokens or pairing codes.
+
+If you want to compare the results with other tools, follow the [LAN diagnostics](lan-diagnostics.md) (in Polish).
+
+## Ask for files
+
+**Request files** in the details of a paired device asks the person there to send you something, with a message if you like. They see the request, choose files or folders and send them, or decline. The files then arrive as a normal transfer, which you still have to accept.
+
+A request gives you no access to the other device. You cannot see its files or name one of them, and nothing is sent without a decision there. It stays open for 24 hours, also after a restart, and you can cancel it earlier. Up to five requests can be open for each device.
+
+If someone asks you, a notification appears and the request is shown under **Requests**. **Choose files** opens **Transfer** with this device as the only recipient. Both devices need a version that knows requests.
 
 ## Send files and folders
 
@@ -62,6 +89,14 @@ A folder is scanned when you add it and again when you send it. The list shows i
 
 The recipient accepts a folder once. If its name is already taken in the receive directory, the folder is saved with a number after the name. Nothing is ever merged or replaced. Both devices need a version of ONYX Transfer that supports folders.
 
+### Leave out files
+
+**Leave out files** excludes a part of the selected folders, for example `node_modules` or `*.log`. A rule can name folders, files, extensions or paths in the folder. A name applies at any depth, and one with a leading `/` only directly in the folder. `*` and `?` stand for characters, and `**` for any number of folders. Letter case does not matter.
+
+There are suggestions for Rust, Python, Node.js, .NET, Git data and caches. None of them is on by default. You can save your own rules as a preset.
+
+The list then shows the size of the whole folder, what is sent, how many files are left out, the rules that apply and how much is saved. The rules delete nothing, neither on your computer nor on the other one. When you resume a transfer or send it again, the same rules apply. The other device does not see them, and only gets a folder without these files.
+
 ### Smart Folder Update
 
 If the recipient already has an earlier version of a folder, select **Smart Folder Update** before you send it. Only new and changed files then cross the network.
@@ -80,6 +115,12 @@ Both devices need a version that supports Smart Folder Update. An older version 
 ### Interrupted transfers
 
 An interrupted transfer stays under **Partial transfers** for seven days. The sender can resume it, also after both apps have been restarted, and the recipient must accept it again. Saved data is checked before the transfer continues. A folder can be resumed only while its contents are unchanged. **Discard** deletes the saved data.
+
+## Transfer presets
+
+**Save as preset** in **Transfer** remembers the selected files and folders, the devices, the priority, Smart Folder Update and the rules for what is left out, under a name such as *Development backup*.
+
+Choosing a preset first shows a summary. It checks whether the sources still exist, whether the devices are paired and available, and whether they support what the preset needs. **Prepare transfer** then fills in the form. Nothing is sent before you select **Send**, and the recipient approves the transfer as always. A preset stores no contents, and it cannot choose a folder on the other device. Presets can be renamed, replaced and deleted.
 
 ## Pause and resume
 
@@ -109,11 +150,13 @@ The app receives files from paired devices while it is open. **Transfer** and **
 
 Several files that are sent together arrive as one request. It lists their names and sizes and the total size. **Accept all** and **Decline all** apply to the whole set. If the sender uses an older version, every file has its own request.
 
+You can also accept only some of the files. Clear the files that you do not want, and select **Accept selected**. The request shows the size of your choice, and only these files are transferred. The sender is told which files were not accepted. They do not appear as sent, neither there nor in the history. This needs a version that supports it on both devices. A folder can only be accepted as a whole.
+
 A request shows where the transfer will be saved. The default is the folder from the profile of the device or from **Settings**. **Change folder** selects another one for this transfer only and restarts the 60 seconds. A resumed transfer keeps its folder. Existing files are never replaced. If a file with the same name is already there, the request names it and you can accept the transfer only after you choose another folder. The receive folder can also be on an exFAT or FAT32 drive or a network share. FAT32 cannot store files of 4 GiB or more.
 
 After a file or folder has been received, **Open location** shows it in the file manager. The button is also in **History**. It never opens the file itself. If the file was moved or deleted, its folder opens instead and a note says so. Transfers from before this feature have no recorded location.
 
-While the window is minimized or in the background, a system notification announces each transfer or pairing request. It does not name the file or the device. Click it to open the request, then answer it in the app. Turn off **Notify me about incoming requests** in **Settings** to stop these notifications. A note under the setting tells you if your system blocks them.
+While the window is minimized or in the background, a system notification announces each transfer, pairing request, request for files and speed test. It does not name the file or the device. Click it to open the request, then answer it in the app. Turn off **Notify me about incoming requests** in **Settings** to stop these notifications. A note under the setting tells you if your system blocks them.
 
 ### Accept transfers automatically
 
@@ -128,6 +171,12 @@ You are still asked when:
 - the pairing was not confirmed by the other device.
 
 The request then says why Auto-Accept did not apply. **Allow incoming transfers** must be on, and all checks of names, paths, limits and checksums stay the same. Received files are never opened or run. Every automatically accepted transfer shows a notice with its folder, and **Turn off Auto-Accept** there or in the profile ends the rule at once.
+
+### Sort received files into subfolders
+
+**Subfolders** in **Settings** sorts new files by day, month, device, file type or a combination of them, for example `Galaxy-S24-Ultra/2026-12-26/Photos`. It is off by default, and a device can have its own choice in its profile. The request shows the resulting folder before you accept.
+
+The type depends on the file name: Photos, Videos, Audio, Documents, Archives and Other. Received folders stay complete and go to Folders. Files that you received earlier are never moved, and existing files are never replaced.
 
 ### Turn receiving off
 
@@ -160,6 +209,10 @@ On Linux the icon needs a desktop with a tray, such as KDE Plasma. GNOME needs a
 ## Transfer history
 
 **History** shows 50 transfers per page from the local SQLite database. Search matches file and folder names, device names, local names and addresses regardless of case. Filter by device, direction, status, type and date, and sort by date, size, name, device or duration. Select a name to see what was recorded: timestamps, duration, speeds, network data, how often the transfer was resumed, the result of a Smart Folder Update, the saved location, the error and the checksum. Values that an older version did not record are left out. The device name comes from the authenticated peer's trust entry at transfer time. Older records with only an address continue to show that address. Removing trust leaves the recorded history intact.
+
+The **Transfer Inspector** in the details of a transfer shows its stages with their times, for example scanning, waiting for approval, transferring and verifying. A stage that did not happen is not shown. Reading, hashing, network and writing run at the same time, so their times are listed separately and do not add up to the total. It also shows the time in the queue, the average and the highest speed, and how often the transfer was resumed.
+
+**Verify integrity** compares received files with the SHA-256 checksums from their transfer. It only reads them. The result is **Verified**, **Modified**, **Missing** or **Unable to verify**. For a folder, it lists changed and missing files and those that were added later. For folders from older versions there are no checksums to compare with. The app then says that it cannot verify them, instead of calculating new ones.
 
 **Send again** in the details of a sent transfer checks whether the file or folder still exists and whether it has changed, as far as this can be told. It then adds the source and the device to **Transfer**, where you can change both. Nothing is sent before you select **Send**. For transfers from older versions the source is unknown.
 

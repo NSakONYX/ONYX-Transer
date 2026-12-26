@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use onyx_engine::folder::exclusions::Rules;
 use onyx_mobile_core::app::{Config, Core, Document};
 use onyx_mobile_core::network::Ports;
 use onyx_mobile_core::testing::TestPlatform;
@@ -30,11 +31,23 @@ enum Command {
         folder: Option<PathBuf>,
         #[serde(default)]
         update: bool,
+        #[serde(default)]
+        exclusions: Rules,
+        /// Answers this request for files.
+        request: Option<String>,
     },
     Pause { id: String },
     Resume { id: String },
     Cancel { id: String },
-    Answer { id: u64, accept: bool },
+    Answer { id: u64, accept: bool, files: Option<Vec<u32>> },
+    CheckLink { fingerprint: String, #[serde(default)] test: bool },
+    CancelLink,
+    AnswerLink { id: String, accept: bool },
+    LinkReport { fingerprint: String, #[serde(default)] json: bool },
+    RequestFiles { fingerprint: String, #[serde(default)] text: String },
+    CancelRequest { id: String },
+    DeclineRequest { id: String },
+    Verify { id: String },
     RemoveDevice { fingerprint: String },
     Settings { settings: Value },
     Profile { fingerprint: String, profile: Value },
@@ -53,10 +66,11 @@ fn run(core: &Core, command: Command) -> Result<Value, String> {
             done(core.answer_pairing(&id, &action, code.as_deref()))
         }
         Command::PairingCode { id } => core.pairing_code(&id).map(Value::from),
-        Command::Send { fingerprint, files, folder, update } => {
+        Command::Send { fingerprint, files, folder, update, exclusions, request } => {
             let name = |path: &PathBuf| {
                 path.file_name().unwrap_or_default().to_string_lossy().into_owned()
             };
+            core.set_exclusions(exclusions)?;
             if let Some(folder) = folder {
                 core.add_folder(&folder.to_string_lossy(), &name(&folder))?;
                 let reading = || {
@@ -79,7 +93,11 @@ fn run(core: &Core, command: Command) -> Result<Value, String> {
                     })
                     .collect(),
             );
-            core.send(&fingerprint, update).map(|ids| json!(ids[0]))
+            let sent = match request {
+                Some(request) => core.answer_file_request(&request, update),
+                None => core.send(&[fingerprint], update),
+            };
+            sent.map(|ids| json!(ids[0]))
         }
         Command::Pause { id } => {
             core.pause(&id);
@@ -90,7 +108,22 @@ fn run(core: &Core, command: Command) -> Result<Value, String> {
             core.cancel(&id);
             Ok(Value::Null)
         }
-        Command::Answer { id, accept } => done(core.answer(id, accept)),
+        Command::Answer { id, accept, files } => done(core.answer(id, accept, files)),
+        Command::CheckLink { fingerprint, test } => done(core.check_link(&fingerprint, test)),
+        Command::CancelLink => {
+            core.cancel_link_check();
+            Ok(Value::Null)
+        }
+        Command::AnswerLink { id, accept } => done(core.answer_link_request(&id, accept)),
+        Command::LinkReport { fingerprint, json } => {
+            core.save_link_report(&fingerprint, json, true).map(|saved| json!(saved))
+        }
+        Command::RequestFiles { fingerprint, text } => {
+            done(core.request_files(&fingerprint, &text))
+        }
+        Command::CancelRequest { id } => done(core.cancel_file_request(&id)),
+        Command::DeclineRequest { id } => done(core.decline_file_request(&id)),
+        Command::Verify { id } => done(core.verify(&id)),
         Command::RemoveDevice { fingerprint } => done(core.remove_device(&fingerprint)),
         Command::Settings { settings } => {
             let settings = serde_json::from_value(settings).map_err(|error| error.to_string())?;
@@ -118,6 +151,8 @@ fn main() -> io::Result<()> {
         Config {
             data,
             device_name: "Test phone".to_owned(),
+            app_version: env!("CARGO_PKG_VERSION").to_owned(),
+            system: std::env::consts::OS.to_owned(),
             local: Ports::default(),
             remote: Ports::default(),
         },

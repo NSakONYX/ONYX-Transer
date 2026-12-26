@@ -5,9 +5,13 @@ import { useAction } from "../../hooks/useAction";
 import { backendApi } from "../../services/backend";
 import { formatBytes, formatDate, formatDuration, formatFilesDone, formatSpeed } from "../../services/format";
 import { directionLabels, elapsedSeconds, historyDevice, historyStatuses, historyType } from "../../services/history";
-import type { HistoryItem, HistorySource } from "../../types/backend";
+import { ruleSummary } from "../../services/exclusions";
+import { selectionNote } from "../../services/requests";
+import type { HistoryItem, HistorySource, Rules } from "../../types/backend";
 import { Dialog } from "./Dialog";
+import { IntegrityPanel } from "./IntegrityPanel";
 import { OpenLocation } from "./OpenLocation";
+import { StageBar } from "./StageBar";
 import { UpdateDetails } from "./UpdateDetails";
 
 export interface Resend {
@@ -15,6 +19,7 @@ export interface Resend {
   path: string | null;
   peerId: string | null;
   update: boolean;
+  exclusions: Rules | null;
 }
 
 /** Everything that was recorded about a transfer. Values that older versions did not measure are left out. */
@@ -35,7 +40,8 @@ export function HistoryDetails({ item, onResend, onClose }: {
   const device = historyDevice(item);
 
   function again(checked: HistorySource, withPath: boolean) {
-    onResend({ path: withPath ? checked.path : null, peerId: checked.peer_id, update: checked.mode === "update" });
+    onResend({ path: withPath ? checked.path : null, peerId: checked.peer_id, update: checked.mode === "update",
+      exclusions: checked.exclusions });
   }
 
   async function remove() {
@@ -61,12 +67,16 @@ export function HistoryDetails({ item, onResend, onClose }: {
         {item.average_bps !== null && <><dt>Average speed</dt><dd>{formatSpeed(item.average_bps)}</dd></>}
         {item.peak_bps !== null && <><dt>Highest speed</dt><dd>{formatSpeed(item.peak_bps)}</dd></>}
         {item.network_bytes !== null && <><dt>Network data</dt><dd>{formatBytes(item.network_bytes)}</dd></>}
+        {item.selection && <><dt>Chosen files</dt><dd>{selectionNote(item.selection, item.direction)}</dd></>}
+        {item.exclusions && <><dt>Left out</dt><dd>{ruleSummary(item.exclusions)}</dd></>}
         {item.mode === "update" && <UpdateDetails summary={item.update_summary} total={item.total_bytes} />}
         {item.location && <><dt>Saved to</dt><dd>{item.location}</dd></>}
         {item.source && <><dt>Sent from</dt><dd>{item.source}</dd></>}
         {item.file_count !== null && item.status === "completed" && <><dt>SHA-256</dt><dd>Verified for every file</dd></>}
         {item.sha256 && <><dt>SHA-256</dt><dd><code>{item.sha256}</code></dd></>}
       </dl>
+      {item.steps && <StageBar steps={item.steps} queued={item.queued_seconds} />}
+      {item.direction === "receive" && item.status === "completed" && <IntegrityPanel item={item} />}
       {source && (
         <div className="connection-result" role="status">
           <strong>{source.available ? "Ready to send again" : "The source is not available"}</strong>
