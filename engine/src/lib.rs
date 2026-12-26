@@ -21,6 +21,7 @@ pub mod host;
 pub mod pairing;
 pub mod progress;
 pub mod protocol;
+pub mod readiness;
 pub mod resume_store;
 pub mod resume_transfer;
 pub mod server;

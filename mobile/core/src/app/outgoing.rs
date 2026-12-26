@@ -2,7 +2,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
@@ -17,13 +17,14 @@ use onyx_engine::tls::Peer;
 use onyx_engine::transfer::{describe, is_interruption};
 use serde::{Deserialize, Serialize};
 
+use super::folders::{SelectedFolder, is_seekable, source_location};
+use super::queue::Obstacle;
 use super::{Core, Inner, Job, State};
-use crate::network::now;
 use crate::transfer::{
-    Direction, FileStatus, MAX_FILES, Status, Transfer, TransferFile, portable_name, unique_name,
+    Direction, FileStatus, Folder, MAX_FILES, Status, Transfer, TransferFile, portable_name,
+    unique_name,
 };
 
-const MAX_RUNNING: usize = 4;
 const REJECTED: &str = "Transfer rejected by receiver";
 
 thread_local! {
@@ -40,13 +41,24 @@ pub struct Document {
     pub bytes: Option<u64>,
 }
 
+/// A file or a folder that is ready to be sent.
 #[derive(Clone, Debug, Serialize)]
 pub struct SelectedFile {
     pub id: u64,
     pub name: String,
     pub bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder: Option<SelectedFolder>,
     #[serde(skip)]
-    uri: String,
+    pub(super) uri: String,
+}
+
+/// What could be prepared for sending something again.
+#[derive(Debug, Serialize)]
+pub struct Resent {
+    pub added: usize,
+    /// The user has to select these again.
+    pub missing: Vec<String>,
 }
 
 /// Why the work on a transfer has stopped.
@@ -76,14 +88,13 @@ impl Core {
                 refused += 1;
                 continue;
             }
-            let taken = |name: &str| {
-                let name = name.to_lowercase();
-                state.selection.iter().any(|file| file.name.to_lowercase() == name)
-            };
+            let name =
+                unique_name(&portable_name(&document.name), &|name| state.is_selected(name));
             let file = SelectedFile {
-                id: state.selection.last().map_or(0, |last| last.id + 1),
-                name: unique_name(&portable_name(&document.name), &taken),
+                id: state.next_selection(),
+                name,
                 bytes: document.bytes,
+                folder: None,
                 uri: document.uri,
             };
             state.selection.push(file);
@@ -102,12 +113,17 @@ impl Core {
         self.0.touch(&mut state);
         drop(state);
         let removed: Vec<SelectedFile> = removed;
+        for file in &removed {
+            self.0.forget_selected(file.id);
+        }
         self.0.release(removed.into_iter().map(|file| file.uri).collect());
     }
 
-    /// Offer the selected files to a paired device.
-    pub fn send(&self, fingerprint: &str) -> Result<String, String> {
-        let id = Inner::new_id().map_err(|error| error.to_string())?;
+    /// Offer the selection to a paired device. The files are one transfer, and every folder is
+    /// another one. An update sends only what an earlier copy of a folder lacks. Returns the
+    /// identifiers of the transfers.
+    pub fn send(&self, fingerprint: &str, update: bool) -> Result<Vec<String>, String> {
+        let mut ids = Vec::new();
         {
             let mut state = self.0.state();
             if state.selection.is_empty() {
@@ -116,33 +132,95 @@ impl Core {
             if !state.is_paired(fingerprint) {
                 return Err("Pair this device first.".to_owned());
             }
-            let files = std::mem::take(&mut state.selection)
-                .into_iter()
-                .map(|selected| TransferFile {
-                    source: Some(selected.uri),
-                    ..TransferFile::new(&selected.name, selected.bytes.unwrap_or_default())
-                })
-                .collect();
-            let transfer = Transfer {
-                id: id.clone(),
-                direction: Direction::Send,
-                peer_id: fingerprint.to_owned(),
-                peer_name: state.peer_name(fingerprint),
-                status: Status::Preparing,
-                message: None,
-                files,
-                created_at: now(),
-                finished_at: None,
-                speed: 0.0,
-                outcome: None,
-            };
-            state.transfers.insert(0, transfer);
+            for folder in state.selection.iter().filter_map(|item| item.folder.as_ref()) {
+                if folder.reading {
+                    return Err("Wait until the folder has been read.".to_owned());
+                }
+                if folder.error.is_some() {
+                    return Err("Remove the folder that cannot be read first.".to_owned());
+                }
+            }
+            let mut files = Vec::new();
+            let mut folders = Vec::new();
+            for selected in std::mem::take(&mut state.selection) {
+                let mut file =
+                    TransferFile::new(&selected.name, selected.bytes.unwrap_or_default());
+                file.source = Some(selected.uri);
+                match selected.folder {
+                    None => files.push(file),
+                    Some(folder) => {
+                        file.folder = Some(Folder {
+                            files: folder.files,
+                            skipped: folder.skipped,
+                            update,
+                            ..Folder::default()
+                        });
+                        folders.push((Some(selected.id), vec![file]));
+                    }
+                }
+            }
+            let files = (!files.is_empty()).then_some((None, files));
+            for (selected, files) in files.into_iter().chain(folders) {
+                let id = Inner::new_id().map_err(|error| error.to_string())?;
+                if let Some(selected) = selected {
+                    self.0.move_listing(selected, &id);
+                }
+                let name = state.peer_name(fingerprint);
+                let transfer =
+                    Transfer::new(id.clone(), Direction::Send, fingerprint, &name, files);
+                state.transfers.insert(0, transfer);
+                ids.push(id);
+            }
+            self.0.save_transfers(&state);
+            self.0.touch(&mut state);
         }
-        self.0.start_sending(&id);
-        Ok(id)
+        self.0.run_queue();
+        Ok(ids)
     }
 
-    /// Continue a transfer that was paused, interrupted or has failed.
+    /// Select what an earlier transfer has sent or received once more. Android may have ended
+    /// the access to it in the meantime.
+    pub fn resend(&self, id: &str) -> Result<Resent, String> {
+        let transfer = self.0.state().history.iter().find(|transfer| transfer.id == id).cloned();
+        let transfer = transfer.ok_or("This transfer is not in the history any more.")?;
+        let mut resent = Resent {
+            added: 0,
+            missing: Vec::new(),
+        };
+        let mut documents = Vec::new();
+        for file in transfer.files {
+            let sent = transfer.direction == Direction::Send;
+            let source = if sent { file.source } else { file.uri };
+            let available = match (source, &file.folder) {
+                (Some(tree), Some(_)) if sent => {
+                    let readable = self.0.platform.list_folder(&tree, None).is_ok();
+                    if readable && self.add_folder(&tree, &file.name).is_ok() {
+                        resent.added += 1;
+                        continue;
+                    }
+                    None
+                }
+                (Some(uri), None) => {
+                    self.0.platform.open_document(&uri).ok().map(|document| Document {
+                        bytes: document.metadata().ok().filter(fs::Metadata::is_file).map(|m| m.len()),
+                        name: file.name.clone(),
+                        uri,
+                    })
+                }
+                _ => None,
+            };
+            match available {
+                Some(document) => documents.push(document),
+                None => resent.missing.push(file.name),
+            }
+        }
+        let files = documents.len();
+        resent.added += files - self.add_files(documents);
+        Ok(resent)
+    }
+
+    /// Continue a transfer that was paused, interrupted or has failed, or do not let a queued
+    /// one wait for its next attempt.
     pub fn resume(&self, id: &str) -> Result<(), String> {
         {
             let mut state = self.0.state();
@@ -155,8 +233,22 @@ impl Core {
             if !paired.contains(&transfer.peer_id) {
                 return Err("This device is not paired any more.".to_owned());
             }
+            if state.jobs.contains_key(id) {
+                return Ok(());
+            }
+            state.retries.remove(id);
+            self.0.platform.withdraw(&format!("transfer:{id}"));
+            if let Some(transfer) = state.transfer(id) {
+                transfer.status = Status::Queued;
+                transfer.wait = None;
+                transfer.message = None;
+                transfer.outcome = None;
+                transfer.attempts = 0;
+            }
+            self.0.save_transfers(&state);
+            self.0.touch(&mut state);
         }
-        self.0.start_sending(id);
+        self.0.run_queue();
         Ok(())
     }
 
@@ -204,6 +296,7 @@ impl Core {
         if !transfer.status.is_running() {
             drop(state);
             self.0.give_up(id);
+            self.0.platform.withdraw(&format!("transfer:{id}"));
             return;
         }
         transfer.status = Status::Cancelling;
@@ -244,35 +337,37 @@ impl TransferFile {
         self.status = FileStatus::Pending;
         self.transferred = 0;
         self.resume_key = None;
+        if let Some(folder) = &mut self.folder {
+            folder.files_done = 0;
+        }
     }
 }
 
 impl Inner {
-    fn start_sending(self: &Arc<Self>, id: &str) {
+    /// Work on a transfer that has left the queue.
+    pub(super) fn start_sending(self: &Arc<Self>, id: &str) {
         let mut state = self.state();
         if state.jobs.contains_key(id) {
             return;
         }
-        let full = state.jobs.len() >= MAX_RUNNING;
-        if let Some(transfer) = state.transfer(id) {
-            transfer.message = None;
-            transfer.outcome = None;
-            transfer.status = Status::Preparing;
-            if full {
-                transfer.status = Status::Failed;
-                transfer.message =
-                    Some("Wait until another transfer has finished, then try again.".to_owned());
-            }
+        let Some(transfer) = state.transfer(id) else {
+            return;
+        };
+        if transfer.status != Status::Queued {
+            return;
         }
-        if !full {
-            state.jobs.insert(id.to_owned(), Job::default());
-        }
+        transfer.message = None;
+        transfer.outcome = None;
+        transfer.wait = None;
+        transfer.status = Status::Preparing;
+        let job = Job {
+            automatic: transfer.attempts > 0,
+            ..Job::default()
+        };
+        state.jobs.insert(id.to_owned(), job);
         self.save_transfers(&state);
         self.touch(&mut state);
         drop(state);
-        if full {
-            return;
-        }
         let inner = Arc::clone(self);
         let transfer = id.to_owned();
         let started = thread::Builder::new().name("onyx-send".to_owned()).spawn(move || {
@@ -315,6 +410,7 @@ impl Inner {
         };
         let peer = self.trust.peer(&fingerprint)?;
         let address = address.ok_or_else(|| {
+            self.obstructed(Obstacle::Unreachable);
             io::Error::new(
                 io::ErrorKind::NotFound,
                 "The device has not been found in this network. Open ONYX Transfer there, or connect by its IP address.",
@@ -328,6 +424,11 @@ impl Inner {
             // Without its saved state, the file can only be sent from the beginning.
             if !is_saved(&key) && self.restart_file(id, &key) && result.is_err() {
                 self.check(id)?;
+                if self.state().jobs.get(id).is_some_and(|job| job.automatic) {
+                    // Whoever has cancelled it there must not be asked again and again.
+                    let error = "The other device does not continue this transfer.";
+                    return Err(io::Error::other(error).into());
+                }
                 continue;
             }
             result?;
@@ -340,6 +441,20 @@ impl Inner {
         let sources = {
             let mut state = self.state();
             let transfer = state.transfer(id).ok_or(Stop::Requested)?;
+            if let Some(TransferFile { status, folder: Some(folder), .. }) =
+                transfer.files.first()
+            {
+                let (done, update) = (*status == FileStatus::Done, folder.update);
+                drop(state);
+                if done {
+                    return Ok(());
+                }
+                self.check(id)?;
+                let location = self.source_location(id, 0);
+                let location = location.to_str().ok_or(io::ErrorKind::InvalidInput);
+                client::send_folder(address, peer, location.map_err(io::Error::from)?, update)?;
+                return self.check(id);
+            }
             let pending = transfer.files.iter().enumerate().filter(|(_, file)| {
                 !matches!(file.status, FileStatus::Done | FileStatus::Partial)
             });
@@ -393,7 +508,7 @@ impl Inner {
             let file = self.state().transfer(id).map(|transfer| transfer.files[index].clone());
             let file = file.ok_or(Stop::Requested)?;
             let copied = file.copy.as_deref().is_some_and(Path::is_file);
-            if file.status == FileStatus::Done || copied {
+            if file.status == FileStatus::Done || copied || file.folder.is_some() {
                 continue;
             }
             let uri = file.source.as_deref().unwrap_or_default();
@@ -401,15 +516,12 @@ impl Inner {
                 io::Error::new(error.kind(), format!("“{}” cannot be read: {error}", file.name))
             })?;
             // The engine reads every file twice, first for its checksum.
-            let (bytes, copy) = match document.metadata() {
-                Ok(properties) if properties.is_file() && document.rewind().is_ok() => {
-                    (properties.len(), None)
-                }
-                _ => {
-                    let path = self.outbox.join(id).join(index.to_string());
-                    let bytes = self.copy_document(id, &mut document, &path, file.bytes)?;
-                    (bytes, Some(path))
-                }
+            let (bytes, copy) = if is_seekable(&mut document) {
+                (document.metadata()?.len(), None)
+            } else {
+                let path = self.outbox.join(id).join(index.to_string());
+                let bytes = self.copy_document(id, &mut document, &path, file.bytes)?;
+                (bytes, Some(path))
             };
             if file.status == FileStatus::Partial && bytes != file.bytes {
                 return Err(io::Error::new(
@@ -464,41 +576,70 @@ impl Inner {
 
     /// The engine knows a source only by this path, which does not exist.
     fn source_location(&self, id: &str, index: usize) -> PathBuf {
-        self.config.data.join("sources").join(id).join(index.to_string())
+        source_location(&self.config.data, id, index)
     }
 
-    pub(super) fn open_source(&self, location: &Path) -> io::Result<File> {
+    /// Find the transfer and the file for such a path.
+    pub(super) fn source(&self, location: &Path) -> io::Result<(String, TransferFile)> {
         let missing = || io::Error::from(io::ErrorKind::NotFound);
         let part = |path: &Path| path.file_name().and_then(|name| name.to_str()).map(str::to_owned);
         let index: usize = part(location).and_then(|name| name.parse().ok()).ok_or_else(missing)?;
         let id = location.parent().and_then(part).ok_or_else(missing)?;
-        let (source, copy) = {
-            let mut state = self.state();
-            let file = state.transfer(&id).and_then(|transfer| transfer.files.get(index));
-            file.map(|file| (file.source.clone(), file.copy.clone())).ok_or_else(missing)?
-        };
-        match copy {
-            Some(path) => File::open(path),
-            None => self.platform.open_document(&source.ok_or_else(missing)?),
+        let mut state = self.state();
+        let file = state.transfer(&id).and_then(|transfer| transfer.files.get(index)).cloned();
+        file.map(|file| (id, file)).ok_or_else(missing)
+    }
+
+    pub(super) fn open_source(&self, location: &Path) -> io::Result<File> {
+        let (_, file) = self.source(location)?;
+        match (file.copy, file.source) {
+            (Some(path), _) => File::open(path),
+            (None, Some(uri)) => self.platform.open_document(&uri),
+            _ => Err(io::ErrorKind::NotFound.into()),
+        }
+    }
+
+    /// The transfer of this thread has met something that waiting can solve.
+    fn obstructed(&self, obstacle: Obstacle) {
+        if let Some(id) = CURRENT.with_borrow(Clone::clone)
+            && let Some(job) = self.state().jobs.get_mut(&id)
+        {
+            job.obstacle = Some(obstacle);
+        }
+    }
+
+    /// The engine could not even offer anything.
+    pub(super) fn not_offered(&self, context: &str) {
+        match context {
+            "connect" => self.obstructed(Obstacle::Unreachable),
+            "busy" => self.obstructed(Obstacle::Busy),
+            _ => {}
         }
     }
 
     fn finish_sending(self: &Arc<Self>, id: &str, result: Result<(), Stop>) {
+        self.forget_listing(id);
         let mut state = self.state();
         let job = state.jobs.remove(id).unwrap_or_default();
+        state.meters.remove(id);
         let Some(transfer) = state.transfer(id) else {
             return;
         };
+        let mut abandoned = Vec::new();
         for file in &mut transfer.files {
             match file.status {
                 FileStatus::Active if file.resume_key.as_deref().is_some_and(is_saved) => {
                     file.status = FileStatus::Partial;
                 }
-                FileStatus::Active | FileStatus::Failed => file.start_over(),
+                FileStatus::Active | FileStatus::Failed => {
+                    abandoned.extend(file.resume_key.clone());
+                    file.start_over();
+                }
                 _ => {}
             }
         }
         transfer.speed = 0.0;
+        transfer.phase = None;
         let partial = transfer.has(FileStatus::Partial);
         let (status, message) = if transfer.is_complete() {
             (Status::Completed, None)
@@ -512,34 +653,39 @@ impl Inner {
                     Some("The other device declined the transfer or could not save the files.".to_owned()),
                 ),
                 Err(Stop::Error(error)) => {
-                    let status = if is_interruption(&error) || partial {
-                        Status::Interrupted
-                    } else {
-                        Status::Failed
+                    let interrupted = is_interruption(&error);
+                    let lost = interrupted.then_some(Obstacle::Interrupted);
+                    let status = match job.obstacle.or(lost) {
+                        Some(obstacle) if state.retry(id, obstacle, job.moved) => Status::Queued,
+                        _ if interrupted || partial => Status::Interrupted,
+                        _ => Status::Failed,
                     };
                     (status, Some(describe(&error)))
                 }
             }
         };
+        let Some(transfer) = state.transfer(id) else {
+            return;
+        };
         transfer.status = status;
         transfer.message = message;
-        let (peer, title) = (transfer.peer_name.clone(), transfer.title());
+        let notice = transfer.notice_of_end();
         self.save_transfers(&state);
         self.touch(&mut state);
         drop(state);
 
-        match status {
-            Status::Completed => {
-                self.notify_hidden(&format!("Sent to {peer}"), &title);
+        for key in abandoned {
+            if let Err(error) = discard(&key) {
+                eprintln!("Could not discard a partial transfer: {error}");
             }
-            Status::Interrupted | Status::Failed | Status::Declined => {
-                self.notify_hidden(&format!("Not sent to {peer}"), &title);
-            }
-            _ => {}
+        }
+        if let Some(notice) = notice {
+            self.notify_hidden(&notice);
         }
         if matches!(status, Status::Completed | Status::Cancelled | Status::Declined) {
             self.give_up(id);
         }
+        self.run_queue();
     }
 
     /// Delete everything that is only needed to continue a transfer, and move it to the
@@ -553,9 +699,13 @@ impl Inner {
             return;
         }
         let mut transfer = state.transfers.remove(position);
-        if matches!(transfer.status, Status::Paused | Status::Interrupted | Status::Unsaved) {
-            transfer.status = Status::Cancelled;
-        }
+        transfer.status = match transfer.status {
+            Status::Queued | Status::Paused | Status::Unsaved => Status::Cancelled,
+            Status::Interrupted => Status::Failed,
+            status => status,
+        };
+        state.retries.remove(id);
+        state.meters.remove(id);
         let files = transfer.files.clone();
         self.archive(&mut state, transfer);
         self.save_transfers(&state);
@@ -572,18 +722,21 @@ impl Inner {
                 let _ = fs::remove_dir_all(directory);
             }
         }
+        self.forget_listing(id);
         let _ = fs::remove_dir_all(self.outbox.join(id));
         self.release(files.into_iter().filter_map(|file| file.source).collect());
     }
 
     /// Give up the access to documents that nothing uses any more.
-    fn release(&self, uris: Vec<String>) {
+    pub(super) fn release(&self, uris: Vec<String>) {
         for uri in uris {
             let used = {
                 let state = self.state();
-                let sources = state.transfers.iter().flat_map(|transfer| &transfer.files);
+                let transfers = state.transfers.iter().chain(&state.history);
+                let mut sources = transfers.flat_map(|transfer| &transfer.files);
                 state.selection.iter().any(|file| file.uri == uri)
-                    || sources.filter_map(|file| file.source.as_ref()).any(|other| *other == uri)
+                    || sources.any(|file| file.source.as_ref() == Some(&uri))
+                    || state.saves_to(&uri)
             };
             if !used {
                 self.platform.release_document(&uri);
@@ -661,7 +814,7 @@ fn discard(key: &str) -> io::Result<()> {
     let store = Store::open()?;
     let entry = store.wait_for_entry(key)?;
     match entry.load() {
-        Ok(metadata) => entry.discard(&metadata),
+        Ok(metadata) => entry.remove(&metadata),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
     }

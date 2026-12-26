@@ -28,6 +28,7 @@ use crate::folder_staging::{
     Failure, Staging, available_name, native, recover_publication, require_space,
 };
 use crate::folder_update::{ordered, read_reused, receive_hashes, report, send_hashes};
+use crate::host;
 use crate::progress::{PhaseProgress, TransferProgress};
 use crate::protocol::{
     ResumeHeader, TransferStatus, expect_status, folder_confirmed, receive_position,
@@ -178,7 +179,7 @@ fn send(
             && position.offset != 0
         {
             let mut source = open_source(&metadata.location, file)?;
-            let hasher = hash_prefix(&mut source, position.offset, || session.check())?;
+            let hasher = hash_prefix(&mut source.file, position.offset, || session.check())?;
             if digest(&hasher) != position.prefix_sha256 {
                 let _ = send_status(stream, TransferStatus::InvalidPartial);
                 unavailable = resume;
@@ -217,7 +218,7 @@ fn send(
                     None => (open_source(&metadata.location, file)?, Sha256::new(), 0),
                 };
                 copy_file(
-                    &mut source,
+                    &mut source.file,
                     &mut writer,
                     &mut progress,
                     &mut hasher,
@@ -225,13 +226,13 @@ fn send(
                     |_, _| session.check(),
                 )
                 .map_err(|error| {
-                    if is_unchanged(&source, file) {
+                    if source.is_unchanged() {
                         error
                     } else {
                         changed(file)
                     }
                 })?;
-                if source.read(&mut [0_u8; 1])? != 0 || !is_unchanged(&source, file) {
+                if source.file.read(&mut [0_u8; 1])? != 0 || !source.is_unchanged() {
                     return Err(changed(file));
                 }
                 let sha256 = digest(&hasher);
@@ -355,6 +356,9 @@ fn new_state(manifest: &Manifest, update: bool) -> FolderState {
 }
 
 fn read_source(path: &Path, session: &Session) -> io::Result<(PathBuf, Manifest)> {
+    if let Some(manifest) = host::read_folder(path, &mut || session.check()) {
+        return Ok((path.to_owned(), manifest?));
+    }
     let scan = scan::scan(path, || session.check())?;
     if let Some(manifest) = scan.manifest {
         return Ok((scan.location, manifest));
@@ -387,15 +391,42 @@ fn read_same_source(metadata: &Metadata, session: &Session) -> io::Result<Manife
     Ok(manifest)
 }
 
+/// An open file of the folder that is sent.
+pub struct Source {
+    pub file: File,
+    size: u64,
+    modified: i64,
+}
+
+impl Source {
+    pub fn is_unchanged(&self) -> bool {
+        self.file.metadata().is_ok_and(|metadata| {
+            metadata.is_file()
+                && metadata.len() == self.size
+                && scan::modified(&metadata) == self.modified
+        })
+    }
+}
+
 /// Open a source file if it is still the one in the manifest.
-pub fn open_source(root: &Path, file: &folder::File<'_>) -> io::Result<File> {
-    let path = native(root, file.path);
+pub fn open_source(root: &Path, file: &folder::File<'_>) -> io::Result<Source> {
     let cannot_open = |error: io::Error| {
         io::Error::new(
             error.kind(),
             format!("Cannot open “{}”: {error}", file.path),
         )
     };
+    if let Some(opened) = host::open_folder_file(root, file) {
+        let opened = opened.map_err(cannot_open)?;
+        let source = Source {
+            size: file.size,
+            // The program that owns the folder can tell another time than the system.
+            modified: scan::modified(&opened.metadata()?),
+            file: opened,
+        };
+        return if source.is_unchanged() { Ok(source) } else { Err(changed(file)) };
+    }
+    let path = native(root, file.path);
     if !fs::symlink_metadata(&path).map_err(cannot_open)?.is_file() {
         return Err(changed(file));
     }
@@ -407,19 +438,15 @@ pub fn open_source(root: &Path, file: &folder::File<'_>) -> io::Result<File> {
         &mut options,
         libc::O_NOFOLLOW | libc::O_NONBLOCK,
     );
-    let source = options.open(&path).map_err(cannot_open)?;
-    if !is_unchanged(&source, file) {
+    let source = Source {
+        file: options.open(&path).map_err(cannot_open)?,
+        size: file.size,
+        modified: file.modified,
+    };
+    if !source.is_unchanged() {
         return Err(changed(file));
     }
     Ok(source)
-}
-
-pub fn is_unchanged(source: &File, file: &folder::File<'_>) -> bool {
-    source.metadata().is_ok_and(|metadata| {
-        metadata.is_file()
-            && metadata.len() == file.size
-            && scan::modified(&metadata) == file.modified
-    })
 }
 
 pub fn changed(file: &folder::File<'_>) -> io::Error {
@@ -635,7 +662,8 @@ pub fn receive_folder(
         let mut heartbeat = Heartbeat::new(stream, session);
         let mut beat = || heartbeat.beat();
         PhaseProgress::new(info, "verifying", 0);
-        staging.verify(&mut beat)?;
+        let digests = staging.verify(&mut beat)?;
+        host::folder_verified(staging.directory(), &manifest, &digests)?;
         staging.publish(session, &mut beat, &mut published)
     })();
 

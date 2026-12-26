@@ -1,6 +1,6 @@
 //! The private directory where an incoming folder is put together. The folder
 //! appears under its own name only after all of its contents have been verified.
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -589,8 +589,11 @@ impl<'a> Staging<'a> {
     }
 
     /// Read the whole folder again. A damaged file is received once more when the
-    /// transfer is resumed.
-    pub fn verify(&mut self, beat: &mut dyn FnMut() -> io::Result<()>) -> Result<(), Failure> {
+    /// transfer is resumed. Returns the digests of the files in the order of the manifest.
+    pub fn verify(
+        &mut self,
+        beat: &mut dyn FnMut() -> io::Result<()>,
+    ) -> Result<Vec<Hash>, Failure> {
         for path in self.manifest.directories() {
             require_directory(&native(&self.contents, path))?;
         }
@@ -599,7 +602,18 @@ impl<'a> Staging<'a> {
             self.roll_back(intact, 0)?;
             return Err(Failure::invalid_partial());
         }
-        Ok(())
+        let mut saved = Vec::new();
+        self.entry.open_hashes()?.read_to_end(&mut saved)?;
+        let (saved, _) = saved.as_chunks::<32>();
+        // Copies from an earlier version were transmitted first.
+        let found: HashMap<_, _> =
+            self.files.iter().zip(saved).map(|(file, hash)| (file.path, *hash)).collect();
+        Ok(self.manifest.files().filter_map(|file| found.get(file.path).copied()).collect())
+    }
+
+    /// The directory in which the folder will appear.
+    pub fn directory(&self) -> &Path {
+        &self.metadata.location
     }
 
     /// Move the verified folder to its own name, which never replaces anything.
@@ -872,13 +886,16 @@ pub fn require_space(directory: &Path, manifest: &Manifest, saved: u64) -> Resul
     require_bytes(directory, (directories + files).saturating_sub(saved))
 }
 
+/// The free space for a directory, which does not have to exist yet. Returns nothing if
+/// the system does not know it.
+pub fn available_bytes(directory: &Path) -> Option<u64> {
+    let existing = directory.ancestors().find(|path| path.is_dir())?;
+    available_space(existing).ok()
+}
+
 /// Check the space for a number of bytes.
 pub fn require_bytes(directory: &Path, needed: u64) -> Result<(), Failure> {
-    let Some(available) = directory
-        .ancestors()
-        .find(|path| path.is_dir())
-        .and_then(|path| available_space(path).ok())
-    else {
+    let Some(available) = available_bytes(directory) else {
         return Ok(());
     };
     if needed > available {

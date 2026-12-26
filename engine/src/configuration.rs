@@ -41,3 +41,10 @@ pub fn replace(configuration: Configuration) {
     bandwidth::set_limit(configuration.bandwidth_limit);
     *lock() = configuration;
 }
+
+/// For a program that sends and receives in one process. The limit in the configuration
+/// is the one for receiving.
+pub fn replace_with_send_limit(configuration: Configuration, send_limit: Option<u64>) {
+    bandwidth::set_limits(send_limit, configuration.bandwidth_limit);
+    *lock() = configuration;
+}

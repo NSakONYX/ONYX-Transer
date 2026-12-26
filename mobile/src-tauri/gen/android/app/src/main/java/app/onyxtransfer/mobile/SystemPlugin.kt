@@ -4,15 +4,19 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.DownloadManager
+import android.app.NotificationManager
 import android.content.ActivityNotFoundException
 import android.content.ClipData
+import android.content.ComponentName
+import android.content.ContentResolver
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
 import android.provider.DocumentsContract
 import android.provider.Settings
 import android.util.Base64
-import android.webkit.WebView
+import android.view.HapticFeedbackConstants
 import androidx.activity.result.ActivityResult
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.IntentCompat
@@ -26,6 +30,7 @@ import app.tauri.annotation.PermissionCallback
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Channel
 import app.tauri.plugin.Invoke
+import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import java.util.concurrent.Executors
@@ -51,6 +56,24 @@ class PickArgs {
 }
 
 @InvokeArg
+class PickFolderArgs {
+  /** The folder is sent. Otherwise, received files are saved in it. */
+  var send = false
+}
+
+@InvokeArg
+class NodeArgs {
+  lateinit var tree: String
+  var id: String? = null
+}
+
+@InvokeArg
+class EntryArgs {
+  lateinit var folder: String
+  lateinit var path: String
+}
+
+@InvokeArg
 class SaveTargetArgs {
   lateinit var kind: String
   var uri: String? = null
@@ -69,8 +92,20 @@ class ExportArgs {
 }
 
 @InvokeArg
+class NamesArgs {
+  lateinit var target: SaveTargetArgs
+  lateinit var names: List<String>
+}
+
+@InvokeArg
 class TargetArgs {
   lateinit var target: SaveTargetArgs
+}
+
+@InvokeArg
+class ActionArgs {
+  lateinit var id: String
+  lateinit var label: String
 }
 
 @InvokeArg
@@ -78,8 +113,33 @@ class ContentArgs {
   lateinit var title: String
   lateinit var text: String
   var percent: Int? = null
+  var busy = false
+  var actions: List<ActionArgs> = emptyList()
 
-  fun content() = Content(title, text, percent)
+  fun content() = Content(title, text, percent, busy, actions.map { NoticeAction(it.id, it.label) })
+}
+
+@InvokeArg
+class NoticeArgs {
+  lateinit var key: String
+  lateinit var kind: String
+  lateinit var open: String
+  lateinit var content: ContentArgs
+}
+
+@InvokeArg
+class KeyArgs {
+  lateinit var key: String
+}
+
+@InvokeArg
+class PageArgs {
+  lateinit var page: String
+}
+
+@InvokeArg
+class HapticArgs {
+  lateinit var kind: String
 }
 
 @InvokeArg
@@ -101,7 +161,7 @@ class WatchArgs {
 @TauriPlugin(
   permissions = [Permission(strings = [Manifest.permission.POST_NOTIFICATIONS], alias = "notifications")]
 )
-class SystemPlugin(private val activity: Activity) : Plugin(activity) {
+class SystemPlugin(private var activity: Activity) : Plugin(activity) {
   private val context = activity.applicationContext
   private val documents = Documents(context)
   private val network = LocalNetwork(context) { report("network") }
@@ -112,8 +172,10 @@ class SystemPlugin(private val activity: Activity) : Plugin(activity) {
   private var choosing = false
   private var light = false
 
-  override fun load(webView: WebView) {
+  init {
+    current = this
     Notifications.createChannels(context)
+    Bridge(this).connect()
   }
 
   private fun report(type: String, change: JSObject.() -> Unit = {}) {
@@ -181,6 +243,11 @@ class SystemPlugin(private val activity: Activity) : Plugin(activity) {
 
   override fun onResume(activity: AppCompatActivity) {
     choosing = false
+    if (this.activity !== activity) {
+      // The user had removed the app from the recent apps while it was working.
+      this.activity = activity
+      take(activity.intent)
+    }
     colorBars()
     Notifications.clear(context)
     network.listen(true)
@@ -194,12 +261,27 @@ class SystemPlugin(private val activity: Activity) : Plugin(activity) {
     }
   }
 
+  override fun onDestroy(activity: AppCompatActivity) {
+    // The answer of the other app cannot arrive any more.
+    if (choosing && this.activity === activity) {
+      choosing = false
+      onStop(activity)
+    }
+  }
+
   // Sharing
 
   override fun onNewIntent(intent: Intent) = take(intent)
 
-  /** Take what another app shares. The user still has to choose a device and to confirm. */
+  /**
+   * Take what another app shares, or what a notification leads to. The user still has to choose a
+   * device and to confirm.
+   */
   private fun take(intent: Intent) {
+    intent.getStringExtra(Notifications.EXTRA_OPEN)?.let { target ->
+      intent.removeExtra(Notifications.EXTRA_OPEN)
+      report("open") { put("target", target) }
+    }
     val shared = when (intent.action) {
       Intent.ACTION_SEND ->
         listOfNotNull(IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java))
@@ -214,7 +296,10 @@ class SystemPlugin(private val activity: Activity) : Plugin(activity) {
     if (repeated) return
     background.execute {
       val described = documents.describe(shared)
-      report("shared") { put("documents", described) }
+      report("shared") {
+        put("documents", described)
+        put("denied", shared.distinct().size - described.length())
+      }
     }
   }
 
@@ -263,11 +348,13 @@ class SystemPlugin(private val activity: Activity) : Plugin(activity) {
 
   @ActivityCallback
   fun folderPicked(invoke: Invoke, result: ActivityResult) {
+    val send = invoke.parseArgs(PickFolderArgs::class.java).send
     val tree = result.data?.data
     work(invoke) {
       JSObject().apply {
         if (tree != null) {
-          documents.keepFolder(tree)
+          // What is sent is only read.
+          if (send) documents.keepAccess(listOf(tree)) else documents.keepFolder(tree)
           put("uri", tree.toString())
           documents.folderName(tree)?.let { put("label", it) }
         }
@@ -327,6 +414,74 @@ class SystemPlugin(private val activity: Activity) : Plugin(activity) {
     }
   }
 
+  // Folders
+
+  @Command
+  fun listFolder(invoke: Invoke) {
+    val args = invoke.parseArgs(NodeArgs::class.java)
+    work(invoke) { JSObject().put("nodes", documents.list(Uri.parse(args.tree), args.id)) }
+  }
+
+  @Command
+  fun openNode(invoke: Invoke) {
+    val args = invoke.parseArgs(NodeArgs::class.java)
+    val tree = Uri.parse(args.tree)
+    work(invoke) { openedFile(tree, documents.openNode(tree, args.id!!)) }
+  }
+
+  @Command
+  fun beginFolder(invoke: Invoke) {
+    val args = invoke.parseArgs(ExportArgs::class.java)
+    work(invoke) { documents.beginFolder(args.target, args.name) }
+  }
+
+  @Command
+  fun addDirectory(invoke: Invoke) {
+    val args = invoke.parseArgs(EntryArgs::class.java)
+    work(invoke) {
+      documents.addDirectory(args.folder, args.path)
+      null
+    }
+  }
+
+  @Command
+  fun addFile(invoke: Invoke) {
+    val args = invoke.parseArgs(EntryArgs::class.java)
+    work(invoke) {
+      val (uri, descriptor) = documents.addFile(args.folder, args.path)
+      openedFile(uri, descriptor)
+    }
+  }
+
+  @Command
+  fun finishFolder(invoke: Invoke) {
+    val args = invoke.parseArgs(ExportArgs::class.java)
+    work(invoke) {
+      val (uri, name) = documents.finishFolder(args.target, Uri.parse(args.uri), args.name)
+      JSObject().apply {
+        put("uri", uri.toString())
+        put("name", name)
+      }
+    }
+  }
+
+  @Command
+  fun discardFolder(invoke: Invoke) {
+    val uri = Uri.parse(invoke.parseArgs(UriArgs::class.java).uri)
+    work(invoke) {
+      documents.discardFolder(uri)
+      null
+    }
+  }
+
+  @Command
+  fun takenNames(invoke: Invoke) {
+    val args = invoke.parseArgs(NamesArgs::class.java)
+    work(invoke) { JSObject().put("names", JSArray(documents.takenNames(args.target, args.names))) }
+  }
+
+  // Other apps
+
   private fun present(invoke: Invoke, intent: Intent, missing: String) {
     try {
       activity.startActivity(intent)
@@ -367,22 +522,39 @@ class SystemPlugin(private val activity: Activity) : Plugin(activity) {
       uris.drop(1).forEach { addItem(ClipData.Item(it)) }
     }
     intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-    present(invoke, Intent.createChooser(intent, null), "No app on this phone can take these files.")
+    val chooser = Intent.createChooser(intent, null)
+      .putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, arrayOf(ComponentName(context, MainActivity::class.java)))
+    present(invoke, chooser, "No app on this phone can take these files.")
   }
 
   @Command
   fun showSaved(invoke: Invoke) {
     val target = invoke.parseArgs(TargetArgs::class.java).target
-    val intent = if (target.isDownloads) {
-      Intent(DownloadManager.ACTION_VIEW_DOWNLOADS)
-    } else {
-      val tree = target.folder()
-      val folder = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
-      Intent(Intent.ACTION_VIEW)
-        .setDataAndType(folder, DocumentsContract.Document.MIME_TYPE_DIR)
-        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-    }
+    val intent = if (target.isDownloads) downloads() else folderIntent(target.folder())
     present(invoke, intent, "No app on this phone can show this folder.")
+  }
+
+  private fun downloads() = Intent(DownloadManager.ACTION_VIEW_DOWNLOADS)
+
+  private fun folderIntent(uri: Uri): Intent {
+    val document = documents.folderDocument(uri)
+    val intent = Intent(Intent.ACTION_VIEW).setDataAndType(document, DocumentsContract.Document.MIME_TYPE_DIR)
+    // The app only knows the path of a folder in the downloads and cannot grant access to it.
+    if (uri.scheme == ContentResolver.SCHEME_CONTENT) intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    return intent
+  }
+
+  /** Show a received folder in a file manager. */
+  @Command
+  fun showFolder(invoke: Invoke) {
+    val uri = Uri.parse(invoke.parseArgs(UriArgs::class.java).uri)
+    if (!documents.folderExists(uri)) return invoke.reject("This folder has been moved or deleted.")
+    try {
+      activity.startActivity(folderIntent(uri))
+      invoke.resolve()
+    } catch (_: Exception) {
+      present(invoke, downloads(), "No app on this phone can show this folder.")
+    }
   }
 
   // Identity
@@ -408,7 +580,7 @@ class SystemPlugin(private val activity: Activity) : Plugin(activity) {
   @Command
   fun setActivity(invoke: Invoke) {
     val content = invoke.parseArgs(ActivityArgs::class.java).content?.content()
-    activity.runOnUiThread {
+    context.mainExecutor.execute {
       try {
         TransferService.update(context, content)
         invoke.resolve()
@@ -420,7 +592,64 @@ class SystemPlugin(private val activity: Activity) : Plugin(activity) {
 
   @Command
   fun notify(invoke: Invoke) {
-    Notifications.show(context, invoke.parseArgs(ContentArgs::class.java).content())
+    val args = invoke.parseArgs(NoticeArgs::class.java)
+    Notifications.show(context, args.key, args.kind, args.content.content(), args.open)
+    invoke.resolve()
+  }
+
+  @Command
+  fun withdraw(invoke: Invoke) {
+    Notifications.withdraw(context, invoke.parseArgs(KeyArgs::class.java).key)
+    invoke.resolve()
+  }
+
+  @Command
+  fun conditions(invoke: Invoke) {
+    val power = context.getSystemService(PowerManager::class.java)
+    val heat = power.currentThermalStatus
+    invoke.resolve(JSObject().apply {
+      put("heat", when {
+        heat >= PowerManager.THERMAL_STATUS_CRITICAL -> "critical"
+        heat >= PowerManager.THERMAL_STATUS_SEVERE -> "hot"
+        else -> "normal"
+      })
+      put("savesPower", power.isPowerSaveMode)
+    })
+  }
+
+  /** What decides whether the app works in the background. */
+  @Command
+  fun background(invoke: Invoke) {
+    val power = context.getSystemService(PowerManager::class.java)
+    val notifications = context.getSystemService(NotificationManager::class.java)
+    invoke.resolve(JSObject().apply {
+      put("notifications", notifications.areNotificationsEnabled())
+      put("unrestricted", power.isIgnoringBatteryOptimizations(context.packageName))
+    })
+  }
+
+  @Command
+  fun openSystemSettings(invoke: Invoke) {
+    val intent = if (invoke.parseArgs(PageArgs::class.java).page == "battery") {
+      // The user decides there. The app does not ask for an exception itself.
+      Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+    } else {
+      Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+    }
+    present(invoke, intent, "This phone does not have this page.")
+  }
+
+  /** Android itself respects whether the user wants to feel anything. */
+  @Command
+  fun haptic(invoke: Invoke) {
+    val kind = invoke.parseArgs(HapticArgs::class.java).kind
+    activity.runOnUiThread {
+      activity.window.decorView.performHapticFeedback(when {
+        Build.VERSION.SDK_INT < 30 -> HapticFeedbackConstants.KEYBOARD_TAP
+        kind == "reject" -> HapticFeedbackConstants.REJECT
+        else -> HapticFeedbackConstants.CONFIRM
+      })
+    }
     invoke.resolve()
   }
 
@@ -437,5 +666,14 @@ class SystemPlugin(private val activity: Activity) : Plugin(activity) {
   fun notificationsAnswered(invoke: Invoke) {
     val granted = Build.VERSION.SDK_INT < 33 || getPermissionState("notifications") == PermissionState.GRANTED
     invoke.resolve(JSObject().put("granted", granted))
+  }
+
+  companion object {
+    private var current: SystemPlugin? = null
+
+    /** A button of a notification was pressed. */
+    fun act(id: String) {
+      current?.report("action") { put("id", id) }
+    }
   }
 }

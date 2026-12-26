@@ -38,11 +38,16 @@
             </intent-filter>
         </activity>
 
-        <!-- Runs only while files are transferred or an answer is needed. -->
+        <!-- Runs only while files are transferred, while an answer is needed, or as long as the
+             user keeps the receiver available. It never starts by itself. The user can remove the
+             app from the recent apps and stop the work in the notification. -->
         <service
             android:exported="false"
             android:foregroundServiceType="connectedDevice"
             android:name=".TransferService"
-            android:stopWithTask="true" />
+            android:stopWithTask="false" />
+        <receiver
+            android:exported="false"
+            android:name=".NoticeActionReceiver" />
     </application>
 </manifest>

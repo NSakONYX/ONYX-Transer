@@ -95,6 +95,8 @@ dependencies {
     implementation("androidx.activity:activity-ktx:1.10.1")
     implementation("com.google.android.material:material:1.12.0")
     implementation("androidx.lifecycle:lifecycle-process:2.10.0")
+    // A type in the interface of Tauri, which brings the library itself.
+    compileOnly("com.fasterxml.jackson.core:jackson-databind:2.15.3")
 }
 
 apply(from = file("tauri.build.gradle.kts"))

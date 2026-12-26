@@ -1,7 +1,9 @@
 //! The state of the application and everything that the user interface can do with it.
 mod connect;
+mod folders;
 mod incoming;
 mod outgoing;
+mod queue;
 mod service;
 
 use std::collections::HashMap;
@@ -9,6 +11,7 @@ use std::fs;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
@@ -18,23 +21,29 @@ use onyx_engine::configuration::{self, Configuration};
 use onyx_engine::events::{Event, plain_path};
 use onyx_engine::host::{self, Host};
 use onyx_engine::resume_store::Store;
-use onyx_engine::tls::{FILES_ALPN, RECEIPT_ALPN};
+use onyx_engine::tls::{FILES_ALPN, FOLDER_ALPN, RECEIPT_ALPN};
 use serde::Serialize;
 
 use crate::identity::{Identity, hex, is_device_name, random_bytes};
 use crate::network::{Ports, is_lan, now};
 use crate::pairing::{self, Pairing};
-use crate::platform::Platform;
+use crate::platform::{Conditions, Notice, NoticeKind, Platform, SaveTarget};
+use crate::profile::Profile;
 use crate::settings::Settings;
+use crate::statistics::{Record, Statistics, Summary};
 use crate::storage;
-use crate::transfer::{Direction, Status, Transfer};
+use crate::transfer::{Direction, FileStatus, Measured, Phase, Status, Transfer};
 use crate::trust::{TrustStore, TrustedDevice};
 
 pub use connect::Connection;
+pub use folders::{SelectedFolder, Skipped};
 pub use incoming::Request;
-pub use outgoing::{Document, SelectedFile};
+pub use outgoing::{Document, Resent, SelectedFile};
 
 const HISTORY: usize = 500;
+/// The system limits how many documents an application can keep access to. This many of them
+/// stay available for sending them again.
+const KEPT_SOURCES: usize = 100;
 /// How long a device counts as available after its last sign of life.
 const PRESENCE: Duration = Duration::from_secs(16);
 const MAX_OBSERVATIONS: usize = 256;
@@ -67,6 +76,11 @@ struct Job {
     session: Option<u64>,
     /// All files of the session have been accepted together.
     batch: bool,
+    /// The user has not asked for this attempt.
+    automatic: bool,
+    /// Some data has been transferred.
+    moved: bool,
+    obstacle: Option<queue::Obstacle>,
     /// How the engine ended the session.
     ended: Option<Status>,
 }
@@ -78,20 +92,41 @@ pub struct ReceiverState {
     pub error: Option<String>,
 }
 
+/// The measurement of the file that a transfer works on.
+struct Meter {
+    started: Instant,
+    offset: u64,
+    /// What was measured before this file.
+    base: Measured,
+}
+
 struct State {
     revision: u64,
+    /// Counts changes that only move a running transfer forward.
+    progress: u64,
     history_revision: u64,
     settings: Settings,
     devices: Vec<TrustedDevice>,
+    /// What the user has decided about paired devices, by their fingerprints.
+    profiles: HashMap<String, Profile>,
     /// The last address of a paired device.
     addresses: HashMap<String, SocketAddr>,
     observations: HashMap<String, Observation>,
     connection: Option<Connection>,
     selection: Vec<SelectedFile>,
+    /// How many items have been selected since the start.
+    selections: u64,
+    /// Documents of another application that wait for a decision about the selection.
+    shared: Vec<Document>,
     requests: Vec<Request>,
     transfers: Vec<Transfer>,
     history: Vec<Transfer>,
+    /// Documents that nothing needs any more.
+    released: Vec<String>,
     jobs: HashMap<String, Job>,
+    retries: HashMap<String, queue::Retry>,
+    meters: HashMap<String, Meter>,
+    conditions: Conditions,
     /// The transfers of the running engine sessions.
     sessions: HashMap<u64, String>,
     receiver: ReceiverState,
@@ -103,7 +138,10 @@ struct State {
 
 #[derive(Serialize)]
 pub struct DeviceView {
+    /// The name that the user has chosen, or the one of the device.
     pub name: String,
+    /// The name that the device gives itself.
+    pub device_name: String,
     pub fingerprint: String,
     pub paired: bool,
     /// The device has been seen within the last seconds.
@@ -113,6 +151,42 @@ pub struct DeviceView {
     pub pairing_unconfirmed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
+    /// Missing if the device is not paired.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<Profile>,
+}
+
+/// Documents that another application has shared while a selection was prepared.
+#[derive(Serialize)]
+pub struct SharedView {
+    pub count: usize,
+    pub name: String,
+}
+
+/// The part of a running transfer that changes all the time.
+#[derive(Serialize)]
+pub struct Progress {
+    pub id: String,
+    pub speed: f64,
+    pub measured: Option<Measured>,
+    pub phase: Option<Phase>,
+    pub files: Vec<FileProgress>,
+}
+
+#[derive(Serialize)]
+pub struct FileProgress {
+    pub index: usize,
+    pub transferred: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files_done: Option<u32>,
+}
+
+/// A point in the changes of the state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Revision {
+    pub state: u64,
+    /// Changes that `Core::progress` tells completely.
+    pub progress: u64,
 }
 
 #[derive(Serialize)]
@@ -135,6 +209,8 @@ pub struct Snapshot {
     pub connection: Option<Connection>,
     pub pairing: pairing::Snapshot,
     pub selection: Vec<SelectedFile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared: Option<SharedView>,
     pub requests: Vec<Request>,
     pub transfers: Vec<Transfer>,
 }
@@ -153,6 +229,11 @@ struct Inner {
     inbox: PathBuf,
     /// Holds copies of documents that can be read only once.
     outbox: PathBuf,
+    /// The contents of selected folders and of those that are being sent.
+    listings: Mutex<HashMap<String, Arc<folders::Listing>>>,
+    statistics: Mutex<Statistics>,
+    /// The platform has been asked to keep the process alive.
+    working: AtomicBool,
 }
 
 /// The running application. There can be only one in a process.
@@ -179,21 +260,36 @@ impl Core {
             settings.device_name = device_name(&config.device_name);
         }
         let (exports, saving) = mpsc::channel();
+        let history: Vec<Transfer> =
+            storage::read_json(&config.data.join("history.json")).unwrap_or_default();
+        let statistics = Statistics::open(config.data.join("statistics.jsonl"), &history);
         let inner = Arc::new(Inner {
+            listings: Mutex::default(),
+            statistics: Mutex::new(statistics),
+            working: AtomicBool::new(false),
             state: Mutex::new(State {
                 revision: 1,
+                progress: 0,
                 history_revision: 1,
                 devices: trust.list()?,
+                profiles: storage::read_json(&config.data.join("profiles.json"))
+                    .unwrap_or_default(),
                 addresses: storage::read_json(&config.data.join("addresses.json"))
                     .unwrap_or_default(),
                 observations: HashMap::new(),
                 connection: None,
                 selection: Vec::new(),
+                selections: 0,
+                shared: Vec::new(),
                 requests: Vec::new(),
                 transfers: storage::read_json(&config.data.join("transfers.json"))
                     .unwrap_or_default(),
-                history: storage::read_json(&config.data.join("history.json")).unwrap_or_default(),
+                history,
+                released: Vec::new(),
                 jobs: HashMap::new(),
+                retries: HashMap::new(),
+                meters: HashMap::new(),
+                conditions: Conditions::default(),
                 sessions: HashMap::new(),
                 receiver: ReceiverState::default(),
                 foreground: true,
@@ -226,12 +322,22 @@ impl Core {
             ca_pem: inner.identity.ca_pem.clone().into_bytes(),
             trust_directory: inner.trust.directory().to_owned(),
             resume_directory: resume,
-            // Folders are not supported yet. Other devices learn this before they send one.
-            protocols: vec![FILES_ALPN, RECEIPT_ALPN],
+            // A Smart Folder Update needs an earlier copy at a path that the engine can read.
+            // Received folders of a phone have none, so other devices learn this in advance.
+            protocols: vec![FOLDER_ALPN, FILES_ALPN, RECEIPT_ALPN],
             open_source: {
                 let inner = Arc::clone(&inner);
                 Box::new(move |location| inner.open_source(location))
             },
+            read_folder: {
+                let inner = Arc::clone(&inner);
+                Box::new(move |location, check| inner.read_folder(location, check))
+            },
+            open_folder_file: {
+                let inner = Arc::clone(&inner);
+                Box::new(move |location, file| inner.open_folder_file(location, file))
+            },
+            folder_verified: Box::new(folders::write_contents),
             report: {
                 let inner = Arc::clone(&inner);
                 Box::new(move |event| inner.handle(event))
@@ -250,6 +356,12 @@ impl Core {
             let inner = Arc::clone(&inner);
             thread::Builder::new().name(name.to_owned()).spawn(move || run(inner))?;
         }
+        // Deleting large folders that nobody has continued can take a while.
+        thread::Builder::new().name("onyx-clean".to_owned()).spawn(|| {
+            if let Ok(store) = Store::open() {
+                store.clean();
+            }
+        })?;
         let exporter = Arc::clone(&inner);
         thread::Builder::new().name("onyx-export".to_owned()).spawn(move || {
             for (id, index) in saving {
@@ -264,14 +376,39 @@ impl Core {
     }
 
     /// Wait until something has changed since the given revision. Returns the current one.
-    pub fn wait_for_change(&self, revision: u64, timeout: Duration) -> u64 {
+    pub fn wait_for_change(&self, revision: Revision, timeout: Duration) -> Revision {
         let state = self.0.state();
         self.0
             .changed
-            .wait_timeout_while(state, timeout, |state| state.revision == revision)
+            .wait_timeout_while(state, timeout, |state| state.current() == revision)
             .unwrap_or_else(PoisonError::into_inner)
             .0
-            .revision
+            .current()
+    }
+
+    /// How far the running transfers are. This is much smaller than a snapshot.
+    pub fn progress(&self) -> Vec<Progress> {
+        let state = self.0.state();
+        let running = state.transfers.iter().filter(|transfer| transfer.status.is_running());
+        running
+            .map(|transfer| Progress {
+                id: transfer.id.clone(),
+                speed: transfer.speed,
+                measured: transfer.measured,
+                phase: transfer.phase,
+                files: transfer
+                    .files
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, file)| file.status == FileStatus::Active)
+                    .map(|(index, file)| FileProgress {
+                        index,
+                        transferred: file.transferred,
+                        files_done: file.folder.as_ref().map(|folder| folder.files_done),
+                    })
+                    .collect(),
+            })
+            .collect()
     }
 
     /// Wake everyone who waits for a change, for example a new page that has no state yet.
@@ -287,9 +424,108 @@ impl Core {
     /// Forget finished transfers. Received files stay where they are.
     pub fn clear_history(&self, id: Option<&str>) {
         let mut state = self.0.state();
-        state.history.retain(|transfer| id.is_some_and(|id| transfer.id != id));
+        let (kept, removed) = std::mem::take(&mut state.history)
+            .into_iter()
+            .partition::<Vec<_>, _>(|transfer| id.is_some_and(|id| transfer.id != id));
+        state.history = kept;
+        let sources = removed.into_iter().flat_map(|transfer| transfer.files);
+        state.released.extend(sources.filter_map(|file| file.source));
         self.0.save_history(&mut state);
         self.0.touch(&mut state);
+        drop(state);
+        self.0.release_unused();
+    }
+
+    /// What was transferred between the edges, which are seconds since the Unix epoch. One
+    /// part of a chart lies between every two of them.
+    pub fn statistics(&self, edges: &[i64]) -> Summary {
+        let mut summary = self.0.statistics().summary(edges);
+        let state = self.0.state();
+        for device in &mut summary.devices {
+            // A device that is not paired any more keeps the name it had.
+            if state.is_paired(&device.fingerprint) {
+                device.name = state.peer_name(&device.fingerprint);
+            }
+        }
+        summary
+    }
+
+    pub fn clear_statistics(&self) {
+        self.0.statistics().clear();
+    }
+
+    /// Change what the user has decided about a paired device.
+    pub fn update_profile(&self, fingerprint: &str, profile: Profile) -> Result<(), String> {
+        let profile = profile.check()?;
+        let mut state = self.0.state();
+        let device =
+            state.devices.iter().find(|device| device.identity.fingerprint == fingerprint);
+        match device {
+            None => return Err("This device is not paired any more.".to_owned()),
+            Some(device) if device.pairing_unconfirmed && profile.auto_accept => {
+                return Err("The pairing of this device is not confirmed.".to_owned());
+            }
+            _ => {}
+        }
+        let old = state.profiles.insert(fingerprint.to_owned(), profile);
+        self.0.save_profiles(&state);
+        let released = old.and_then(|profile| profile.save_target);
+        state.released.extend(released.and_then(uri_of));
+        self.0.touch(&mut state);
+        drop(state);
+        self.0.release_unused();
+        Ok(())
+    }
+
+    /// Take documents of another application. They wait for a decision if the user has
+    /// already prepared something else. Returns how many were added and refused.
+    pub fn share(&self, documents: Vec<Document>) -> Option<(usize, usize)> {
+        let offered = documents.len();
+        {
+            let mut state = self.0.state();
+            if !state.selection.is_empty() && offered > 0 {
+                state.shared = documents;
+                self.0.touch(&mut state);
+                return None;
+            }
+        }
+        let refused = self.add_files(documents);
+        Some((offered - refused, refused))
+    }
+
+    /// Decide about shared documents: `add`, `replace` or anything else to forget them.
+    /// Returns how many could not be added.
+    pub fn answer_share(&self, action: &str) -> usize {
+        let documents = {
+            let mut state = self.0.state();
+            self.0.touch(&mut state);
+            std::mem::take(&mut state.shared)
+        };
+        if action == "replace" {
+            self.deselect(None);
+        }
+        if matches!(action, "add" | "replace") { self.add_files(documents) } else { 0 }
+    }
+
+    /// Do what a button in a notification says.
+    pub fn act(&self, action: &str) {
+        match action.split_once(':') {
+            Some(("cancel", id)) => self.cancel(id),
+            Some(("pause", id)) => self.pause(id),
+            Some(("decline", id)) => {
+                if let Ok(id) = id.parse() {
+                    let _ = self.answer(id, false);
+                }
+            }
+            None if action == "stop_receiver" => {
+                let mut settings = self.0.state().settings.clone();
+                settings.keep_receiver = false;
+                if let Err(error) = self.update_settings(settings) {
+                    eprintln!("{error}");
+                }
+            }
+            _ => eprintln!("Unknown action: {action}"),
+        }
     }
 
     pub fn update_settings(&self, mut settings: Settings) -> Result<(), String> {
@@ -297,16 +533,19 @@ impl Core {
         if !is_device_name(&settings.device_name) {
             return Err("Use 1 to 64 letters, digits, dots, dashes or underscores.".to_owned());
         }
+        settings.check()?;
         storage::write_json(&self.0.config.data.join("settings.json"), &settings)
             .map_err(|error| format!("The settings could not be saved: {error}"))?;
         let mut state = self.0.state();
-        state.settings = settings;
+        let old = std::mem::replace(&mut state.settings, settings);
+        state.released.extend(uri_of(old.save_target));
         if !state.settings.automatic_discovery {
             state.observations.retain(|_, seen| seen.pairing.is_none());
         }
         self.0.touch(&mut state);
         drop(state);
         self.0.configure_engine();
+        self.0.release_unused();
         Ok(())
     }
 
@@ -318,6 +557,11 @@ impl Core {
             state.hidden_since = Instant::now();
             self.0.touch(&mut state);
         }
+    }
+
+    /// Whether the process has to stay when the user removes the application from the screen.
+    pub fn is_working(&self) -> bool {
+        self.0.working.load(Ordering::Relaxed)
     }
 
     /// Tell the core that the phone has joined or left a network.
@@ -338,11 +582,19 @@ impl Core {
             let mut state = self.0.state();
             state.addresses.remove(fingerprint);
             self.0.save_addresses(&state);
+            // Auto-Accept ends with the trust. A new pairing starts without it.
+            if let Some(profile) = state.profiles.remove(fingerprint) {
+                self.0.save_profiles(&state);
+                state.released.extend(profile.save_target.and_then(uri_of));
+            }
             self.0.reload_devices(&mut state);
             self.0.touch(&mut state);
             let transfers = state.transfers.iter();
             transfers
-                .filter(|transfer| transfer.peer_id == fingerprint && transfer.status.is_running())
+                .filter(|transfer| {
+                    transfer.peer_id == fingerprint
+                        && (transfer.status.is_running() || transfer.status == Status::Queued)
+                })
                 .map(|transfer| transfer.id.clone())
                 .collect()
         };
@@ -351,9 +603,10 @@ impl Core {
         }
         for request in self.snapshot().requests {
             if request.peer_id == fingerprint {
-                self.answer(request.id, false);
+                let _ = self.answer(request.id, false);
             }
         }
+        self.0.release_unused();
         Ok(())
     }
 
@@ -404,16 +657,33 @@ impl Inner {
         self.changed.notify_all();
     }
 
+    /// Only the progress of a running transfer has changed.
+    fn touch_progress(&self, state: &mut State) {
+        state.progress += 1;
+        self.changed.notify_all();
+    }
+
+    fn statistics(&self) -> MutexGuard<'_, Statistics> {
+        self.statistics.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn release_unused(&self) {
+        let released = std::mem::take(&mut self.state().released);
+        self.release(released);
+    }
+
     fn new_id() -> io::Result<String> {
         Ok(hex(&random_bytes::<16>()?))
     }
 
     fn configure_engine(&self) {
-        configuration::replace(Configuration {
-            device_name: self.state().settings.device_name.clone(),
+        let settings = self.state().settings.clone();
+        let configuration = Configuration {
+            device_name: settings.device_name,
             receive_directory: self.inbox.clone(),
-            bandwidth_limit: None,
-        });
+            bandwidth_limit: settings.receive_limit,
+        };
+        configuration::replace_with_send_limit(configuration, settings.send_limit);
     }
 
     fn store(&self, name: &str, value: &impl Serialize) {
@@ -430,6 +700,10 @@ impl Inner {
         state.history.truncate(HISTORY);
         state.history_revision += 1;
         self.store("history.json", &state.history);
+    }
+
+    fn save_profiles(&self, state: &State) {
+        self.store("profiles.json", &state.profiles);
     }
 
     fn save_addresses(&self, state: &State) {
@@ -458,25 +732,30 @@ impl Inner {
     fn archive(&self, state: &mut State, mut transfer: Transfer) {
         transfer.finished_at = Some(now());
         transfer.speed = 0.0;
+        transfer.wait = None;
+        transfer.phase = None;
         for file in &mut transfer.files {
             file.resume_key = None;
-            file.source = None;
             file.copy = None;
             file.directory = None;
         }
+        if let Some(record) = Record::of(&transfer) {
+            self.statistics().add(record);
+        }
         state.history.retain(|other| other.id != transfer.id);
         state.history.insert(0, transfer);
+        state.forget_old_sources();
         self.save_history(state);
     }
 
     /// Tell the user about something, unless they are looking at it.
-    fn notify_hidden(&self, title: &str, text: &str) {
+    fn notify_hidden(&self, notice: &Notice) {
         let wanted = {
             let state = self.state();
             state.settings.notifications && !state.foreground
         };
         if wanted {
-            self.platform.notify(title, text);
+            self.platform.notify(notice);
         }
     }
 
@@ -523,14 +802,28 @@ impl Inner {
             } => self.request_closed(*request_id, decision),
             Event::TransferAwaitingReceiver { transfer } => self.file_awaiting(transfer),
             Event::TransferStarted {
-                transfer, offset, ..
-            } => self.file_started(transfer, *offset),
+                transfer,
+                offset,
+                files_done,
+                ..
+            } => self.file_started(transfer, *offset, *files_done),
             Event::TransferProgress {
                 transfer,
                 transferred_bytes,
                 speed_bps,
+                files_done,
                 ..
-            } => self.file_progress(transfer, *transferred_bytes, *speed_bps),
+            } => self.file_progress(transfer, *transferred_bytes, *speed_bps, *files_done),
+            Event::TransferPhase {
+                transfer,
+                phase,
+                done_bytes,
+                total_bytes,
+            } => self.phase_changed(transfer, phase, *done_bytes, *total_bytes),
+            Event::FolderCompared { transfer, summary } => {
+                self.folder_compared(transfer, summary);
+            }
+            Event::Error { context, .. } => self.not_offered(context),
             Event::TransferCompleted {
                 transfer,
                 sha256,
@@ -558,6 +851,8 @@ impl Inner {
         if state.own_addresses != addresses {
             // What was found belongs to another network.
             state.observations.clear();
+            // Devices that were missing there can be here.
+            state.retries.clear();
             state.own_addresses = addresses;
             self.touch(&mut state);
         }
@@ -681,6 +976,10 @@ impl Inner {
             connection: state.connection.clone(),
             pairing,
             selection: state.selection.clone(),
+            shared: state.shared.first().map(|first| SharedView {
+                count: state.shared.len(),
+                name: first.name.clone(),
+            }),
             requests: state.requests.clone(),
             transfers: state.transfers.clone(),
         }
@@ -688,6 +987,35 @@ impl Inner {
 }
 
 impl State {
+    fn current(&self) -> Revision {
+        Revision {
+            state: self.revision,
+            progress: self.progress,
+        }
+    }
+
+    /// Whether files are saved in this folder.
+    fn saves_to(&self, uri: &str) -> bool {
+        let profiles = self.profiles.values().filter_map(|profile| profile.save_target.as_ref());
+        let running = self.transfers.iter().filter_map(|transfer| transfer.target.as_ref());
+        profiles
+            .chain(running)
+            .chain([&self.settings.save_target])
+            .any(|target| matches!(target, SaveTarget::Folder { uri: other, .. } if other == uri))
+    }
+
+    /// Keep the access only to what was sent most recently.
+    fn forget_old_sources(&mut self) {
+        let mut kept = 0;
+        for transfer in &mut self.history {
+            kept += transfer.files.iter().filter(|file| file.source.is_some()).count();
+            if kept > KEPT_SOURCES {
+                let sources = transfer.files.iter_mut().filter_map(|file| file.source.take());
+                self.released.extend(sources);
+            }
+        }
+    }
+
     fn is_paired(&self, fingerprint: &str) -> bool {
         self.devices.iter().any(|device| device.identity.fingerprint == fingerprint)
     }
@@ -696,7 +1024,14 @@ impl State {
         self.devices
             .iter()
             .find(|device| device.identity.fingerprint == fingerprint)
-            .map_or_else(|| "Unknown device".to_owned(), |device| device.identity.name.clone())
+            .map_or_else(
+                || "Unknown device".to_owned(),
+                |device| {
+                    let profile = self.profiles.get(fingerprint);
+                    let alias = profile.and_then(|profile| profile.alias.clone());
+                    alias.unwrap_or_else(|| device.identity.name.clone())
+                },
+            )
     }
 
     fn transfer(&mut self, id: &str) -> Option<&mut Transfer> {
@@ -707,6 +1042,7 @@ impl State {
     fn is_busy(&self) -> bool {
         !self.requests.is_empty()
             || self.transfers.iter().any(|transfer| transfer.status.is_running())
+            || self.has_next()
     }
 
     fn device_views(&self) -> Vec<DeviceView> {
@@ -717,7 +1053,9 @@ impl State {
                 .map(|seen| seen.address)
                 .or_else(|| self.addresses.get(fingerprint).copied());
             DeviceView {
-                name: device.identity.name.clone(),
+                name: self.peer_name(fingerprint),
+                device_name: device.identity.name.clone(),
+                profile: Some(self.profiles.get(fingerprint).cloned().unwrap_or_default()),
                 fingerprint: fingerprint.clone(),
                 paired: true,
                 online: seen.is_some(),
@@ -733,6 +1071,8 @@ impl State {
             .filter(|(fingerprint, _)| !self.is_paired(fingerprint))
             .map(|(fingerprint, seen)| DeviceView {
                 name: seen.name.clone(),
+                device_name: seen.name.clone(),
+                profile: None,
                 fingerprint: fingerprint.clone(),
                 paired: false,
                 online: true,
@@ -743,7 +1083,19 @@ impl State {
             })
             .collect();
         nearby.sort_by(|a, b| (&a.name, &a.fingerprint).cmp(&(&b.name, &b.fingerprint)));
-        paired.chain(nearby).collect()
+        let mut paired: Vec<_> = paired.collect();
+        // Sorting keeps the order of devices that do not differ in this.
+        paired.sort_by_key(|device| {
+            !device.profile.as_ref().is_some_and(|profile| profile.favorite)
+        });
+        paired.into_iter().chain(nearby).collect()
+    }
+}
+
+fn uri_of(target: SaveTarget) -> Option<String> {
+    match target {
+        SaveTarget::Downloads => None,
+        SaveTarget::Folder { uri, .. } => Some(uri),
     }
 }
 
@@ -788,6 +1140,12 @@ impl pairing::Context for PairingContext {
     fn trust_changed(&self, fingerprint: &str, address: IpAddr) {
         let mut state = self.0.state();
         self.0.reload_devices(&mut state);
+        // Every pairing is a new decision. It must not bring back an old Auto-Accept.
+        if state.profiles.get_mut(fingerprint).is_some_and(|profile| {
+            std::mem::replace(&mut profile.auto_accept, false)
+        }) {
+            self.0.save_profiles(&state);
+        }
         let address = SocketAddr::new(address, self.0.config.remote.transfer);
         if !state.observations.contains_key(fingerprint) {
             self.0.remember_address(&mut state, fingerprint, address);
@@ -799,7 +1157,14 @@ impl pairing::Context for PairingContext {
     }
 
     fn requested(&self, name: &str) {
-        self.0.notify_hidden("Pairing request", &format!("{name} wants to pair with this phone."));
+        self.0.notify_hidden(&Notice {
+            key: "pairing".to_owned(),
+            kind: NoticeKind::Request,
+            title: "Pairing request".to_owned(),
+            text: format!("{name} wants to pair with this phone."),
+            open: "pairing".to_owned(),
+            actions: Vec::new(),
+        });
     }
 }
 

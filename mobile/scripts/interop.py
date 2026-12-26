@@ -64,6 +64,11 @@ def digest(path):
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
+def tree(path):
+    """The digests of all files in a folder, and nothing for its directories."""
+    return {str(p.relative_to(path)): digest(p) if p.is_file() else None for p in path.rglob("*")}
+
+
 class Desktop:
     def __init__(self, repository, engine, root):
         self.received = root / "home" / "ONYX-Received"
@@ -127,9 +132,10 @@ class Desktop:
         return wait("request on the desktop", lambda: next(
             (r for r in self.state()["pending_requests"] if r.get("status") != "responded"), None))
 
-    def answer(self, accept):
+    def answer(self, accept, base=None):
         request = self.request()
-        self.call("POST", f"requests/{request['id']}/decision", {"accept": accept})
+        decision = {"accept": accept} | ({"base": str(base)} if base else {})
+        self.call("POST", f"requests/{request['id']}/decision", decision)
         return request
 
     def send(self, peer, *files, folders=()):
@@ -266,9 +272,14 @@ def main():
     with open(large, "wb") as file:
         for _ in range(20):
             file.write(os.urandom(MIB) * 8)
-    folder = files / "folder"
-    folder.mkdir()
-    (folder / "inside.txt").write_text("x")
+    folder = files / "Wakacje 東京 2026"
+    (folder / "zdjęcia" / "pusty" / "folder").mkdir(parents=True)
+    (folder / "zdjęcia" / "żółw.jpg").write_bytes(os.urandom(MIB))
+    (folder / "many").mkdir()
+    for number in range(300):
+        (folder / "many" / f"{number}.txt").write_text(str(number))
+    (folder / "empty.bin").touch()
+    os.link(large, folder / "zz large.bin")
 
     create_network()
     desktop = phone = None
@@ -328,12 +339,92 @@ def main():
         phone.answer(False)
         phone.finished("declined")
 
-        step("desktop learns that the phone does not support folders")
+        step("phone sends a folder, pauses and continues")
+        settings = phone.state()["settings"]
+        phone.call("settings", settings=settings | {"send_limit": 40 * MIB})
+        id = phone.call("send", fingerprint=desktop.id, folder=str(folder))
+        assert desktop.answer(True)["filename"] == folder.name
+        phone.transfer(lambda t: moved(t) > 8 * MIB)
+        phone.call("pause", id=id)
+        phone.transfer(lambda t: t["status"] == "paused")
+        assert not (desktop.received / folder.name).exists()
+        phone.call("settings", settings=settings)
+        phone.call("resume", id=id)
+        assert desktop.answer(True)["resuming"]
+        phone.finished("completed")
+        assert tree(desktop.received / folder.name) == tree(folder)
+
+        step("desktop sends a folder, its name is already taken")
+        (phone.downloads / folder.name).mkdir()
+        (phone.downloads / folder.name / "mine.txt").write_text("mine")
         desktop.send(phone.id, folders=[folder])
-        failed = wait("refused folder", lambda: next(
-            (job for job in desktop.state()["jobs"] if job.get("filename") == folder.name and job["error"]), None))
-        assert "cannot receive folders" in failed["error"], failed
-        assert not phone.state()["requests"]
+        request = phone.answer(True)
+        assert (request["folder"]["files"], request["taken"]) == (303, [folder.name]), request
+        assert phone.finished("completed")["files"][0]["name"] == folder.name + " (1)"
+        assert tree(phone.downloads / (folder.name + " (1)")) == tree(folder)
+        assert len(tree(phone.downloads / folder.name)) == 1
+        shutil.rmtree(phone.downloads / (folder.name + " (1)"))
+
+        step("the phone app dies while it receives a folder, then the desktop continues")
+        phone.call("settings", settings=settings | {"receive_limit": 40 * MIB})
+        desktop.send(phone.id, folders=[folder])
+        phone.answer(True)
+        phone.transfer(lambda t: moved(t) > 16 * MIB)
+        phone.kill()
+        phone.start()
+        interrupted = phone.transfer(lambda t: t["direction"] == "receive")
+        assert interrupted["status"] == "interrupted", interrupted
+        phone.call("settings", settings=settings)
+        entry = wait("partial on the desktop", lambda: next(
+            (e for e in desktop.state()["resume_entries"] if e["direction"] == "send" and not e["busy"]), None))
+        desktop.call("POST", f"partials/{entry['id']}/resume")
+        assert phone.answer(True)["resuming"]
+        assert phone.finished("completed")["id"] == interrupted["id"]
+        assert tree(phone.downloads / (folder.name + " (1)")) == tree(folder)
+
+        step("phone sends only the changes of a folder")
+        base = desktop.received / folder.name
+        old = tree(base)
+        (folder / "many" / "7.txt").write_text("changed")
+        (folder / "many" / "8.txt").unlink()
+        (folder / "new.txt").write_text("new")
+        phone.call("send", fingerprint=desktop.id, folder=str(folder), update=True)
+        assert desktop.answer(True, base)["update"]
+        sent = phone.finished("completed")["files"][0]["folder"]
+        assert sent["update"] and sent["unchanged"] == 301, sent
+        assert tree(base) == old
+        versions = [path for path in desktop.received.iterdir() if path.is_dir() and path != base]
+        assert [tree(path) for path in versions] == [tree(folder)], versions
+        shutil.rmtree(desktop.received)
+
+        step("phone accepts files of the desktop without asking")
+        profile = phone.device(desktop.id)["profile"]
+        phone.call("profile", fingerprint=desktop.id, profile=profile | {"auto_accept": True})
+        phone.device(desktop.id, lambda d: d["online"])
+        desktop.send(phone.id, last)
+        accepted = phone.finished("completed")
+        assert accepted["auto_accepted"] and digest(phone.downloads / last.name) == digest(last), accepted
+        desktop.send(phone.id, last)
+        assert "same name" in phone.answer(False)["notice"]
+        phone.finished("declined")
+        phone.call("profile", fingerprint=desktop.id, profile=profile)
+
+        step("a waiting transfer survives the end of the phone app")
+        for path in (small, empty, last):
+            phone.call("send", fingerprint=desktop.id, files=[str(path)])
+        wait("two requests", lambda: len(desktop.state()["pending_requests"]) == 2)
+        queued = phone.transfer(lambda t: t["status"] == "queued")
+        assert (queued["files"][0]["name"], queued["wait"]) == (last.name, "turn"), queued
+        phone.kill()
+        wait("no request", lambda: not desktop.state()["pending_requests"])
+        phone.start()
+        assert desktop.answer(True)["filename"] == last.name
+        wait("the waiting file", lambda: len(phone.state()["transfers"]) == 2)
+        assert digest(desktop.received / last.name) == digest(last)
+        for transfer in phone.state()["transfers"]:
+            assert transfer["status"] == "interrupted", transfer
+            phone.call("cancel", id=transfer["id"])
+        shutil.rmtree(desktop.received)
 
         step("phone pauses and continues")
         id = phone.call("send", fingerprint=desktop.id, files=[str(large), str(last)])

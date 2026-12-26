@@ -3,6 +3,9 @@
     <string name="app_name">ONYX Transfer</string>
     <string name="main_activity_title">ONYX Transfer</string>
     <string name="send_with_onyx">Send with ONYX</string>
-    <string name="channel_requests">Requests and results</string>
+    <string name="channel_requests">Requests</string>
+    <string name="channel_results">Finished transfers</string>
+    <string name="channel_problems">Problems</string>
     <string name="channel_transfers">Running transfers</string>
+    <string name="channel_receiver">Available in the background</string>
 </resources>

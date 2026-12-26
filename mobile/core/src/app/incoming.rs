@@ -2,22 +2,26 @@
 //! only after the engine has verified them.
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use onyx_engine::approval;
-use onyx_engine::events::{Direction as EngineDirection, Event, TransferInfo};
+use onyx_engine::events::{Direction as EngineDirection, Event, FolderComparison, TransferInfo};
+use onyx_engine::folder_staging::available_bytes;
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use time::{Duration, OffsetDateTime};
 
-use super::{Core, Inner, State};
-use crate::identity::hex;
-use crate::network::{now, timestamp};
-use crate::platform::Saved;
-use crate::transfer::{Direction, FileStatus, Status, Transfer, TransferFile, describe_files};
+use super::folders::copy_verified;
+use super::{Core, Inner, Meter, State};
+use crate::network::timestamp;
+use crate::platform::{Action, Notice, NoticeKind, SaveTarget, Saved};
+use crate::profile::Circumstances;
+use crate::transfer::{
+    Direction, FileStatus, Folder, Phase, PhaseName, Status, Transfer, TransferFile,
+    describe_files,
+};
 
 /// How long the engine waits for an answer.
 const ANSWER_TIME: Duration = Duration::seconds(60);
@@ -28,19 +32,45 @@ pub struct OfferedFile {
     pub bytes: u64,
 }
 
-/// A paired device wants to send files.
+#[derive(Clone, Debug, Serialize)]
+pub struct OfferedFolder {
+    pub files: u32,
+    /// The device offers a newer version of a folder. This phone always receives all of it.
+    pub update: bool,
+}
+
+/// A paired device wants to send files or a folder.
 #[derive(Clone, Debug, Serialize)]
 pub struct Request {
     pub id: u64,
     pub peer_id: String,
     pub peer_name: String,
+    /// Only the folder itself if it is one.
     pub files: Vec<OfferedFile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder: Option<OfferedFolder>,
     pub total_bytes: u64,
     /// A part of the file is already on this phone.
     pub resuming: bool,
     pub expires_at: String,
     /// The user has answered, but the engine has not noticed it yet.
     pub answered: bool,
+    pub target: SaveTarget,
+    /// Why nothing can be saved there now. What arrives then waits inside the application.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_error: Option<String>,
+    /// Names that exist already. The new files get other ones.
+    pub taken: Vec<String>,
+    /// How many bytes are missing for the files and their copy for other applications.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missing_space: Option<u64>,
+    /// Why the request was not accepted without asking.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+    #[serde(skip)]
+    accepted: bool,
+    #[serde(skip)]
+    automatic: bool,
     #[serde(skip)]
     session: u64,
     #[serde(skip)]
@@ -49,16 +79,25 @@ pub struct Request {
 
 impl Core {
     /// Accept or decline a request.
-    pub fn answer(&self, request: u64, accept: bool) {
+    pub fn answer(&self, request: u64, accept: bool) -> Result<(), String> {
         {
+            let free = available_bytes(&self.0.inbox);
             let mut state = self.0.state();
+            let reserved: u64 = state.reserved_bytes(true);
             let Some(request) = state.requests.iter_mut().find(|other| other.id == request) else {
-                return;
+                return Ok(());
             };
+            // All accepted transfers together have to fit on the phone.
+            let needed = reserved.saturating_add(request.total_bytes);
+            if accept && !request.resuming && free.is_some_and(|free| free < needed) {
+                return Err("There is not enough free space for this transfer.".to_owned());
+            }
             request.answered = true;
+            request.accepted = accept;
             self.0.touch(&mut state);
         }
         approval::decide(request, accept, None);
+        Ok(())
     }
 
     /// Try again to save received files, for example in another folder.
@@ -78,6 +117,13 @@ impl Core {
             }
             transfer.message = None;
             transfer.settle();
+            let peer = transfer.peer_id.clone();
+            // The user may have chosen another place because of the failure.
+            let target = Some(state.target_for(&peer));
+            let Some(transfer) = state.transfer(id) else {
+                return;
+            };
+            transfer.target = target;
             let indexes = transfer.received_indexes().collect();
             self.0.touch(&mut state);
             indexes
@@ -105,8 +151,8 @@ impl Transfer {
             file.status = if let Some(offset) = known {
                 file.transferred = *offset;
                 FileStatus::Partial
-            } else if arrived.is_some_and(|path| path.is_file()) {
-                // A file gets its name only after it was verified.
+            } else if arrived.is_some_and(|path| path.exists()) {
+                // Files and folders get their names only after they were verified.
                 FileStatus::Received
             } else {
                 FileStatus::Failed
@@ -133,6 +179,7 @@ impl Inner {
             receive_directory,
             resuming,
             files,
+            folder,
             ..
         } = event
         else {
@@ -165,26 +212,81 @@ impl Inner {
                 bytes: *total_bytes,
             }],
         };
+        let target = self.state().target_for(peer_id);
+        let names: Vec<_> = files.iter().map(|file: &OfferedFile| file.name.as_str()).collect();
+        let (mut taken, target_error) = match self.platform.taken_names(&target, &names) {
+            Ok(taken) => (taken, None),
+            Err(error) => (Vec::new(), Some(error.to_string())),
+        };
+        if *resuming {
+            // The user knows this from the first request.
+            taken.clear();
+        }
+        let free = available_bytes(&self.inbox);
+
         let mut state = self.state();
-        let request = Request {
+        let mut request = Request {
             id: *request_id,
             peer_id: (*peer_id).to_owned(),
             peer_name: state.peer_name(peer_id),
             files,
+            folder: folder.as_ref().map(|folder| OfferedFolder {
+                files: folder.file_count,
+                update: folder.update,
+            }),
             total_bytes: *total_bytes,
             resuming: *resuming,
             expires_at: timestamp(OffsetDateTime::now_utc() + ANSWER_TIME),
             answered: false,
+            target,
+            target_error,
+            taken,
+            missing_space: None,
+            notice: None,
+            accepted: false,
+            automatic: false,
             session: *session_id,
             directory,
         };
-        let title = format!("{} wants to send files", request.peer_name);
-        let text = describe_files(request.files.iter().map(|file| file.name.as_str()));
         state.requests.retain(|other| other.id != request.id);
+        let reserved = state.reserved_bytes(false);
+        let needed = state.space_needed(&request);
+        request.missing_space = free
+            .and_then(|free| reserved.saturating_add(needed).checked_sub(free))
+            .filter(|missing| *missing > 0);
+        // The decision and the reservation of the space must not be separated.
+        match state.objection(&request, needed, reserved, free) {
+            None => {
+                request.answered = true;
+                request.accepted = true;
+                request.automatic = true;
+            }
+            Some(reason) => {
+                request.notice =
+                    reason.map(|reason| format!("Auto-Accept did not apply. {reason}"));
+            }
+        }
+        let (automatic, notice) = (request.automatic, request.announcement());
         state.requests.push(request);
         self.touch(&mut state);
         drop(state);
-        self.notify_hidden(&title, &text);
+        if automatic {
+            approval::decide(*request_id, true, None);
+        } else {
+            self.notify_hidden(&notice);
+        }
+    }
+
+    /// The user has left the application without an answer to these.
+    pub(super) fn announce_requests(&self) {
+        let notices: Vec<_> = {
+            let state = self.state();
+            let waiting = state.requests.iter().filter(|request| !request.answered);
+            waiting.map(Request::announcement).collect()
+        };
+        for notice in &notices {
+            self.notify_hidden(notice);
+        }
     }
 
     pub(super) fn request_closed(&self, id: u64, decision: &str) {
@@ -193,6 +295,7 @@ impl Inner {
             return;
         };
         let request = state.requests.remove(position);
+        self.platform.withdraw(&request.key());
         if decision == "accepted" {
             self.accepted(&mut state, request);
         } else if !request.resuming {
@@ -231,7 +334,10 @@ impl Inner {
             transfer.outcome = None;
             transfer.id.clone()
         } else {
-            let transfer = request.transfer();
+            let mut transfer = request.transfer();
+            transfer.status = Status::Active;
+            transfer.auto_accepted = request.automatic;
+            transfer.target = Some(request.target);
             let id = transfer.id.clone();
             state.transfers.insert(0, transfer);
             id
@@ -275,21 +381,17 @@ impl Inner {
             self.touch(&mut state);
             return;
         }
+        state.meters.remove(id);
         let Some(transfer) = state.transfer(id) else {
             return;
         };
         transfer.settle();
-        let (status, peer, title) =
-            (transfer.status, transfer.peer_name.clone(), transfer.title());
+        let (status, notice) = (transfer.status, transfer.notice_of_end());
         self.save_transfers(&state);
         self.touch(&mut state);
         drop(state);
-        match status {
-            Status::Completed => self.notify_hidden(&format!("Received from {peer}"), &title),
-            Status::Interrupted | Status::Failed | Status::Unsaved => {
-                self.notify_hidden(&format!("Not received from {peer}"), &title);
-            }
-            _ => {}
+        if let Some(notice) = notice {
+            self.notify_hidden(&notice);
         }
         if matches!(status, Status::Completed | Status::Cancelled | Status::Failed) {
             self.give_up(id);
@@ -303,30 +405,39 @@ impl Inner {
         change: impl FnOnce(&mut Transfer, usize),
     ) -> Option<(String, usize)> {
         let mut state = self.state();
-        let id = state.sessions.get(&info.session_id)?.clone();
-        let transfer = state.transfer(&id)?;
-        let file = transfer.file_mut(info.resume_key.as_deref(), &info.filename)?;
-        let position = std::ptr::from_ref(file);
-        let index = transfer.files.iter().position(|file| std::ptr::eq(file, position))?;
-        change(transfer, index);
+        let (id, index) = state.file_of(info)?;
+        change(state.transfer(&id)?, index);
         self.touch(&mut state);
         Some((id, index))
     }
 
-    pub(super) fn file_started(&self, info: &TransferInfo, offset: u64) {
+    pub(super) fn file_started(&self, info: &TransferInfo, offset: u64, files_done: Option<u32>) {
         let started = self.update_file(info, |transfer, index| {
             if !matches!(transfer.status, Status::Pausing | Status::Cancelling) {
                 transfer.status = Status::Active;
             }
+            transfer.phase = None;
             let file = &mut transfer.files[index];
             file.status = FileStatus::Active;
             file.transferred = offset;
             file.resume_key.clone_from(&info.resume_key);
+            if let Some(folder) = &mut file.folder {
+                folder.files_done = files_done.unwrap_or_default();
+            }
         });
-        if started.is_none() {
+        let Some((id, _)) = started else {
             return;
-        }
+        };
         let mut state = self.state();
+        let base = state.transfer(&id).and_then(|transfer| transfer.measured).unwrap_or_default();
+        state.meters.insert(
+            id,
+            Meter {
+                started: std::time::Instant::now(),
+                offset,
+                base,
+            },
+        );
         // The connection has proven which device this is.
         if let (Some(peer_id), Ok(address)) = (&info.peer_id, info.peer.parse::<SocketAddr>()) {
             let port = match info.direction {
@@ -338,10 +449,60 @@ impl Inner {
         self.save_transfers(&state);
     }
 
-    pub(super) fn file_progress(&self, info: &TransferInfo, transferred: u64, speed: f64) {
-        self.update_file(info, |transfer, index| {
-            transfer.files[index].transferred = transferred;
+    pub(super) fn file_progress(
+        &self,
+        info: &TransferInfo,
+        transferred: u64,
+        speed: f64,
+        files_done: Option<u32>,
+    ) {
+        let mut state = self.state();
+        let Some((id, index)) = state.file_of(info) else {
+            return;
+        };
+        state.measure(&id, transferred, speed, transferred >= info.total_bytes);
+        if let Some(job) = state.jobs.get_mut(&id) {
+            job.moved = true;
+        }
+        if let Some(transfer) = state.transfer(&id) {
             transfer.speed = speed;
+            let file = &mut transfer.files[index];
+            file.transferred = transferred;
+            if let (Some(folder), Some(done)) = (&mut file.folder, files_done) {
+                folder.files_done = done;
+            }
+        }
+        self.touch_progress(&mut state);
+    }
+
+    /// Something other than the transfer of data takes a while.
+    pub(super) fn phase_changed(&self, info: &TransferInfo, name: &str, done: u64, total: u64) {
+        let name = match name {
+            "analysing" => PhaseName::Analysing,
+            "copying" => PhaseName::Copying,
+            _ => PhaseName::Verifying,
+        };
+        let mut state = self.state();
+        let Some((id, _)) = state.file_of(info) else {
+            return;
+        };
+        if let Some(transfer) = state.transfer(&id) {
+            let new = transfer.phase.is_none_or(|phase| phase.name != name);
+            transfer.phase = Some(Phase { name, done, total });
+            transfer.speed = 0.0;
+            if new {
+                self.touch(&mut state);
+            } else {
+                self.touch_progress(&mut state);
+            }
+        }
+    }
+
+    pub(super) fn folder_compared(&self, info: &TransferInfo, summary: &FolderComparison) {
+        self.update_file(info, |transfer, index| {
+            if let Some(folder) = &mut transfer.files[index].folder {
+                folder.unchanged = summary.based.then_some(summary.identical_files);
+            }
         });
     }
 
@@ -364,6 +525,10 @@ impl Inner {
             file.sha256 = sha256.map(str::to_owned);
             file.resume_key = None;
             file.status = if receiving { FileStatus::Received } else { FileStatus::Done };
+            if let Some(folder) = &mut file.folder {
+                folder.files_done = folder.files;
+            }
+            transfer.phase = None;
             // The next file is read once before it is sent, so nothing moves for a while.
             transfer.speed = 0.0;
         });
@@ -395,6 +560,7 @@ impl Inner {
 
     pub(super) fn file_ended(&self, info: &TransferInfo, message: &str, resumable: bool) {
         let changed = self.update_file(info, |transfer, index| {
+            transfer.phase = None;
             let file = &mut transfer.files[index];
             file.status = if resumable && file.status == FileStatus::Active {
                 FileStatus::Partial
@@ -419,8 +585,12 @@ impl Inner {
     pub(super) fn save_file(self: &Arc<Self>, id: &str, index: usize) {
         let (file, target) = {
             let mut state = self.state();
-            let target = state.settings.save_target.clone();
-            match state.transfer(id).and_then(|transfer| transfer.files.get(index)) {
+            let usual = state.settings.save_target.clone();
+            let Some(transfer) = state.transfer(id) else {
+                return;
+            };
+            let target = transfer.target.clone().unwrap_or(usual);
+            match transfer.files.get(index) {
                 Some(file) if file.status == FileStatus::Received => (file.clone(), target),
                 _ => return,
             }
@@ -430,31 +600,33 @@ impl Inner {
         };
         let path = directory.join(&file.name);
         if let Some(unfinished) = &file.export {
-            self.platform.discard_export(unfinished);
-        }
-        let saved = (|| -> io::Result<Saved> {
-            let source = File::open(&path)?;
-            let export = self.platform.begin_export(&target, &file.name)?;
-            {
-                let mut state = self.state();
-                if let Some(transfer) = state.transfer(id) {
-                    transfer.files[index].export = Some(export.uri.clone());
-                }
-                self.save_transfers(&state);
+            if file.folder.is_some() {
+                self.platform.discard_folder(unfinished);
+            } else {
+                self.platform.discard_export(unfinished);
             }
-            copy_verified(source, export.file, file.sha256.as_deref())
-                .and_then(|()| self.platform.finish_export(&target, &export.uri, &file.name))
-                .inspect_err(|_| self.platform.discard_export(&export.uri))
-        })();
+        }
+        let saved = if file.folder.is_some() {
+            self.export_folder(id, index, &file, &target)
+        } else {
+            self.export_file(id, index, &file, &path, &target).map(|saved| (saved, true))
+        };
 
         let mut state = self.state();
         let Some(transfer) = state.transfer(id) else {
             return;
         };
+        transfer.phase = None;
         let entry = &mut transfer.files[index];
         entry.export = None;
         match saved {
-            Ok(saved) => {
+            Ok((saved, atomic)) => {
+                if !atomic {
+                    transfer.notice = Some(
+                        "The chosen folder does not allow renaming, so the new folder was visible there while it was still incomplete. All of its files are complete now."
+                            .to_owned(),
+                    );
+                }
                 entry.status = FileStatus::Done;
                 entry.uri = Some(saved.uri);
                 entry.name = saved.name;
@@ -477,47 +649,196 @@ impl Inner {
         }
         self.settle_receiving(state, id);
     }
+
+    /// Remember an unfinished copy, because the process can end while it is written.
+    pub(super) fn set_export(&self, id: &str, index: usize, uri: &str) {
+        let mut state = self.state();
+        if let Some(transfer) = state.transfer(id) {
+            transfer.files[index].export = Some(uri.to_owned());
+        }
+        self.save_transfers(&state);
+    }
+
+    fn export_file(
+        &self,
+        id: &str,
+        index: usize,
+        file: &TransferFile,
+        path: &Path,
+        target: &SaveTarget,
+    ) -> io::Result<Saved> {
+        let source = File::open(path)?;
+        let mut export = self.platform.begin_export(target, &file.name)?;
+        self.set_export(id, index, &export.uri);
+        copy_verified(source, &mut export.file, file.sha256.as_deref(), &mut |_| {})
+            .and_then(|()| export.file.sync_all())
+            .and_then(|()| {
+                // Some providers take a file only after it was closed.
+                drop(export.file);
+                self.platform.finish_export(target, &export.uri, &file.name)
+            })
+            .inspect_err(|_| self.platform.discard_export(&export.uri))
+    }
+}
+
+impl State {
+    /// Where files of a device are saved.
+    pub(super) fn target_for(&self, peer_id: &str) -> SaveTarget {
+        let profile = self.profiles.get(peer_id);
+        profile
+            .and_then(|profile| profile.save_target.clone())
+            .unwrap_or_else(|| self.settings.save_target.clone())
+    }
+
+    /// What accepted transfers will still take of the free space. The data itself is
+    /// certain. The copies for other applications can also go to another disk.
+    fn reserved_bytes(&self, only_data: bool) -> u64 {
+        let running = self.transfers.iter().filter(|transfer| {
+            transfer.direction == Direction::Receive && transfer.status.is_running()
+        });
+        let running = running.map(|transfer| {
+            if only_data {
+                transfer.total_bytes().saturating_sub(transfer.transferred_bytes())
+            } else {
+                transfer.space_left()
+            }
+        });
+        let accepted = self.requests.iter().filter(|request| request.accepted);
+        let accepted = accepted.map(|request| {
+            if only_data { request.total_bytes } else { self.space_needed(request) }
+        });
+        running.chain(accepted).fold(0, u64::saturating_add)
+    }
+
+    fn space_needed(&self, request: &Request) -> u64 {
+        // The engine knows how much of a resumed transfer is there.
+        let known = self.transfers.iter().find(|transfer| {
+            request.resuming
+                && request
+                    .files
+                    .first()
+                    .is_some_and(|file| transfer.received_file(&request.directory, &file.name))
+        });
+        known.map_or_else(|| request.transfer().space_left(), Transfer::space_left)
+    }
+
+    /// Why a request needs the user. The inner value says why Auto-Accept did not apply.
+    #[allow(clippy::option_option)] // Without a text, Auto-Accept is turned off.
+    fn objection(
+        &self,
+        request: &Request,
+        needed_bytes: u64,
+        reserved_bytes: u64,
+        free_bytes: Option<u64>,
+    ) -> Option<Option<&'static str>> {
+        let Some(profile) =
+            self.profiles.get(&request.peer_id).filter(|profile| profile.auto_accept)
+        else {
+            return Some(None);
+        };
+        let device =
+            self.devices.iter().find(|device| device.identity.fingerprint == request.peer_id);
+        let running = self.transfers.iter().filter(|transfer| {
+            transfer.auto_accepted
+                && transfer.status.is_running()
+                && transfer.peer_id == request.peer_id
+        });
+        let waiting = self
+            .requests
+            .iter()
+            .filter(|other| other.automatic && other.peer_id == request.peer_id);
+        let circumstances = Circumstances {
+            profile,
+            paired: device.is_some(),
+            pairing_unconfirmed: device.is_some_and(|device| device.pairing_unconfirmed),
+            receiving_enabled: self.settings.incoming_transfers,
+            resuming: request.resuming,
+            update: request.folder.as_ref().is_some_and(|folder| folder.update),
+            target_available: request.target_error.is_none(),
+            conflict: !request.taken.is_empty(),
+            bytes: request.total_bytes,
+            accepted_bytes: running
+                .map(Transfer::total_bytes)
+                .chain(waiting.map(|request| request.total_bytes))
+                .fold(0, u64::saturating_add),
+            needed_bytes,
+            free_bytes,
+            reserved_bytes,
+        };
+        circumstances.objection().map(Some)
+    }
+
+    /// The transfer that the engine reports about, and the index of the file.
+    fn file_of(&self, info: &TransferInfo) -> Option<(String, usize)> {
+        let id = self.sessions.get(&info.session_id)?;
+        let transfer = self.transfers.iter().find(|transfer| transfer.id == *id)?;
+        let index = transfer.file_index(info.resume_key.as_deref(), &info.filename)?;
+        Some((id.clone(), index))
+    }
+
+    /// Note what has crossed the network since the current file started.
+    fn measure(&mut self, id: &str, transferred: u64, speed: f64, last: bool) {
+        /// The first moments say little about the speed.
+        const PEAK_DELAY: f64 = 1.0;
+        let Some(meter) = self.meters.get(id) else {
+            return;
+        };
+        let mut measured = meter.base;
+        measured.bytes += transferred.saturating_sub(meter.offset);
+        measured.seconds += meter.started.elapsed().as_secs_f64();
+        if measured.seconds >= PEAK_DELAY {
+            // The last report of the engine is an average.
+            let speed = if last { 0.0 } else { speed };
+            measured.peak = measured.peak.max(speed).max(measured.average().unwrap_or(0.0));
+        }
+        if last {
+            self.meters.remove(id);
+        }
+        if let Some(transfer) = self.transfer(id) {
+            // An earlier peak stays even if the current file has only started.
+            measured.peak = measured.peak.max(transfer.measured.unwrap_or_default().peak);
+            transfer.measured = Some(measured);
+        }
+    }
 }
 
 impl Request {
     fn transfer(&self) -> Transfer {
         let files = self.files.iter().map(|file| TransferFile {
             directory: Some(self.directory.clone()),
+            folder: self.folder.as_ref().map(|folder| Folder {
+                files: folder.files,
+                update: folder.update,
+                ..Folder::default()
+            }),
             ..TransferFile::new(&file.name, file.bytes)
         });
-        Transfer {
-            id: Inner::new_id().unwrap_or_else(|_| format!("request-{}", self.id)),
-            direction: Direction::Receive,
-            peer_id: self.peer_id.clone(),
-            peer_name: self.peer_name.clone(),
-            status: Status::Active,
-            message: None,
-            files: files.collect(),
-            created_at: now(),
-            finished_at: None,
-            speed: 0.0,
-            outcome: None,
-        }
+        Transfer::new(
+            Inner::new_id().unwrap_or_else(|_| format!("request-{}", self.id)),
+            Direction::Receive,
+            &self.peer_id,
+            &self.peer_name,
+            files.collect(),
+        )
     }
-}
 
-/// The data must still be what the engine has verified.
-fn copy_verified(mut source: File, mut target: File, sha256: Option<&str>) -> io::Result<()> {
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0; 256 * 1024];
-    loop {
-        let length = source.read(&mut buffer)?;
-        if length == 0 {
-            break;
+    fn key(&self) -> String {
+        format!("request:{}", self.id)
+    }
+
+    fn announcement(&self) -> Notice {
+        let what = match (&self.folder, self.files.len()) {
+            (Some(_), _) => "a folder",
+            (None, 1) => "a file",
+            _ => "files",
+        };
+        Notice {
+            key: self.key(),
+            kind: NoticeKind::Request,
+            title: format!("{} wants to send {what}", self.peer_name),
+            text: describe_files(self.files.iter().map(|file| file.name.as_str())),
+            open: self.key(),
+            actions: vec![Action::new(format!("decline:{}", self.id), "Decline")],
         }
-        hasher.update(&buffer[..length]);
-        target.write_all(&buffer[..length])?;
     }
-    if sha256.is_some_and(|expected| expected != hex(&hasher.finalize())) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "The file was damaged on this device",
-        ));
-    }
-    target.sync_all()
 }

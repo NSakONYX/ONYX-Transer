@@ -9,23 +9,27 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use onyx_mobile_core::app::Document;
 use onyx_mobile_core::network::{PAIRING_PORT, Ports, RESPONDER_PORT, TRANSFER_PORT};
-use onyx_mobile_core::platform::{Activity, Export, Platform, SaveTarget, Saved};
+use onyx_mobile_core::platform::{
+    Activity, Conditions, Export, FolderExport, Node, Notice, Platform, SaveTarget, Saved,
+};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tauri::ipc::{Channel, InvokeResponseBody};
-use tauri::plugin::mobile::PluginInvokeError;
+use tauri::plugin::mobile::{ErrorResponse, PluginInvokeError};
 use tauri::plugin::{Builder, PluginHandle, TauriPlugin};
 use tauri::{Manager, Wry};
 use zeroize::Zeroizing;
 
-use crate::SystemEvent;
+use crate::{Background, SystemEvent, bridge};
 
 pub const PORTS: Ports = Ports {
     transfer: TRANSFER_PORT,
     responder: RESPONDER_PORT,
     pairing: PAIRING_PORT,
 };
+
+const REFUSED: &str = "Android refused this action.";
 
 #[derive(Clone)]
 pub struct System(PluginHandle<Wry>);
@@ -57,7 +61,9 @@ struct Documents {
 enum Report {
     Network,
     Visible { visible: bool },
-    Shared { documents: Vec<Document> },
+    Shared { documents: Vec<Document>, denied: usize },
+    Open { target: String },
+    Action { id: String },
 }
 
 #[derive(Serialize)]
@@ -69,19 +75,28 @@ struct Watch {
 fn message(error: PluginInvokeError) -> String {
     match error {
         PluginInvokeError::InvokeRejected(response) => {
-            response.message.unwrap_or_else(|| "Android refused this action.".to_owned())
+            response.message.unwrap_or_else(|| REFUSED.to_owned())
         }
         error => error.to_string(),
     }
 }
 
 impl System {
+    /// For the core. This works without a window, but not on the main thread.
     fn call<T: DeserializeOwned>(&self, command: &str, payload: impl Serialize) -> io::Result<T> {
-        self.0
-            .run_mobile_plugin(command, payload)
-            .map_err(|error| io::Error::other(message(error)))
+        let answer = bridge::call(command, &serde_json::to_string(&payload)?)
+            .map_err(io::Error::other)?;
+        match answer {
+            Ok(result) => Ok(serde_json::from_str(&result)?),
+            Err(rejection) => {
+                let rejection = serde_json::from_str::<ErrorResponse>(&rejection);
+                let message = rejection.ok().and_then(|rejection| rejection.message);
+                Err(io::Error::other(message.unwrap_or_else(|| REFUSED.to_owned())))
+            }
+        }
     }
 
+    /// For the page. Android shows the answer above its window.
     async fn ask<T: DeserializeOwned>(
         &self,
         command: &str,
@@ -107,7 +122,9 @@ impl System {
             handle(match serde_json::from_str(&report)? {
                 Report::Network => SystemEvent::Network,
                 Report::Visible { visible } => SystemEvent::Visible(visible),
-                Report::Shared { documents } => SystemEvent::Shared(documents),
+                Report::Shared { documents, denied } => SystemEvent::Shared { documents, denied },
+                Report::Open { target } => SystemEvent::Open(target),
+                Report::Action { id } => SystemEvent::Action(id),
             });
             Ok(())
         });
@@ -129,17 +146,27 @@ impl System {
         Ok(picked.documents)
     }
 
-    pub async fn pick_folder(&self) -> Result<Option<SaveTarget>, String> {
+    /// Let the user choose a folder. Returns its address and its name.
+    async fn choose_folder(&self, send: bool) -> Result<Option<(String, String)>, String> {
         #[derive(Deserialize)]
         struct Folder {
             uri: Option<String>,
             label: Option<String>,
         }
-        let folder: Folder = self.ask("pickFolder", ()).await?;
-        Ok(folder.uri.map(|uri| SaveTarget::Folder {
-            uri,
-            label: folder.label.unwrap_or_else(|| "Selected folder".to_owned()),
-        }))
+        let folder: Folder = self.ask("pickFolder", json!({ "send": send })).await?;
+        let label = folder.label.unwrap_or_else(|| "Selected folder".to_owned());
+        Ok(folder.uri.map(|uri| (uri, label)))
+    }
+
+    /// Choose where received files are saved.
+    pub async fn pick_folder(&self) -> Result<Option<SaveTarget>, String> {
+        let folder = self.choose_folder(false).await?;
+        Ok(folder.map(|(uri, label)| SaveTarget::Folder { uri, label }))
+    }
+
+    /// Choose a folder that is sent.
+    pub async fn pick_source_folder(&self) -> Result<Option<(String, String)>, String> {
+        self.choose_folder(true).await
     }
 
     pub async fn open_file(&self, uri: String) -> Result<(), String> {
@@ -148,6 +175,22 @@ impl System {
 
     pub async fn share_files(&self, uris: Vec<String>) -> Result<(), String> {
         self.ask::<Value>("shareFiles", json!({ "uris": uris })).await.map(drop)
+    }
+
+    pub async fn show_folder(&self, uri: String) -> Result<(), String> {
+        self.ask::<Value>("showFolder", json!({ "uri": uri })).await.map(drop)
+    }
+
+    pub async fn background(&self) -> Result<Background, String> {
+        self.ask("background", ()).await
+    }
+
+    pub async fn open_system_settings(&self, page: &str) -> Result<(), String> {
+        self.ask::<Value>("openSystemSettings", json!({ "page": page })).await.map(drop)
+    }
+
+    pub async fn haptic(&self, kind: &str) {
+        let _: Result<Value, _> = self.ask("haptic", json!({ "kind": kind })).await;
     }
 
     pub async fn show_saved(&self, target: SaveTarget) -> Result<(), String> {
@@ -167,6 +210,21 @@ impl System {
 #[derive(Deserialize)]
 struct Sealed {
     data: String,
+}
+
+#[derive(Deserialize)]
+struct Finished {
+    uri: String,
+    name: String,
+}
+
+impl From<Finished> for Saved {
+    fn from(finished: Finished) -> Self {
+        Self {
+            uri: finished.uri,
+            name: finished.name,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -218,37 +276,97 @@ impl Platform for System {
     }
 
     fn finish_export(&self, target: &SaveTarget, uri: &str, name: &str) -> io::Result<Saved> {
-        #[derive(Deserialize)]
-        struct Finished {
-            uri: String,
-            name: String,
-        }
-        let saved: Finished = self
-            .call("finishExport", json!({ "target": target, "uri": uri, "name": name }))?;
-        Ok(Saved {
-            uri: saved.uri,
-            name: saved.name,
-        })
+        self.call::<Finished>("finishExport", json!({ "target": target, "uri": uri, "name": name }))
+            .map(Saved::from)
     }
 
     fn discard_export(&self, uri: &str) {
         let _: io::Result<Value> = self.call("discardExport", json!({ "uri": uri }));
     }
 
+    fn list_folder(&self, tree: &str, directory: Option<&str>) -> io::Result<Vec<Node>> {
+        #[derive(Deserialize)]
+        struct Nodes {
+            nodes: Vec<Node>,
+        }
+        self.call::<Nodes>("listFolder", json!({ "tree": tree, "id": directory }))
+            .map(|listed| listed.nodes)
+    }
+
+    fn open_node(&self, tree: &str, id: &str) -> io::Result<File> {
+        self.call::<Opened>("openNode", json!({ "tree": tree, "id": id }))
+            .map(|opened| opened.file())
+    }
+
+    fn begin_folder(&self, target: &SaveTarget, name: &str) -> io::Result<FolderExport> {
+        #[derive(Deserialize)]
+        struct Begun {
+            uri: String,
+            path: Option<PathBuf>,
+            atomic: bool,
+        }
+        let begun: Begun = self.call("beginFolder", json!({ "target": target, "name": name }))?;
+        Ok(FolderExport {
+            uri: begun.uri,
+            path: begun.path,
+            atomic: begun.atomic,
+        })
+    }
+
+    fn add_directory(&self, folder: &str, path: &str) -> io::Result<()> {
+        self.call::<Value>("addDirectory", json!({ "folder": folder, "path": path })).map(drop)
+    }
+
+    fn add_file(&self, folder: &str, path: &str) -> io::Result<File> {
+        self.call::<Opened>("addFile", json!({ "folder": folder, "path": path }))
+            .map(|opened| opened.file())
+    }
+
+    fn finish_folder(&self, target: &SaveTarget, uri: &str, name: &str) -> io::Result<Saved> {
+        self.call::<Finished>("finishFolder", json!({ "target": target, "uri": uri, "name": name }))
+            .map(Saved::from)
+    }
+
+    fn discard_folder(&self, uri: &str) {
+        let _: io::Result<Value> = self.call("discardFolder", json!({ "uri": uri }));
+    }
+
+    fn taken_names(&self, target: &SaveTarget, names: &[&str]) -> io::Result<Vec<String>> {
+        #[derive(Deserialize)]
+        struct Taken {
+            names: Vec<String>,
+        }
+        self.call::<Taken>("takenNames", json!({ "target": target, "names": names }))
+            .map(|taken| taken.names)
+    }
+
+    fn conditions(&self) -> Conditions {
+        self.call("conditions", ()).unwrap_or_default()
+    }
+
     fn set_activity(&self, activity: Option<&Activity>) {
-        let content = activity.map(|activity| {
-            json!({
-                "title": activity.title,
-                "text": activity.text,
-                "percent": activity.percent,
-            })
-        });
-        if let Err(error) = self.call::<Value>("setActivity", json!({ "content": content })) {
+        if let Err(error) = self.call::<Value>("setActivity", json!({ "content": activity })) {
             eprintln!("The transfer can end when the app is hidden: {error}");
         }
     }
 
-    fn notify(&self, title: &str, text: &str) {
-        let _: io::Result<Value> = self.call("notify", json!({ "title": title, "text": text }));
+    fn notify(&self, notice: &Notice) {
+        let _: io::Result<Value> = self.call(
+            "notify",
+            json!({
+                "key": notice.key,
+                "kind": notice.kind,
+                "open": notice.open,
+                "content": {
+                    "title": notice.title,
+                    "text": notice.text,
+                    "actions": notice.actions,
+                },
+            }),
+        );
+    }
+
+    fn withdraw(&self, key: &str) {
+        let _: io::Result<Value> = self.call("withdraw", json!({ "key": key }));
     }
 }

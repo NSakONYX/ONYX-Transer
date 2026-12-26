@@ -7,12 +7,16 @@ use std::time::{Duration, Instant};
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 
 use super::{MAX_PACKETS_PER_POLL, ipv4_interfaces, parse_response};
+use crate::host;
+use crate::readiness::wait_readable;
 
 const GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 79, 88);
 const PORT: u16 = 7880;
 const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(5);
 const MIN_ANNOUNCE_INTERVAL: Duration = Duration::from_secs(1);
 pub(super) const POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// How long a request to stop can wait on a device that saves its battery.
+const POWER_SAVING_INTERVAL: Duration = Duration::from_secs(1);
 pub(super) const QUERY: &[u8] = b"ONX5_DISCOVER";
 
 type Interfaces = BTreeSet<(Option<u32>, Ipv4Addr)>;
@@ -133,7 +137,14 @@ pub(super) fn advertise(
                 Err(error) => return Err(error),
             }
         }
-        thread::sleep(POLL_INTERVAL);
+        if host::saves_power() {
+            let due = next_announcement.min(check_interfaces);
+            let time = due.saturating_duration_since(Instant::now()).min(POWER_SAVING_INTERVAL);
+            // The socket can be readable for a reason that no packet explains.
+            wait_readable(&lan.socket, time.max(Duration::from_millis(10)));
+        } else {
+            thread::sleep(POLL_INTERVAL);
+        }
     }
     Ok(())
 }

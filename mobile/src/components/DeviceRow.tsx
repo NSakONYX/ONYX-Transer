@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { Monitor } from "lucide-react";
+import { Monitor, Star } from "lucide-react";
 import { useCore } from "../hooks/useCore.tsx";
 import { availability } from "../services/transfers.ts";
 import type { Device } from "../services/core.ts";
@@ -23,7 +23,7 @@ export function DeviceRow({ device, checked, onPress, children }: DeviceRowProps
     <button className="row" type="button" role={checked === undefined ? undefined : "radio"} aria-checked={checked} onClick={onPress}>
       <span className="row-icon"><Monitor size={20} aria-hidden="true" /></span>
       <span className="row-text">
-        <strong>{device.name}</strong>
+        <strong className="one-line">{device.name}{device.profile?.favorite && <Star className="star" size={14} aria-label="Favorite" />}</strong>
         <Badge tone={tone}>{label}</Badge>
       </span>
       {children}

@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 use crate::events::{Event, FolderComparison, TransferInfo, emit};
 use crate::folder::{self, Manifest};
 use crate::folder_staging::native;
-use crate::folder_transfer::{HEARTBEAT, Watched, changed, is_unchanged, open_source};
+use crate::folder_transfer::{HEARTBEAT, Watched, changed, open_source};
 use crate::progress::PhaseProgress;
 use crate::resume_store::UpdateState;
 use crate::resume_transfer::{digest, open_incoming_file};
@@ -104,7 +104,7 @@ pub fn send_hashes(
                 writer.flush()?;
                 last = Instant::now();
             }
-            let bytes = source.read(&mut buffer)?;
+            let bytes = source.file.read(&mut buffer)?;
             if bytes == 0 {
                 break;
             }
@@ -112,7 +112,7 @@ pub fn send_hashes(
             size += bytes as u64;
             phase.advance(bytes as u64);
         }
-        if size != file.size || !is_unchanged(&source, file) {
+        if size != file.size || !source.is_unchanged() {
             return Err(changed(file));
         }
         let hash = digest(&hasher);

@@ -12,9 +12,14 @@ use std::sync::OnceLock;
 use zeroize::Zeroizing;
 
 use crate::events::Event;
+use crate::folder::{self, Manifest};
 use crate::tls::{FILES_ALPN, FOLDER_ALPN, RECEIPT_ALPN, UPDATE_ALPN};
 
 type OpenSource = Box<dyn Fn(&Path) -> io::Result<File> + Send + Sync>;
+type ReadFolder =
+    Box<dyn Fn(&Path, &mut dyn FnMut() -> io::Result<()>) -> io::Result<Manifest> + Send + Sync>;
+type OpenFolderFile = Box<dyn Fn(&Path, &folder::File<'_>) -> io::Result<File> + Send + Sync>;
+type FolderVerified = Box<dyn Fn(&Path, &Manifest, &[[u8; 32]]) -> io::Result<()> + Send + Sync>;
 type Report = Box<dyn Fn(&Event<'_>) + Send + Sync>;
 
 /// A program that contains the engine.
@@ -31,6 +36,14 @@ pub struct Host {
     /// Opens the location of a source, which does not have to be a path in the file
     /// system. The file must have a size and allow seeking.
     pub open_source: OpenSource,
+    /// Lists a folder at such a location. The check runs often, and its error ends the
+    /// listing. Listing an unchanged folder again must give the same manifest.
+    pub read_folder: ReadFolder,
+    /// Opens one file of such a folder, under the same conditions as a single source.
+    pub open_folder_file: OpenFolderFile,
+    /// Learns the contents of a received folder and the SHA-256 digests of its files, in
+    /// the order of the manifest, before the folder appears in the given directory.
+    pub folder_verified: FolderVerified,
     /// Takes all events, on the thread that works on the transfer.
     pub report: Report,
 }
@@ -105,6 +118,33 @@ pub fn is_managed() -> bool {
 
 pub fn open_source(location: &Path) -> io::Result<File> {
     embedded().map_or_else(|| File::open(location), |host| (host.open_source)(location))
+}
+
+/// Nothing if folders are read from the file system.
+pub fn read_folder(
+    location: &Path,
+    check: &mut dyn FnMut() -> io::Result<()>,
+) -> Option<io::Result<Manifest>> {
+    embedded().map(|host| (host.read_folder)(location, check))
+}
+
+/// Nothing if folders are read from the file system.
+pub fn open_folder_file(location: &Path, file: &folder::File<'_>) -> Option<io::Result<File>> {
+    embedded().map(|host| (host.open_folder_file)(location, file))
+}
+
+pub fn folder_verified(
+    directory: &Path,
+    manifest: &Manifest,
+    digests: &[[u8; 32]],
+) -> io::Result<()> {
+    embedded().map_or(Ok(()), |host| (host.folder_verified)(directory, manifest, digests))
+}
+
+/// Whether this process belongs to a device that should save its battery. Services then
+/// wait for the network instead of looking for changes many times per second.
+pub fn saves_power() -> bool {
+    embedded().is_some()
 }
 
 /// Returns false if the event belongs on the standard output.

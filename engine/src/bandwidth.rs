@@ -21,15 +21,30 @@ const CATCH_UP: Duration = Duration::from_millis(100);
 /// All sessions together never plan this far ahead, unless the clock was set back.
 const HORIZON: Duration = Duration::from_secs(3);
 
-/// Bytes per second, or zero without a limit.
-static LIMIT: LazyLock<AtomicU64> = LazyLock::new(|| {
+/// Bytes per second for sending and for receiving, or zero without a limit. A process of
+/// the desktop does only one of the two.
+static LIMITS: LazyLock<[AtomicU64; 2]> = LazyLock::new(|| {
     let limit = std::env::var("ONYX_BANDWIDTH_LIMIT").ok();
-    AtomicU64::new(limit.and_then(|limit| limit.parse().ok()).unwrap_or(0))
+    let limit = limit.and_then(|limit| limit.parse().ok()).unwrap_or(0);
+    [AtomicU64::new(limit), AtomicU64::new(limit)]
 });
 
+fn limit(direction: Direction) -> &'static AtomicU64 {
+    match direction {
+        Direction::Send => &LIMITS[0],
+        Direction::Receive => &LIMITS[1],
+    }
+}
+
 /// Active transfers follow a change within moments.
+pub fn set_limits(send: Option<u64>, receive: Option<u64>) {
+    limit(Direction::Send).store(send.unwrap_or(0), Ordering::Relaxed);
+    limit(Direction::Receive).store(receive.unwrap_or(0), Ordering::Relaxed);
+}
+
+/// Use one limit for whatever this process does.
 pub fn set_limit(limit: Option<u64>) {
-    LIMIT.store(limit.unwrap_or(0), Ordering::Relaxed);
+    set_limits(limit, limit);
 }
 
 /// What one session may still transfer from its last slice.
@@ -54,7 +69,7 @@ impl Share {
         direction: Direction,
         sleep: impl FnOnce(Duration) -> io::Result<()>,
     ) -> io::Result<usize> {
-        let limit = LIMIT.load(Ordering::Relaxed);
+        let limit = limit(direction).load(Ordering::Relaxed);
         if limit == 0 || direction != self.direction {
             self.bytes = 0;
             return Ok(usize::MAX);
@@ -160,6 +175,15 @@ mod tests {
         // No session gets ahead of the others by more than some slices.
         let first = *finished.iter().min().unwrap();
         assert!(last - first < all / 2, "{first:?} {last:?}");
+    }
+
+    #[test]
+    fn sending_and_receiving_can_have_different_limits() {
+        set_limits(Some(5), None);
+        assert_eq!(limit(Direction::Send).load(Ordering::Relaxed), 5);
+        assert_eq!(limit(Direction::Receive).load(Ordering::Relaxed), 0);
+        set_limit(None);
+        assert_eq!(limit(Direction::Send).load(Ordering::Relaxed), 0);
     }
 
     #[test]

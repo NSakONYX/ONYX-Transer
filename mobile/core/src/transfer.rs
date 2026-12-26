@@ -4,6 +4,9 @@ use std::path::{Path, PathBuf};
 use onyx_engine::folder::check_root;
 use serde::{Deserialize, Serialize};
 
+use crate::network::now;
+use crate::platform::{Notice, NoticeKind, SaveTarget};
+
 /// The most files that the protocol allows in one session.
 pub const MAX_FILES: usize = 256;
 const MAX_NAME: usize = 255;
@@ -18,6 +21,9 @@ pub enum Direction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
+    /// Waits for its turn or for the other device.
+    Queued,
+
     Preparing,
     Connecting,
     /// The user of the other device has not answered yet.
@@ -70,6 +76,80 @@ pub enum FileStatus {
     Failed,
 }
 
+/// Why a queued transfer has not started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Wait {
+    /// Other transfers come first.
+    Turn,
+    /// The device has not been found.
+    Device,
+    /// The device has no free place for another transfer.
+    Busy,
+    /// The connection was lost.
+    Connection,
+    /// The phone has to cool down.
+    Heat,
+}
+
+/// The contents of a folder, which is transferred like one file.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Folder {
+    pub files: u32,
+    pub files_done: u32,
+    /// Entries that cannot be sent. The user has seen them.
+    pub skipped: u32,
+    /// Send only what an earlier copy on the other device lacks.
+    pub update: bool,
+    /// How many files the earlier copy already had.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unchanged: Option<u32>,
+}
+
+/// A long step in which no data crosses the network.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhaseName {
+    /// Comparing with an earlier copy.
+    Analysing,
+    /// Taking files from an earlier copy.
+    Copying,
+    Verifying,
+    /// Writing verified files to the place that the user has chosen.
+    Saving,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Phase {
+    pub name: PhaseName,
+    pub done: u64,
+    /// Zero if it is not known.
+    pub total: u64,
+}
+
+/// What has crossed the network.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Measured {
+    pub bytes: u64,
+    pub seconds: f64,
+    /// Bytes per second.
+    pub peak: f64,
+}
+
+impl Measured {
+    pub fn add(&mut self, other: Self) {
+        self.bytes += other.bytes;
+        self.seconds += other.seconds;
+        self.peak = self.peak.max(other.peak);
+    }
+
+    pub fn average(&self) -> Option<f64> {
+        (self.seconds > 0.0).then(|| self.bytes as f64 / self.seconds)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TransferFile {
     pub name: String,
@@ -95,6 +175,8 @@ pub struct TransferFile {
     /// The incomplete copy for other applications. The process can end while it is written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub export: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<Folder>,
 }
 
 impl TransferFile {
@@ -111,6 +193,7 @@ impl TransferFile {
             copy: None,
             directory: None,
             export: None,
+            folder: None,
         }
     }
 }
@@ -134,9 +217,66 @@ pub struct Transfer {
     /// How a transfer ends once its received files have been saved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<Status>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<Wait>,
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<Phase>,
+    /// Missing if nothing was transferred, or in transfers of older versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured: Option<Measured>,
+    /// Attempts in a row that have failed.
+    #[serde(default)]
+    pub attempts: u32,
+    /// Accepted without asking, because the user allows this for the device.
+    #[serde(default)]
+    pub auto_accepted: bool,
+    /// Where received files are saved. Later changes of the settings do not matter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<SaveTarget>,
+    /// Something about a completed transfer that the user should know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
 }
 
 impl Transfer {
+    pub fn new(
+        id: String,
+        direction: Direction,
+        peer_id: &str,
+        peer_name: &str,
+        files: Vec<TransferFile>,
+    ) -> Self {
+        Self {
+            id,
+            direction,
+            peer_id: peer_id.to_owned(),
+            peer_name: peer_name.to_owned(),
+            status: Status::Queued,
+            message: None,
+            files,
+            created_at: now(),
+            finished_at: None,
+            speed: 0.0,
+            outcome: None,
+            wait: None,
+            phase: None,
+            measured: None,
+            attempts: 0,
+            auto_accepted: false,
+            target: None,
+            notice: None,
+        }
+    }
+
+    /// The space on this phone that a running transfer will still take: the rest of the data,
+    /// and a copy for other applications beside the private one.
+    pub fn space_left(&self) -> u64 {
+        let open = || self.files.iter().filter(|file| file.status != FileStatus::Done);
+        let rest: u64 = open().map(|file| file.bytes.saturating_sub(file.transferred)).sum();
+        // Files are saved one after the other.
+        rest + open().map(|file| file.bytes).max().unwrap_or(0)
+    }
+
     pub fn total_bytes(&self) -> u64 {
         self.files.iter().map(|file| file.bytes).sum()
     }
@@ -167,16 +307,45 @@ impl Transfer {
     }
 
     /// Find a file by what the engine reports about it.
-    pub fn file_mut(&mut self, key: Option<&str>, name: &str) -> Option<&mut TransferFile> {
+    pub fn file_index(&self, key: Option<&str>, name: &str) -> Option<usize> {
         let by_key = key.and_then(|key| {
             self.files.iter().position(|file| file.resume_key.as_deref() == Some(key))
         });
-        let index = by_key.or_else(|| {
+        by_key.or_else(|| {
             self.files.iter().position(|file| {
                 file.name == name && (file.resume_key.is_none() || file.resume_key.as_deref() == key)
             })
-        })?;
-        self.files.get_mut(index)
+        })
+    }
+
+    /// What the user learns if the application is hidden when the work has stopped.
+    pub fn notice_of_end(&self) -> Option<Notice> {
+        let peer = &self.peer_name;
+        let sending = self.direction == Direction::Send;
+        let (kind, title) = match self.status {
+            Status::Completed if sending => (NoticeKind::Completed, format!("Sent to {peer}")),
+            Status::Completed => (NoticeKind::Completed, format!("Received from {peer}")),
+            Status::Interrupted => {
+                (NoticeKind::Problem, format!("The transfer with {peer} was interrupted"))
+            }
+            Status::Queued if self.has(FileStatus::Partial) => {
+                (NoticeKind::Problem, format!("The connection to {peer} was lost"))
+            }
+            Status::Unsaved => (NoticeKind::Problem, format!("Files from {peer} are not saved yet")),
+            Status::Failed | Status::Declined if sending => {
+                (NoticeKind::Problem, format!("Not sent to {peer}"))
+            }
+            Status::Failed => (NoticeKind::Problem, format!("Not received from {peer}")),
+            _ => return None,
+        };
+        Some(Notice {
+            key: format!("transfer:{}", self.id),
+            kind,
+            title,
+            text: self.title(),
+            open: format!("transfer:{}", self.id),
+            actions: Vec::new(),
+        })
     }
 
     pub fn received_file(&self, directory: &Path, name: &str) -> bool {
@@ -188,6 +357,7 @@ impl Transfer {
     /// The state of a transfer that nothing works on.
     pub fn settle(&mut self) {
         self.speed = 0.0;
+        self.phase = None;
         self.status = if self.has(FileStatus::Received) {
             Status::Saving
         } else if self.has(FileStatus::Unsaved) {
@@ -276,6 +446,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn transfers_of_the_first_version_can_still_be_read() {
+        let old = r#"{"id":"1","direction":"receive","peer_id":"p","peer_name":"PC","status":"paused",
+            "files":[{"name":"a","bytes":10,"transferred":4,"status":"partial"}],
+            "created_at":"2026-01-02T03:04:05Z","speed":1.0}"#;
+        let transfer: Transfer = serde_json::from_str(old).unwrap();
+        assert_eq!((transfer.measured, transfer.attempts, transfer.wait), (None, 0, None));
+        // Six bytes are missing, and saving needs a second copy.
+        assert_eq!(transfer.space_left(), 16);
+    }
+
+    #[test]
     fn names_of_documents_become_portable() {
         for (name, expected) in [
             ("Zażółć 東京.txt", "Zażółć 東京.txt"),
@@ -304,19 +485,9 @@ mod tests {
 
     #[test]
     fn a_transfer_ends_only_after_its_files_were_saved() {
-        let mut transfer = Transfer {
-            id: String::new(),
-            direction: Direction::Receive,
-            peer_id: String::new(),
-            peer_name: String::new(),
-            status: Status::Active,
-            message: None,
-            files: vec![TransferFile::new("a", 1), TransferFile::new("b", 1)],
-            created_at: String::new(),
-            finished_at: None,
-            speed: 1.0,
-            outcome: Some(Status::Failed),
-        };
+        let files = vec![TransferFile::new("a", 1), TransferFile::new("b", 1)];
+        let mut transfer = Transfer::new(String::new(), Direction::Receive, "", "", files);
+        transfer.outcome = Some(Status::Failed);
         for (files, expected) in [
             ([FileStatus::Received, FileStatus::Partial], Status::Saving),
             ([FileStatus::Unsaved, FileStatus::Partial], Status::Unsaved),

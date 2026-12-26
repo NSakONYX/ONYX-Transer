@@ -16,6 +16,8 @@ use crate::discovery::start_discovery_responder;
 use crate::events::{Direction, Event, emit};
 use crate::file_batch;
 use crate::folder_transfer;
+use crate::host;
+use crate::readiness::wait_readable;
 
 use crate::protocol::{
     TransferStatus,
@@ -35,6 +37,8 @@ use crate::transfer::receive_file;
 pub const TCP_PORT: u16 = 7878;
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
+/// How long a request to stop can wait on a device that saves its battery.
+const POWER_SAVING_INTERVAL: Duration = Duration::from_secs(1);
 
 fn bind_error(tcp_port: u16, error: io::Error) -> io::Error {
     let reason = match error.kind() {
@@ -110,7 +114,7 @@ pub fn start_server(
             if admission.idle() {
                 return Ok(());
             }
-            thread::sleep(POLL_INTERVAL);
+            thread::sleep(if host::saves_power() { POLL_INTERVAL * 10 } else { POLL_INTERVAL });
             continue;
         };
 
@@ -118,10 +122,15 @@ pub fn start_server(
             match accept(listener, &admission) {
                 Ok(connection) => next = connection,
                 Err(error) => {
-                    if error.kind() != io::ErrorKind::WouldBlock {
+                    let idle = error.kind() == io::ErrorKind::WouldBlock;
+                    if !idle {
                         eprintln!("Connection error: {}", error);
                     }
-                    thread::sleep(POLL_INTERVAL);
+                    if idle && host::saves_power() {
+                        wait_readable(listener, POWER_SAVING_INTERVAL);
+                    } else {
+                        thread::sleep(POLL_INTERVAL);
+                    }
                 }
             }
         }

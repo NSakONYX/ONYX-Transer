@@ -12,10 +12,13 @@ use onyx_engine::discovery::{self, Presence};
 use onyx_engine::server;
 
 use super::{Inner, PRESENCE, ReceiverState};
-use crate::platform::Activity;
-use crate::transfer::{Direction, Status};
+use crate::platform::{Action, Activity};
+use crate::transfer::{Direction, Status, Transfer};
 
 const TICK: Duration = Duration::from_millis(500);
+/// While the user does not look and nothing is transferred, only a clock has to be watched.
+const QUIET_TICK: Duration = Duration::from_secs(10);
+const CONDITIONS_INTERVAL: Duration = Duration::from_secs(10);
 /// How long other devices can still reach this one after the user has left the application.
 /// The system stops the process at some later time without a warning.
 const GRACE: Duration = Duration::from_secs(10);
@@ -78,8 +81,10 @@ fn is_due(time: Option<Instant>) -> bool {
 pub(super) fn supervise(inner: Arc<Inner>) {
     let mut services = Services::default();
     let mut activity = None;
+    let mut foreground = true;
     let mut reported = Instant::now();
     let mut network_checked = Instant::now();
+    let mut conditions_checked: Option<Instant> = None;
     loop {
         // The system does not report every network, for example a hotspot of the phone.
         if network_checked.elapsed() >= NETWORK_INTERVAL {
@@ -88,7 +93,7 @@ pub(super) fn supervise(inner: Arc<Inner>) {
         }
         // The pairing is asked before the state is locked.
         let pairing_active = inner.pairing().is_active();
-        let (available, settings) = {
+        let (visible, network, settings) = {
             let mut state = inner.state();
             let before = state.observations.len();
             state.observations.retain(|_, seen| seen.at.elapsed() < PRESENCE);
@@ -99,29 +104,48 @@ pub(super) fn supervise(inner: Arc<Inner>) {
                 || pairing_active
                 || state.is_busy()
                 || state.hidden_since.elapsed() < GRACE;
-            (visible && !state.own_addresses.is_empty(), state.settings.clone())
+            (visible, !state.own_addresses.is_empty(), state.settings.clone())
         };
+        let kept = settings.keep_receiver && settings.incoming_transfers;
+        let available = (visible || kept) && network;
         inner.keep_receiver(&mut services, available && settings.incoming_transfers);
-        inner.keep_pairing(&mut services, available && settings.incoming_pairing);
+        // Nobody could compare the codes while the application is hidden.
+        inner.keep_pairing(&mut services, visible && network && settings.incoming_pairing);
         inner.keep_advertiser(&mut services, available && settings.automatic_discovery);
+        if conditions_checked.is_none_or(|time| time.elapsed() >= CONDITIONS_INTERVAL) {
+            inner.check_conditions();
+            conditions_checked = Some(Instant::now());
+        }
+        inner.run_queue();
+
+        let now = inner.state().foreground;
+        if foreground && !now {
+            inner.announce_requests();
+        }
+        foreground = now;
 
         let current = inner.activity(pairing_active);
         let finished = current.is_none() || activity.is_none();
         if current != activity && (finished || reported.elapsed() >= ACTIVITY_INTERVAL) {
+            inner.working.store(current.is_some(), Ordering::Relaxed);
             inner.platform.set_activity(current.as_ref());
             activity = current;
             reported = Instant::now();
         }
 
         let state = inner.state();
-        // Without anything to do, only a change can make a difference.
-        let idle = !available && !state.foreground && services.is_stopped();
+        let tick = if !available && !state.foreground && services.is_stopped() {
+            // Without anything to do, only a change can make a difference.
+            Duration::from_secs(3600)
+        } else if visible || !services.is_steady() {
+            TICK
+        } else {
+            QUIET_TICK
+        };
         let revision = state.revision;
         let _ = inner
             .changed
-            .wait_timeout_while(state, if idle { Duration::from_secs(3600) } else { TICK }, |state| {
-                state.revision == revision
-            })
+            .wait_timeout_while(state, tick, |state| state.revision == revision)
             .unwrap_or_else(PoisonError::into_inner);
     }
 }
@@ -129,6 +153,15 @@ pub(super) fn supervise(inner: Arc<Inner>) {
 impl Services {
     fn is_stopped(&self) -> bool {
         self.receiver.is_none() && self.pairing.is_none() && self.advertiser.is_none()
+    }
+
+    /// Whether no service is about to start or to stop.
+    fn is_steady(&self) -> bool {
+        self.pairing.is_none()
+            && self.receiver.as_ref().is_none_or(|receiver| !receiver.stopping)
+            && [self.receiver_after, self.pairing_after, self.advertiser_after]
+                .into_iter()
+                .all(is_due)
     }
 }
 
@@ -254,28 +287,47 @@ impl Inner {
         let state = self.state();
         let running: Vec<_> =
             state.transfers.iter().filter(|transfer| transfer.status.is_running()).collect();
-        if let Some(request) = state.requests.first() {
-            return Some(Activity {
-                title: "Waiting for your answer".to_owned(),
-                text: format!("{} wants to send files.", request.peer_name),
-                percent: None,
-            });
+        let busy = |title: String, text: String| Activity {
+            title,
+            text,
+            percent: None,
+            busy: true,
+            actions: Vec::new(),
+        };
+        if let Some(request) = state.requests.iter().find(|request| !request.answered) {
+            return Some(busy(
+                "Waiting for your answer".to_owned(),
+                format!("{} wants to send something.", request.peer_name),
+            ));
         }
         match running[..] {
-            [] if pairing => Some(Activity {
-                title: "Pairing devices".to_owned(),
-                text: "Open ONYX Transfer to continue.".to_owned(),
-                percent: None,
-            }),
+            [] if pairing => Some(busy(
+                "Pairing devices".to_owned(),
+                "Open ONYX Transfer to continue.".to_owned(),
+            )),
+            [] if state.has_next() => Some(busy(
+                "Preparing the next transfer".to_owned(),
+                "ONYX Transfer is working.".to_owned(),
+            )),
+            [] if state.settings.keep_receiver && state.settings.incoming_transfers => {
+                // The text must not promise more than what really runs.
+                let (title, text) = if state.receiver.running {
+                    ("Ready to receive files", "Paired devices in this network can send to this phone.")
+                } else if state.own_addresses.is_empty() {
+                    ("Receiver is waiting for Wi-Fi", "Other devices cannot reach this phone now.")
+                } else {
+                    ("Receiver is not running", "Other devices cannot reach this phone now.")
+                };
+                Some(Activity {
+                    title: title.to_owned(),
+                    text: text.to_owned(),
+                    percent: None,
+                    busy: false,
+                    actions: vec![Action::new("stop_receiver".to_owned(), "Stop")],
+                })
+            }
             [] => None,
-            [transfer] => Some(Activity {
-                title: match transfer.direction {
-                    Direction::Send => format!("Sending to {}", transfer.peer_name),
-                    Direction::Receive => format!("Receiving from {}", transfer.peer_name),
-                },
-                text: transfer.title(),
-                percent: (transfer.status == Status::Active).then(|| transfer.percent()),
-            }),
+            [transfer] => Some(transfer_activity(transfer)),
             _ => {
                 let total: u64 = running.iter().map(|transfer| transfer.total_bytes()).sum();
                 let done: u64 = running.iter().map(|transfer| transfer.transferred_bytes()).sum();
@@ -283,8 +335,34 @@ impl Inner {
                     title: format!("{} transfers", running.len()),
                     text: "ONYX Transfer is working.".to_owned(),
                     percent: Some((done as f64 / total.max(1) as f64 * 100.0).min(100.0) as u8),
+                    busy: true,
+                    actions: Vec::new(),
                 })
             }
         }
+    }
+}
+
+fn transfer_activity(transfer: &Transfer) -> Activity {
+    let sending = transfer.direction == Direction::Send;
+    let mut actions = Vec::new();
+    if matches!(transfer.status, Status::Connecting | Status::Waiting | Status::Active) {
+        if sending {
+            // What has arrived stays there, so this is the button that costs nothing.
+            actions.push(Action::new(format!("pause:{}", transfer.id), "Pause"));
+        }
+        actions.push(Action::new(format!("cancel:{}", transfer.id), "Cancel"));
+    }
+    let verb = match (transfer.status, sending) {
+        (Status::Waiting, _) => "Waiting for",
+        (_, true) => "Sending to",
+        (_, false) => "Receiving from",
+    };
+    Activity {
+        title: format!("{verb} {}", transfer.peer_name),
+        text: transfer.title(),
+        percent: (transfer.status == Status::Active).then(|| transfer.percent()),
+        busy: true,
+        actions,
     }
 }

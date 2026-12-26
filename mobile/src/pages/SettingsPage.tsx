@@ -1,7 +1,9 @@
-import { useId, useState } from "react";
-import { FolderDown } from "lucide-react";
+import { useEffect, useState } from "react";
+import { BatteryWarning, BellOff, FolderDown } from "lucide-react";
 import { BrandMark, PageHeader } from "../components/Brand.tsx";
+import { LimitRow, Switch } from "../components/Controls.tsx";
 import { saveTargetName } from "../components/RequestSheet.tsx";
+import { Sheet } from "../components/Sheet.tsx";
 import { useCore } from "../hooks/useCore.tsx";
 import { core, type Settings, type Theme } from "../services/core.ts";
 import { version } from "../../package.json";
@@ -12,28 +14,45 @@ const themes: { id: Theme; label: string }[] = [
   { id: "light", label: "Light" },
 ];
 
-interface SwitchProps {
-  label: string;
-  note: string;
-  checked: boolean;
-  onChange: (checked: boolean) => void;
+/** What Android allows the hidden app. The user can change it outside of the app at any time. */
+function useBackground() {
+  const [background, setBackground] = useState<{ notifications: boolean; unrestricted: boolean }>();
+  useEffect(() => {
+    const read = () => { if (!document.hidden) core.background().then(setBackground, () => undefined); };
+    read();
+    document.addEventListener("visibilitychange", read);
+    window.addEventListener("focus", read);
+    return () => {
+      document.removeEventListener("visibilitychange", read);
+      window.removeEventListener("focus", read);
+    };
+  }, []);
+  return background;
 }
 
-function Switch({ label, note, checked, onChange }: SwitchProps) {
-  const id = useId();
+function KeepReceiverSheet({ onClose, onConfirm }: { onClose: () => void; onConfirm: () => void }) {
   return (
-    <button className="row" type="button" role="switch" aria-checked={checked} aria-labelledby={id} aria-describedby={`${id}-note`}
-      onClick={() => onChange(!checked)}>
-      <span className="row-text"><strong id={id}>{label}</strong><small id={`${id}-note`}>{note}</small></span>
-      <span className="switch" aria-hidden="true" />
-    </button>
+    <Sheet title="Keep the receiver available?" onClose={onClose} actions={<>
+      <button className="button" type="button" onClick={onClose}>Not now</button>
+      <button className="button primary" type="button" onClick={onConfirm}>Turn on</button>
+    </>}>
+      <p>Paired devices can then reach this phone while the app is not open. You still confirm every transfer, unless you have turned on Auto-Accept for a device.</p>
+      <ul className="bullets">
+        <li>A notification stays visible as long as the receiver runs. You can stop it there.</li>
+        <li>It uses some battery, mostly while the phone is in use.</li>
+        <li>After a restart of the phone, it stays off until you open the app.</li>
+        <li>Android can still pause it to save energy, above all when the phone lies unused for a long time.</li>
+      </ul>
+    </Sheet>
   );
 }
 
 export function SettingsPage() {
   const { state, act, tell } = useCore();
   const { settings } = state;
+  const background = useBackground();
   const [name, setName] = useState<string>();
+  const [confirming, setConfirming] = useState(false);
   const change = (changes: Partial<Settings>) => act(core.updateSettings({ ...settings, ...changes }));
 
   async function saveName() {
@@ -45,6 +64,14 @@ export function SettingsPage() {
     if (!await change({ notifications }) || !notifications) return;
     const granted = await core.requestNotifications().catch(() => false);
     if (!granted) tell("Android blocks the notifications of this app. Allow them in the system settings.");
+  }
+
+  async function keepReceiver() {
+    setConfirming(false);
+    // Without the notification, the user could not see that the receiver runs.
+    const granted = await core.requestNotifications().catch(() => false);
+    if (granted) await change({ keep_receiver: true });
+    else tell("The receiver needs a visible notification. Allow notifications of this app in the system settings first.");
   }
 
   return (
@@ -63,6 +90,64 @@ export function SettingsPage() {
       </section>
 
       <section>
+        <div className="section-heading"><h2>Receiving</h2></div>
+        <div className="card list">
+          <Switch label="Receive files" note="From paired devices. You confirm every transfer." checked={settings.incoming_transfers}
+            onChange={(incoming_transfers) => void change({ incoming_transfers })} />
+          <Switch label="Keep receiver available" disabled={!settings.incoming_transfers && !settings.keep_receiver}
+            note={settings.keep_receiver ? "Also while the app is not open. A notification shows it." : "Only while the app is open, and for a few seconds after."}
+            checked={settings.keep_receiver} onChange={(keep) => (keep ? setConfirming(true) : void change({ keep_receiver: false }))} />
+          {settings.keep_receiver && background && !background.unrestricted && (
+            <button className="row" type="button" onClick={() => void act(core.openSystemSettings("battery"))}>
+              <BatteryWarning className="warn" size={20} aria-hidden="true" />
+              <span className="row-text"><strong>Android saves energy here</strong><small>An unused phone may not answer. You can turn off the battery optimization for ONYX Transfer.</small></span>
+            </button>
+          )}
+          <div className="row">
+            <FolderDown className="accent" size={20} aria-hidden="true" />
+            <span className="row-text"><strong>Save location</strong><small>{saveTargetName(settings.save_target)}</small></span>
+            {settings.save_target.kind === "folder" && (
+              <button className="text-button" type="button" onClick={() => void change({ save_target: { kind: "downloads" } })}>Reset</button>
+            )}
+            <button className="text-button" type="button" onClick={() => void act(core.pickFolder())}>Choose</button>
+          </div>
+        </div>
+        <p className="note">Existing files are never replaced. A device can have its own save location and Auto-Accept.</p>
+      </section>
+
+      <section>
+        <div className="section-heading"><h2>Connections</h2></div>
+        <div className="card list">
+          <Switch label="Automatic discovery" note="Find devices in this network, and be found." checked={settings.automatic_discovery}
+            onChange={(automatic_discovery) => void change({ automatic_discovery })} />
+          <Switch label="Pairing requests" note="New devices can ask for a pairing while the app is open." checked={settings.incoming_pairing}
+            onChange={(incoming_pairing) => void change({ incoming_pairing })} />
+        </div>
+      </section>
+
+      <section>
+        <div className="section-heading"><h2>Notifications</h2></div>
+        <div className="card list">
+          <Switch label="Notifications" note="Requests, results and problems while the app is hidden." checked={settings.notifications}
+            onChange={(notifications) => void changeNotifications(notifications)} />
+          {background && !background.notifications && (settings.notifications || settings.keep_receiver) && (
+            <button className="row" type="button" onClick={() => void act(core.openSystemSettings("notifications"))}>
+              <BellOff className="warn" size={20} aria-hidden="true" />
+              <span className="row-text"><strong>Android blocks the notifications</strong><small>Allow them in the system settings.</small></span>
+            </button>
+          )}
+        </div>
+      </section>
+
+      <section>
+        <div className="section-heading"><h2>Speed limits</h2></div>
+        <div className="card list">
+          <LimitRow label="Sending" value={settings.send_limit} onChange={(send_limit) => change({ send_limit })} />
+          <LimitRow label="Receiving" value={settings.receive_limit} onChange={(receive_limit) => change({ receive_limit })} />
+        </div>
+      </section>
+
+      <section>
         <div className="section-heading"><h2 id="theme">Theme</h2></div>
         <div className="themes" role="radiogroup" aria-labelledby="theme">
           {themes.map(({ id, label }) => (
@@ -72,35 +157,6 @@ export function SettingsPage() {
             </button>
           ))}
         </div>
-      </section>
-
-      <section>
-        <div className="section-heading"><h2>Received files</h2></div>
-        <div className="card">
-          <p className="with-icon"><FolderDown size={20} aria-hidden="true" /><strong className="file-name">{saveTargetName(settings.save_target)}</strong></p>
-          <p className="note">Existing files are never replaced.</p>
-          <div className="buttons">
-            {settings.save_target.kind === "folder" && (
-              <button className="button" type="button" onClick={() => void change({ save_target: { kind: "downloads" } })}>Use Downloads</button>
-            )}
-            <button className="button" type="button" onClick={() => void act(core.pickFolder())}>Choose a folder</button>
-          </div>
-        </div>
-      </section>
-
-      <section>
-        <div className="section-heading"><h2>Receiving</h2></div>
-        <div className="card list">
-          <Switch label="Receive files" note="From paired devices. You confirm every transfer." checked={settings.incoming_transfers}
-            onChange={(incoming_transfers) => void change({ incoming_transfers })} />
-          <Switch label="Pairing requests" note="New devices can ask for a pairing." checked={settings.incoming_pairing}
-            onChange={(incoming_pairing) => void change({ incoming_pairing })} />
-          <Switch label="Automatic discovery" note="Find devices in this network, and be found." checked={settings.automatic_discovery}
-            onChange={(automatic_discovery) => void change({ automatic_discovery })} />
-          <Switch label="Notifications" note="Requests and results while the app is hidden." checked={settings.notifications}
-            onChange={(notifications) => void changeNotifications(notifications)} />
-        </div>
-        <p className="note">Keep the app open to receive files. Android stops hidden apps, so other devices can reach this phone only for a few seconds after you leave. A running transfer continues.</p>
       </section>
 
       <section>
@@ -114,6 +170,7 @@ export function SettingsPage() {
         </div>
         <p className="note">Files go directly to your devices through the local network. There is no account and no server.</p>
       </section>
+      {confirming && <KeepReceiverSheet onClose={() => setConfirming(false)} onConfirm={() => void keepReceiver()} />}
     </>
   );
 }

@@ -57,7 +57,7 @@ pub struct File<'a> {
 }
 
 /// Every existing value has passed all checks.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Manifest {
     root: String,
     entries: Vec<Entry>,

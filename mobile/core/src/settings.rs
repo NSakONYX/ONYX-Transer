@@ -18,13 +18,31 @@ pub struct Settings {
     pub device_name: String,
     pub theme: Theme,
     pub save_target: SaveTarget,
-    /// Paired devices can ask to send files. Every request still needs an answer.
+    /// Paired devices can ask to send files.
     pub incoming_transfers: bool,
     /// Other devices can ask for a pairing.
     pub incoming_pairing: bool,
     /// Announce this device and listen for others.
     pub automatic_discovery: bool,
     pub notifications: bool,
+    /// Receive files while the application is hidden. The user starts and stops this.
+    pub keep_receiver: bool,
+    /// Bytes per second. Nothing means that there is no limit.
+    pub send_limit: Option<u64>,
+    pub receive_limit: Option<u64>,
+}
+
+impl Settings {
+    /// A slower transfer would run into the timeouts of the protocol.
+    pub const MIN_LIMIT: u64 = 64 * 1024;
+
+    pub fn check(&self) -> Result<(), &'static str> {
+        let limits = [self.send_limit, self.receive_limit];
+        if limits.into_iter().flatten().any(|limit| limit < Self::MIN_LIMIT) {
+            return Err("A speed limit must be at least 64 KiB per second.");
+        }
+        Ok(())
+    }
 }
 
 impl Default for Settings {
@@ -37,6 +55,9 @@ impl Default for Settings {
             incoming_pairing: true,
             automatic_discovery: true,
             notifications: true,
+            keep_receiver: false,
+            send_limit: None,
+            receive_limit: None,
         }
     }
 }

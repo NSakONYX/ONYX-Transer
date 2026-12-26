@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="icon_background">#14151C</color>
+    <color name="icon_background">#14141C</color>
     <!-- The background of the ONYX theme, visible until the page has loaded. -->
     <color name="window_background">#101016</color>
     <color name="accent">#A78BFA</color>

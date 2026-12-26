@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { core, listen, type State } from "../services/core.ts";
+import { core, listen, withProgress, type State } from "../services/core.ts";
+import { recordSpeed } from "../services/speeds.ts";
 import { useSearching } from "./useSearching.ts";
 
 interface CoreContext {
@@ -33,17 +34,17 @@ function Toast({ text, onClose }: { text: string; onClose: () => void }) {
 
 interface ProviderProps {
   children: ReactNode;
-  /** Another app has shared files. */
-  onShared: () => void;
+  /** Show what another app has shared, or what a notification leads to. */
+  onOpen: (target: string) => void;
   waiting: ReactNode;
 }
 
-export function CoreProvider({ children, onShared, waiting }: ProviderProps) {
+export function CoreProvider({ children, onOpen, waiting }: ProviderProps) {
   const [state, setState] = useState<State>();
   const [broken, setBroken] = useState("");
   const [message, setMessage] = useState<{ id: number; text: string }>();
-  const shared = useRef(onShared);
-  useEffect(() => { shared.current = onShared; });
+  const open = useRef(onOpen);
+  useEffect(() => { open.current = onOpen; });
 
   const tell = useCallback((text: string) => setMessage({ id: Date.now(), text }), []);
   const act = useCallback(async (action: Promise<unknown>) => {
@@ -59,13 +60,20 @@ export function CoreProvider({ children, onShared, waiting }: ProviderProps) {
   useEffect(() => {
     listen((update) => {
       if (update.type === "state") {
+        recordSpeed(update.state.transfers);
         setState(update.state);
         setBroken("");
+      } else if (update.type === "progress") {
+        recordSpeed(update.transfers);
+        setState((state) => state && withProgress(state, update.transfers));
+      } else if (update.type === "open") {
+        open.current(update.target);
       } else if (update.type === "broken") {
         setBroken(update.message);
       } else {
-        if (update.added) shared.current();
-        if (update.refused) tell(refusedMessage(update.refused));
+        if (update.added) open.current("selection");
+        if (update.denied) tell("The other app did not give access to what it has shared.");
+        else if (update.refused) tell(refusedMessage(update.refused));
       }
     }).catch((error: unknown) => setBroken(describeError(error)));
   }, [tell]);
@@ -100,14 +108,16 @@ export function CoreProvider({ children, onShared, waiting }: ProviderProps) {
   );
 }
 
-function refusedMessage(refused: number) {
+export function refusedMessage(refused: number) {
   return `${refused === 1 ? "One file was" : `${refused} files were`} not added. A transfer can hold up to 256 files.`;
 }
 
-/** Let the user select files. */
-export function usePickFiles() {
+/** Let the user select what to send. */
+export function usePick() {
   const { act, tell } = useCore();
-  return useCallback((media: boolean) => act(core.pickFiles(media).then(({ refused }) => {
-    if (refused) tell(refusedMessage(refused));
-  })), [act, tell]);
+  return useCallback((kind: "files" | "photos" | "folder") => act(kind === "folder"
+    ? core.pickSourceFolder()
+    : core.pickFiles(kind === "photos").then(({ refused }) => {
+      if (refused) tell(refusedMessage(refused));
+    })), [act, tell]);
 }
