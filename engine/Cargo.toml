@@ -1,6 +1,6 @@
 [package]
 name = "engine"
-version = "0.10.0-beta"
+version = "1.0.0"
 edition = "2024"
 
 # The library has another name than the program, because both have debug symbols.

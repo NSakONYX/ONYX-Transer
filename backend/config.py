@@ -78,7 +78,7 @@ def validate_address(address):
     return f"{ip}:{port}"
 
 
-APP_VERSION = "0.10.0-beta"
+APP_VERSION = "1.0.0"
 API_HOST = "127.0.0.1"
 API_PORT = 8000
 

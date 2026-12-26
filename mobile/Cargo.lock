@@ -887,7 +887,7 @@ checksum = "4ef6b89e5b37196644d8796de5268852ff179b44e96276cf4290264843743bb7"
 
 [[package]]
 name = "engine"
-version = "0.10.0-beta"
+version = "1.0.0"
 dependencies = [
  "if-addrs",
  "libc",
@@ -2360,7 +2360,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "onyx-mobile-core"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "engine",
@@ -2379,7 +2379,7 @@ dependencies = [
 
 [[package]]
 name = "onyx-transfer-mobile"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "jni",
